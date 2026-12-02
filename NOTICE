@@ -1,0 +1,21 @@
+metallm
+Copyright 2026 Plainsight Systems LLC
+
+Original artwork
+================
+
+docs/assets/metallm-banner-v1.png was generated with OpenAI's built-in image
+generation tool. Its prompt is recorded in docs/assets/metallm-banner-v1.prompt.txt.
+The artwork is offered under CC BY 4.0. Suggested attribution:
+"metallm — Plainsight Systems, CC BY 4.0."
+
+Third-party components and weights
+=================================
+
+The build downloads Apple's metal-cpp headers, release metal-cpp_macOS26_iOS26,
+commit f567ed836e4cbb85788c42115a2682bbe68097ee, under Apache-2.0.
+Source: https://github.com/apple/metal-cpp
+Its original LICENSE.txt remains in the downloaded source directory.
+Apple SDKs and developer tools remain subject to their respective terms.
+
+Model weights are not bundled and retain their upstream licenses.

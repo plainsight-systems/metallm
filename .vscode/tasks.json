@@ -1,0 +1,56 @@
+{
+  "version": "2.0.0",
+  "options": {
+    "cwd": "${workspaceFolder}"
+  },
+  "tasks": [
+    {
+      "label": "metallm: configure debug",
+      "type": "process",
+      "command": "${workspaceFolder}/scripts/editor/cmake.sh",
+      "args": ["--preset", "debug"],
+      "problemMatcher": []
+    },
+    {
+      "label": "metallm: build debug",
+      "type": "process",
+      "command": "${workspaceFolder}/scripts/editor/cmake.sh",
+      "args": ["--build", "--preset", "debug"],
+      "dependsOn": "metallm: configure debug",
+      "group": {"kind": "build", "isDefault": true},
+      "problemMatcher": "$gcc"
+    },
+    {
+      "label": "metallm: test host",
+      "type": "process",
+      "command": "${workspaceFolder}/scripts/editor/ctest.sh",
+      "args": ["--preset", "debug"],
+      "dependsOn": "metallm: build debug",
+      "group": {"kind": "test", "isDefault": true},
+      "problemMatcher": []
+    },
+    {
+      "label": "metallm: test GPU",
+      "type": "process",
+      "command": "${workspaceFolder}/scripts/editor/ctest.sh",
+      "args": ["--preset", "gpu-debug"],
+      "dependsOn": "metallm: build debug",
+      "group": "test",
+      "problemMatcher": []
+    },
+    {
+      "label": "metallm: check debug",
+      "type": "process",
+      "command": "${workspaceFolder}/scripts/editor/tool.sh",
+      "args": ["${workspaceFolder}/scripts/check.sh", "debug"],
+      "problemMatcher": "$gcc"
+    },
+    {
+      "label": "metallm: format sources",
+      "type": "process",
+      "command": "${workspaceFolder}/scripts/editor/tool.sh",
+      "args": ["${workspaceFolder}/scripts/format.sh"],
+      "problemMatcher": []
+    }
+  ]
+}

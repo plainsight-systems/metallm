@@ -1,0 +1,17 @@
+/build/
+/CMakeUserPresets.json
+/compile_commands.json
+/.cache/
+/.venv/
+**/__pycache__/
+*.pyc
+.DS_Store
+.env
+.env.*
+!.env.example
+**/node_modules/
+/apps/web/dist/
+/site/dist/
+/.claude/settings.local.json
+/CLAUDE.local.md
+/.codex/config.local.toml

@@ -1,0 +1,21 @@
+# Architecture
+
+| Boundary | Responsibility |
+| --- | --- |
+| `include/metallm/`, `src/` | Native C++23 library interface, inference, and execution |
+| `src/metal/` | Metal devices, queues, pipelines, and GPU kernels |
+| `apps/cli/`, `apps/server/` | Library consumers for command-line and local HTTP access |
+| `apps/web/` | Browser interaction through the local server |
+| `site/` | Public project website |
+
+The native library is independent of HTTP transport and browser presentation.
+The CLI and server share the library; inference logic belongs behind its public
+interface. Metal resources stay alive until the GPU work using them completes.
+
+The hardware target is Apple silicon M1–M4. Host code targets ARM64. GPU paths
+use an M1-compatible baseline and select optimizations by device capabilities:
+M1 is Apple7, M2 is Apple8, and M3/M4 are Apple9.
+
+C++23 is the host language; Metal Shading Language is compiled separately.
+Deployment targets and language/compiler settings are defined in the CMake
+configuration. See [development](../development/README.md) for tool requirements.

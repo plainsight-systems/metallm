@@ -1,0 +1,22 @@
+Tool: OpenAI built-in image_gen (generate; opaque background)
+Asset: metallm-banner-v1.png
+
+Use case: ads-marketing
+Asset type: a finished, wide GitHub repository banner, approximately 3:1 landscape, for the software project metallm.
+
+Primary request: Design the visual identity of a gloriously ridiculous 1980s heavy-metal FM rock radio station, applied to an Apple Metal LLM inference project. This is sincere, playful, over-the-top concert-poster / rock-radio bumper-sticker artwork, lavishly art-directed rather than a generic technology banner.
+
+Scene/backdrop: deep near-black stage atmosphere, rolling charcoal and crimson smoke, electric-blue airbrushed lightning streaks at the sides, saturated red concert spotlights cutting through haze. Text remains extremely clear against the smoke. No people needed.
+
+Subject: the wordmark "METALLM" enormous across the center, seven letters exactly: M E T A L L M. Custom angular heavy-metal typography with sharp tips, thick polished chrome bevels, brushed steel faces, dramatic black extruded shadows, and tiny starburst specular highlights. Keep every letter unmistakable and all seven joined into one continuous readable word, with no spaces. It should evoke a beautifully painted 1987 FM station logo without copying an actual band or station logo.
+
+Name concept: METAL and LLM share the fifth letter L. The first four letters META have cool silver/blue reflections; the fifth letter L bridges silver and warm red reflections; the last two letters LM have red/chrome highlights. Make this a subtle, coherent material/color transition, not separate words. Do not add, drop, merge, or obscure a letter.
+
+Composition: very wide horizontal banner, wordmark occupying most of the width and upper-middle height, full lettering and sharp tips safely inside the canvas. Center the slogan underneath in bold, condensed, highly legible off-white capitals with restrained warm highlights. A much smaller, clean technical descriptor sits below. Strong hierarchy: wordmark first, slogan second, descriptor third. Generous safe margins, excellent readability when reduced to a GitHub README width. Deliver the artwork itself edge to edge, not a photograph of a poster or a mockup.
+
+Exact text, and no other text:
+Main wordmark: "METALLM"
+Slogan: "ALL METAL. ALL MODELS. ALL THE TIME."
+Small descriptor: "C++23 · APPLE METAL · LLM INFERENCE"
+
+Style: hand-airbrushed 1980s rock-radio advertising, spectacular dimensional chrome lettering, dramatic analog poster illustration, slight print texture, deliberate joyful excess. Rich black, silver, electric blue, and fiery red. Avoid modern startup aesthetics, circuit-board patterns, robot heads, Apple logos, actual band logos, frequency numbers, extra words, and watermarks. Opaque background.

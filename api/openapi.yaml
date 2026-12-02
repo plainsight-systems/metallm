@@ -1,0 +1,6 @@
+openapi: 3.1.0
+info:
+  title: metallm local API
+  version: 0.0.0
+  description: Contract placeholder. No endpoints are implemented yet.
+paths: {}

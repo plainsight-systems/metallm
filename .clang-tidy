@@ -1,0 +1,4 @@
+Checks: '-*,google-*,clang-diagnostic-*,clang-analyzer-*,bugprone-*,performance-*,modernize-use-nullptr,modernize-use-override'
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(^|/)(include/metallm|src|tests)/'
+FormatStyle: file

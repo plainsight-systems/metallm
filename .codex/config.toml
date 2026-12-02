@@ -1,0 +1,6 @@
+# Shared project connections; client trust remains user-controlled.
+[mcp_servers.cpp-guidelines]
+url = "http://127.0.0.1:7011"
+
+[mcp_servers.cpp-performance]
+url = "http://127.0.0.1:7015"

@@ -1,0 +1,32 @@
+name: Unit tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up build tools
+        run: brew install cmake ninja
+      - name: Configure unit tests
+        run: cmake --preset ci-unit
+      - name: Build unit tests
+        run: cmake --build --preset ci-unit
+      - name: Run unit tests
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+
+          tests = json.loads(subprocess.check_output(
+              ["ctest", "--preset", "ci-unit", "--show-only=json-v1"], text=True
+          ))["tests"]
+          if tests:
+              subprocess.run(["ctest", "--preset", "ci-unit"], check=True)
+          else:
+              print("::notice::No unit tests are registered; no tests were run.")
+          PY

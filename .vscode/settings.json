@@ -1,0 +1,45 @@
+{
+  "clangd.path": "${workspaceFolder}/scripts/editor/clangd.sh",
+  "clangd.arguments": [
+    "--background-index",
+    "--clang-tidy"
+  ],
+  "C_Cpp.intelliSenseEngine": "disabled",
+  "C_Cpp.codeAnalysis.clangTidy.enabled": false,
+  "C_Cpp.formatting": "disabled",
+  "cmake.useCMakePresets": "always",
+  "cmake.configureOnOpen": true,
+  "cmake.cmakePath": "${workspaceFolder}/scripts/editor/cmake.sh",
+  "cmake.ctestPath": "${workspaceFolder}/scripts/editor/ctest.sh",
+  "files.associations": {
+    "*.hpp": "cpp",
+    "*.metal": "metal"
+  },
+  "[cpp]": {
+    "editor.defaultFormatter": "llvm-vs-code-extensions.vscode-clangd",
+    "editor.formatOnSave": true,
+    "editor.detectIndentation": false,
+    "editor.insertSpaces": true,
+    "editor.tabSize": 2,
+    "editor.rulers": [80]
+  },
+  "[metal]": {
+    "editor.formatOnSave": false,
+    "editor.detectIndentation": false,
+    "editor.insertSpaces": true,
+    "editor.tabSize": 2,
+    "editor.rulers": [80]
+  },
+  "files.watcherExclude": {
+    "**/build/**": true,
+    "**/models/**": true,
+    "**/artifacts/**": true,
+    "**/research-raw/**": true
+  },
+  "search.exclude": {
+    "build/**": true,
+    "models/**": true,
+    "artifacts/**": true,
+    "research-raw/**": true
+  }
+}
