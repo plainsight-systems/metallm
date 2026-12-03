@@ -1,5 +1,8 @@
 # Architecture
 
+See [high-level-architecture](high-level-architecture.md) for the logical
+components, application boundaries, execution locations, and data ownership.
+
 | Boundary | Responsibility |
 | --- | --- |
 | `include/metallm/`, `src/` | Native C++23 library interface, inference, and execution |

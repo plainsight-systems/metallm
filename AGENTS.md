@@ -37,6 +37,10 @@ reading the application's setup instructions. Claude and Gemini import this file
 - **Turning READMEs into status reports.** Keep purpose, layout, usage, and
   enduring constraints. No progress summaries, completed/pending lists, dated
   verification reports, or session history. Git history is the record.
+- **Hedging architecture with exclusions and deferred decisions.** State the
+  architecture directly: responsibilities, ownership, invariants, and flows.
+  Omit descriptions of what the document does not cover and what is left for
+  later discussion. Keep open design questions in conversation or `research-raw/`.
 - **Building a second implementation to validate inference.** Use an established
   external engine as the oracle. Do not build CPU inference or reference kernels.
 - **Testing the implementation instead of its contract.** A behavior-preserving

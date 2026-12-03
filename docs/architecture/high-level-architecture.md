@@ -1,0 +1,186 @@
+# high-level-architecture
+
+metallm is a C++23 inference library with
+command-line and local web applications, targeting Apple silicon M1–M4.
+Each library instance runs on one inference Mac and supports multiple active
+requests. The Metal GPU path is primary; ANE provides an optional execution path.
+Kernels are represented as black boxes.
+
+## System and execution locations
+
+```mermaid
+flowchart TB
+    subgraph browser["Browser"]
+        web["apps/web — harness UI<br/>Cache budget, worker limit, model selection"]
+    end
+
+    subgraph mac["Inference Mac"]
+        subgraph host["CPU — native application process"]
+            cli["apps/cli — terminal input/output"]
+            server["apps/server — HTTP and streaming"]
+            subgraph library["Native library — embedded in each consuming app"]
+                entry["Request and model interface"]
+                models["Model catalog and preparation"]
+                planner["Resource planner<br/>Eligibility, reservations, admission limits"]
+                text["Prompt formatting, tokenization,<br/>incremental text decoding"]
+                inference["Request state and scheduler<br/>Prefill / decode orchestration"]
+                runtime["Execution and resource runtime<br/>Memory, submissions, completion"]
+                metal["Metal adapter"]
+                anehost["Optional ANE integration"]
+            end
+        end
+        files[("Local storage<br/>Weights, model and tokenizer metadata")]
+        gpu["GPU — Metal kernel black boxes<br/>Model computation and token selection"]
+        ane["ANE — optional compiled subgraphs"]
+    end
+
+    web <-->|"HTTP requests / streamed results"| server
+    cli <--> entry
+    server <--> entry
+    entry <--> models
+    entry <-->|"Settings / capacity and eligibility"| planner
+    models -->|"Model requirements"| planner
+    runtime -->|"Capabilities / memory accounting"| planner
+    planner -->|"Reservation plan"| runtime
+    planner -->|"Admission limits"| inference
+    entry <--> text
+    text <--> inference
+    entry <--> inference
+    files --> models
+    models -->|"Prepared model and execution description"| runtime
+    models -->|"Tokenizer and prompt metadata"| text
+    inference <-->|"Work and completion"| runtime
+    runtime <--> metal
+    runtime <-.-> anehost
+    metal <-->|"Submission / results"| gpu
+    anehost <-.-> ane
+
+    site["site — public project pages<br/>Hosted on GitHub Pages; viewed in a browser"]
+```
+
+Solid edges show the primary path; dashed edges show optional ANE integration.
+The boxes represent logical responsibilities. CLI and server are separate
+executables: each embeds its own library instance and owns its loaded models
+and resources. The web UI uses the server. The public site explains the project.
+
+## Responsibilities and placement
+
+| Component | Where it runs | Responsibility and ownership |
+| --- | --- | --- |
+| Harness UI (`apps/web/`) | Browser | Cache budget, active-worker limit and model selection; display eligible models, capacity decisions, streamed text and metrics. |
+| CLI (`apps/cli/`) | Mac CPU, CLI process | Arguments, terminal interaction, library lifetime and result presentation. |
+| Server (`apps/server/`) | Mac CPU, server process | Serve the built web UI, provide loopback HTTP access and streaming, manage connection lifetime, and translate through the shared `api/` contract. |
+| Model catalog and preparation (`src/models/`) | CPU control; accelerator work submitted through runtime when needed | Inspect candidate model metadata and requirements before loading full weights. Resolve architecture, tensors and tokenizer/configuration; own loaded-model identity and metadata. |
+| Resource planner (`src/runtime/`) | CPU | Combine user settings, model requirements and device capacity into load eligibility, reservation plans and admission limits. The same decisions serve every app. |
+| Text processing (`src/tokenizer/`) | CPU | Own model-compatible prompt formatting and encoding, per-request incremental decoding, and text-stop handling for all apps. |
+| Inference control (`src/inference/`) | CPU | Admit multiple active requests within the plan; schedule prefill/decode, apply sampling policy and handle cancellation. Own each sequence's logical state, including KV or recurrent-state identity. |
+| Execution and memory (`src/runtime/`) | CPU | Prepare execution from model operations and device capabilities; allocate backing storage, track dependencies, submit work, and retire resources after completion. |
+| Metal adapter (`src/metal/`) | CPU | Own Metal devices, queues, pipelines and resource bindings; report completed work or execution errors. |
+| Kernel operations (`src/metal/`) | GPU | Execute the model's numerical operations, state updates, logit processing, and token selection. |
+| Optional ANE integration | CPU submission; ANE execution where supported | Execute selected compiled subgraphs and coordinate their data and completion with the runtime. |
+| Project website (`site/`) | GitHub Pages and visitor's browser | Explain the project independently of the local harness applications. |
+
+`include/metallm/` exposes the library boundary. `src/core/` supplies common types
+and tensor metadata. The library emits
+request results, errors, and timing observations independently of HTTP or UI.
+
+## Configuration and resource decisions
+
+The web UI exposes a sequence-cache budget and an active-worker limit. Here,
+**worker** means an active inference request.
+**Cache** means persistent KV and other sequence state, including retained
+prefixes when enabled. Weights and transient execution scratch have separate
+budgets. The cache budget is shared across requests.
+
+The algorithmic decision engine is the CPU-side resource planner in the native
+library. The UI sends preferences and displays its results; the CLI uses the same
+policy. Multiple requests remain active while the scheduler interleaves or
+batches their accelerator work. Requests using the same loaded model share its
+weights and retain independent sequence state.
+
+| Planner input | Decision it informs |
+| --- | --- |
+| Cache budget, worker cap, context/output limits | Sequence capacity and request admission bounds. |
+| Model architecture, tensor formats and execution requirements | Supported models, prepared weight size and per-sequence state cost. |
+| Device capabilities, usable memory budget and current reservations | Which candidate models can be loaded alongside existing allocations. |
+| Prefill/decode shapes and allowed work in flight | Scratch, staging and submission reservations. |
+| Runtime allocation and completion observations | Recheck capacity and release reservations when resources become reusable. |
+
+The planner accounts for prepared weights, the cache pool, execution scratch,
+loading/conversion peaks, host overhead and memory headroom. Cache capacity
+depends on the model, representation and context length. Model eligibility is
+evaluated against the combined footprint of existing resources and the candidate
+model under the configured workload limits.
+
+Settings produce a capacity preview with model eligibility and reasons for
+exclusion, estimated memory use, and the effective request/context limits. The
+planner requires complete resource requirements before marking a model eligible.
+Applying a configuration revalidates it and establishes runtime reservations;
+admission charges each reservation against the available capacity. A reservation
+accounts for budget; the runtime acquires the physical backing. Allocation
+failure releases partial reservations and returns an error.
+
+Settings changes also go through the planner. Lower limits stop incompatible new
+admissions; live state is retained until its users finish. A change that requires
+draining or reloading is reported to the UI before application. Requested and
+effective limits remain visible.
+
+## Model and request flows
+
+**Model preparation.** An app asks the library to load a model from local
+storage. Model preparation resolves the architecture, weights, tokenizer and
+configuration together. The planner checks eligibility against the applied
+configuration and current reservations. The runtime prepares the resources
+required by the accepted plan before admitting inference.
+File parsing and tokenization stay on the CPU; any weight transformation assigned
+to an accelerator is submitted through the same runtime boundary.
+
+**Generation.** The app submits input and generation options. Text processing
+produces token IDs; inference control admits the request within the worker cap
+and available sequence/scratch reservations, or leaves it in a bounded queue.
+Requests that cannot fit the configured limits are rejected with a reason.
+The scheduler interleaves prefill and decode across active requests; compatible
+work is grouped according to the resource plan. Each request keeps independent
+sequence and sampling state. Prefill establishes sequence state and produces the first
+prediction. Decode then consumes generated tokens and advances that state.
+The CPU supplies sampling settings; logit processing, filtering, and token
+selection run on the GPU. Logits stay on the GPU through token selection.
+Selected IDs and requested output metadata become
+available to the CPU after completion. Incremental decoding turns IDs into text
+for the app's stream.
+
+**Completion and cancellation.** Normal stopping, a limit, cancellation, or an
+execution error ends the request with an explicit result. Cancellation stops
+scheduling new work; already submitted work retains its resources until it
+finishes. Output buffering is bounded: a slow consumer applies backpressure to
+that request, and a disconnected server client releases its request through
+cancellation. Terminal results distinguish successful completion, cancellation,
+and failure.
+
+## Memory and the kernel boundary
+
+The runtime owns physical allocations; model and request objects own their
+logical use. Weights have model lifetime, sequence state has request or retained
+context lifetime, and transient activations/scratch have execution lifetime.
+In-flight submissions retain every resource they use, including during unload
+or cancellation.
+
+Apple silicon CPU and GPU resources use unified system memory. Storage modes
+control access, and the runtime enforces dependencies and resource lifetimes.
+[Apple GPU storage modes](https://developer.apple.com/documentation/metal/choosing-a-resource-storage-mode-for-apple-gpus)
+
+The generation path keeps weights, sequence tensors, and intermediate
+activations available to accelerator work between steps. Host interaction carries
+input tokens, control metadata, selected output tokens, and explicitly requested
+diagnostics. GPU registers and on-chip scratch remain internal to the kernel
+black boxes.
+
+Each black box has defined input/output tensor meanings, supported shapes and
+representations, state mutations, scratch needs, dependencies, and a completion
+signal. The runtime uses these contracts to schedule execution and manage memory.
+
+ANE/GPU handoffs belong inside execution: representation conversion, backing
+storage, synchronization, and any duplicate weights must be accounted for there.
+Apple's Metal ML passes execute compiled models and select an engine at runtime;
+execution observations identify actual placement.
+[Apple ML passes](https://developer.apple.com/documentation/metal/machine-learning-passes)
