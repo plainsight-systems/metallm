@@ -20,7 +20,7 @@ flowchart TB
             server["apps/server — HTTP and streaming"]
             subgraph library["Native library — embedded in each consuming app"]
                 entry["Request and model interface"]
-                models["Model catalog and preparation"]
+                models["Model acquisition, catalog and resolution"]
                 planner["Resource planner<br/>Eligibility, reservations, admission limits"]
                 text["Prompt formatting, tokenization,<br/>incremental text decoding"]
                 inference["Request state and scheduler<br/>Prefill / decode orchestration"]
@@ -47,7 +47,7 @@ flowchart TB
     text <--> inference
     entry <--> inference
     files --> models
-    models -->|"Prepared model and execution description"| runtime
+    models -->|"Resolved model and artifact lease"| runtime
     models -->|"Tokenizer and prompt metadata"| text
     inference <-->|"Work and completion"| runtime
     runtime <--> metal
@@ -70,11 +70,11 @@ and resources. The web UI uses the server. The public site explains the project.
 | Harness UI (`apps/web/`) | Browser | Model directory, cache budget, active-worker limit and model selection; display eligible models, capacity decisions, streamed text and metrics. |
 | CLI (`apps/cli/`) | Mac CPU, CLI process | Arguments, terminal interaction, library lifetime and result presentation. |
 | Server (`apps/server/`) | Mac CPU, server process | Serve the built web UI, provide loopback HTTP access and streaming, manage connection lifetime, and translate through the shared `api/` contract. |
-| Model catalog and preparation (`src/models/`) | CPU control; accelerator work submitted through runtime when needed | Inspect candidate model metadata and requirements before loading full weights. Resolve architecture, tensors and tokenizer/configuration; own loaded-model identity and metadata. |
+| Model acquisition, catalog and resolution (`src/models/`) | CPU | Acquire and inspect model artifacts before loading full weights. Resolve architecture, tensors and tokenizer/configuration; own artifact and model identity and metadata. |
 | Resource planner (`src/runtime/`) | CPU | Combine user settings, model requirements and device capacity into load eligibility, reservation plans and admission limits. The same decisions serve every app. |
 | Text processing (`src/tokenizer/`) | CPU | Own model-compatible prompt formatting and encoding, per-request incremental decoding, and text-stop handling for all apps. |
 | Inference control (`src/inference/`) | CPU | Admit multiple active requests within the plan; schedule prefill/decode, apply sampling policy and handle cancellation. Own each sequence's logical state, including KV or recurrent-state identity. |
-| Execution and memory (`src/runtime/`) | CPU | Prepare execution from model operations and device capabilities; allocate backing storage, track dependencies, submit work, and retire resources after completion. |
+| Execution and memory (`src/runtime/`) | CPU control; accelerator work for preparation | Prepare execution from resolved models and device capabilities: map or materialize weights, transform layouts and create executable resources. Allocate backing storage, track dependencies, submit work, and retire resources after completion. |
 | Metal adapter (`src/metal/`) | CPU | Own Metal devices, queues, pipelines and resource bindings; report completed work or execution errors. |
 | Kernel operations (`src/metal/`) | GPU | Execute the model's numerical operations, state updates, logit processing, and token selection. |
 | Optional ANE integration | CPU submission; ANE execution where supported | Execute selected compiled subgraphs and coordinate their data and completion with the runtime. |
@@ -136,7 +136,7 @@ Model files enter through the
 provides immutable artifacts and inspected model descriptions.
 
 **Model preparation.** An app asks the library to load a model from local
-storage. Model preparation resolves the architecture, weights, tokenizer and
+storage. Model resolution interprets the architecture, weights, tokenizer and
 configuration together. The planner checks eligibility against the applied
 configuration and current reservations. The runtime prepares the resources
 required by the accepted plan before admitting inference.

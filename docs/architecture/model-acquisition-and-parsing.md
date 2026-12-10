@@ -63,18 +63,22 @@ renders progress, inspection results, and eligibility reasons.
 
 ### Model directory configuration
 
-`ModelStoreConfig.model_directory` sets the model store root. Library callers
-supply it directly, the CLI exposes `--model-dir`, and the web UI updates it
-through the server's configuration interface. The path belongs to the filesystem
-of the process hosting the library; a web selection refers to the server's disk.
+`ModelStoreConfig.model_directory` sets the model store root. The library has no
+default: every caller supplies the root explicitly. The CLI exposes `--model-dir`,
+and the web UI updates it through the server's configuration interface. The path
+belongs to the filesystem of the process hosting the library; a web selection
+refers to the server's disk.
+
+Development builds of the CLI and server default to the repository's ignored
+`models/` directory. The build configuration supplies that path to the
+applications; release builds have no default and require `--model-dir`.
 
 The configured root contains `staging/`, `artifacts/`, and `derived/`. The library
 validates access and initializes the store before applying the setting, then
 reports the effective directory to callers. Changing the root applies to new
 operations; existing transfers, artifact handles and prepared models retain
 their original store ownership through completion. Existing files stay in their
-original location. The repository's ignored `models/` directory is a development
-location that can be selected through this same configuration.
+original location.
 
 ### Acquire and inspect
 
