@@ -16,6 +16,13 @@ that establishes real boundaries work together. State what each check observes;
 do not turn an end-to-end result into evidence for an unobserved internal change.
 Use the checks appropriate to the change, rerunning after a relevant fix or failure.
 
+For model acquisition and parsing, use at most one local integration probe:
+acquire a small fixture from a controlled source, publish it into a configured
+temporary model store, and inspect it through the public library interface.
+Keep parser results, rejected inputs, artifact completeness, cancellation and
+ownership behavior in focused contract tests. Transport and filesystem wrappers
+do not each get an integration test.
+
 Inference validation uses an established external engine such as vLLM. Match
 weights, tokenizer, inputs, chat template, precision, and generation settings.
 Compare logits or probabilities when exposed; define tolerances for the actual

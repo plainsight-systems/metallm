@@ -1,0 +1,239 @@
+# model-acquisition-and-parsing
+
+metallm acquires model files into an immutable local artifact store, reads them
+through format-specific readers, and exposes a common model description to the
+catalog and resource planner. The original payload encoding is preserved through
+inspection. Execution preparation produces the representations required by the
+chosen kernels or framework runtime.
+
+## Workflow and execution locations
+
+```mermaid
+flowchart TB
+    ui["Browser UI"]
+    subgraph cpu["Inference Mac — CPU"]
+        cli["CLI"]
+        server["Local server"]
+        acquisition["Acquisition service<br/>Resolve, discover files, transfer, verify"]
+        readers["Format readers<br/>Discover dependencies and inspect"]
+        artifact["ModelArtifact<br/>Identity, files, metadata, representations"]
+        adapter["Model adapter<br/>Architecture, tensor roles, tokenizer, state"]
+        catalog["Model catalog<br/>Availability, compatibility, load eligibility"]
+        planner["Resource planner"]
+        prepare["Execution preparation"]
+        runtime["Prepared model and execution runtime"]
+    end
+    remote["Remote source<br/>Hugging Face / HTTPS"]
+    local["Existing local files"]
+    subgraph disk["Local storage"]
+        staging["Private staging area"]
+        store["Immutable artifact store"]
+        derived["Derived execution assets"]
+    end
+    accelerators["GPU / optional ANE"]
+
+    ui <-->|"HTTP controls and progress"| server
+    cli <--> acquisition
+    server <--> acquisition
+    remote --> acquisition
+    local --> acquisition
+    acquisition <--> staging
+    acquisition <-->|"Metadata / required files"| readers
+    acquisition -->|"Publish complete artifact"| store
+    store --> readers
+    readers --> artifact
+    artifact --> adapter
+    artifact --> catalog
+    adapter -->|"Resolved model description"| planner
+    planner -->|"Eligibility and memory estimate"| catalog
+    cli <--> catalog
+    server <--> catalog
+    planner -->|"Accepted reservation plan"| prepare
+    artifact --> prepare
+    prepare <--> derived
+    prepare --> runtime
+    prepare <-->|"Conversion or compilation work"| accelerators
+    runtime <--> accelerators
+```
+
+Acquisition, parsing, model resolution, and planning run on the CPU. Preparation
+coordinates CPU work and accelerator work through the execution runtime. The CLI
+and server use the same library operations; the web UI sends selections and
+renders progress, inspection results, and eligibility reasons.
+
+### Model directory configuration
+
+`ModelStoreConfig.model_directory` sets the model store root. Library callers
+supply it directly, the CLI exposes `--model-dir`, and the web UI updates it
+through the server's configuration interface. The path belongs to the filesystem
+of the process hosting the library; a web selection refers to the server's disk.
+
+The configured root contains `staging/`, `artifacts/`, and `derived/`. The library
+validates access and initializes the store before applying the setting, then
+reports the effective directory to callers. Changing the root applies to new
+operations; existing transfers, artifact handles and prepared models retain
+their original store ownership through completion. Existing files stay in their
+original location. The repository's ignored `models/` directory is a development
+location that can be selected through this same configuration.
+
+### Acquire and inspect
+
+1. **Resolve the selection.** Resolve the source, revision and selected model
+   variant into a download plan. Hugging Face branches/tags resolve to a commit;
+   a quantization or filename selector identifies files within that revision.
+   Explicit dependencies from other sources carry their own pinned identities.
+2. **Discover the complete file set.** Read package metadata in staging and let
+   the appropriate reader identify required shards, external tensor data,
+   configuration, tokenizer assets and program files. Follow dependencies until
+   the selected package is complete. The plan records paths, roles, expected
+   sizes, source validators and available digests.
+3. **Acquire into staging.** Stream files with bounded buffers and bounded
+   transfer concurrency. Local import creates a store-owned snapshot of the
+   selected files. Progress and cancellation are observable for each operation.
+4. **Verify and publish.** Verify transferred lengths and available source
+   digests, calculate local content digests, and close the manifest over the
+   required file set. Publish the immutable artifact manifest atomically after
+   all referenced files are complete. Readers opening the artifact see the
+   complete set. The acquisition result is an `ArtifactHandle`.
+5. **Inspect.** Format readers validate the completed files and produce an
+   immutable `ModelArtifact`. Tensor payloads remain in their source storage;
+   readers build metadata and storage indexes. The catalog records inspection
+   results and structured compatibility information.
+
+Metadata discovery establishes acquisition dependencies. Full inspection checks
+the actual files, tensor extents, and cross-file consistency. A completed download
+can therefore have a parsing error or unsupported encoding recorded separately.
+
+### Resolve and prepare for loading
+
+1. The model adapter interprets the inspected representations: architecture,
+   tensor roles, quantization relationships, tokenizer identity, input/output
+   bindings and persistent sequence state.
+2. The resource planner combines that description with execution capabilities,
+   cache budget, worker limit, context limits and current reservations. It
+   accounts for startup peaks as well as the prepared model and request state.
+3. On load, the runtime revalidates the plan and acquires reservations.
+   Preparation maps or reads weights, performs required transformations, and
+   establishes executable resources and bindings.
+4. A `PreparedModel` becomes available for admission after preparation completes.
+   Its owners retain source mappings and derived assets for as long as execution
+   needs them. Failure unwinds partial resources and reservations.
+
+## Common model artifact
+
+`ModelArtifact` is an immutable description with a common envelope and typed
+representations. A package can expose several representations; preparation
+selects the compatible representation explicitly.
+
+| Part | Contents and invariant |
+| --- | --- |
+| Identity and manifest | Artifact ID, source identities, resolved revisions, selected variant, file roles, paths, lengths and content digests. Source validators and content digests have distinct fields. |
+| Metadata | Typed source metadata with provenance, plus references to configuration, tokenizer, prompt-template and generation assets. |
+| `TensorSet` | Named tensors referring to storage objects. Descriptors preserve dimensions, dimension order, strides where applicable, byte order, source encoding and validated storage extents. Shared-storage aliases remain explicit. |
+| `GraphProgram` | Graph dialect/version, operator domains and versions, functions/subgraphs, attributes, typed inputs/outputs, symbolic dimensions, and initializer/storage bindings. |
+| `FrameworkProgram` | Source or compiled form, framework identity, package files, compatibility requirements, entry points and input/output/state bindings exposed by the framework. Internal weights remain framework-owned assets. |
+| Backing owner | Artifact lease, open files, mappings and bounded decoded storage that keep every descriptor or borrowed view valid. |
+
+Storage references distinguish file ranges, shared storage views, embedded values
+and encoded payloads requiring materialization. Shape and byte extent are
+separate: block quantization includes packing and auxiliary data, and strided
+views can share storage. Readers preserve source encodings; adapters resolve
+relationships such as packed weights with separate scales or zero points.
+
+The model adapter produces a `ResolvedModel` from these descriptions. It owns
+semantic tensor-name mapping, cross-tensor shape checks, tied-weight relationships,
+graph interpretation, and tokenizer/configuration consistency. It also establishes
+the generation bindings: prefill/decode inputs, persistent state, and logits for
+GPU sampling. Execution preparation owns layout conversion and compiled-resource
+creation.
+
+## Format reader responsibilities
+
+| Reader | Acquisition dependencies | Inspection and representation |
+| --- | --- | --- |
+| GGUF | Selected file or complete split set; associated assets named by the package | Validate headers, typed metadata, tensor directory, block encodings and split consistency. Produce a `TensorSet` with architecture/tokenizer metadata. |
+| Safetensors package | Selected tensor files, shard index, model/quantization configuration and tokenizer assets | Validate JSON directories and payload extents; reconcile shard index and actual tensors. Produce a `TensorSet` while preserving packing carriers and auxiliary tensors. |
+| PyTorch checkpoint | Selected checkpoint shards, storage records, model configuration and tokenizer assets | Interpret the supported declarative state-dictionary serialization: tensor reconstruction records, storage IDs, offsets, dimensions and strides. Produce a `TensorSet` preserving storage sharing. Unsupported serialized objects receive a typed compatibility error. |
+| ONNX | Graph file and its external-data dependencies | Parse graph/operator versions, nested graphs, attributes, input/output shapes and initializers. Produce a `GraphProgram` with embedded or external tensor bindings. |
+| Core ML | Model specification/package, referenced weights and functions, or compiled package | Produce a `FrameworkProgram` with model type, metadata and bindings. Inspectable graph forms also expose a `GraphProgram`. Preparation compiles source packages or loads compatible compiled packages. |
+
+PyTorch inspection uses a restricted declarative state-dictionary reader. Its
+accepted profile specifies archive layouts/compression, serialization opcodes,
+built-in tensor reconstruction records and tensor layouts. Unsupported custom
+objects receive a compatibility error. Model semantics come from registered
+adapters. ONNX external-data references resolve within the acquired package.
+Core ML loading and compilation remain in the framework adapter. Each reader
+declares its accepted format versions and encoding features and returns a precise
+unsupported-feature result otherwise.
+
+## Interfaces and ownership
+
+These operations define the logical library interfaces and their results.
+
+| Interface | Inputs → outputs | Owner and responsibility |
+| --- | --- | --- |
+| Source resolver | `SourceRequest`, variant selection → `DownloadPlan` | Acquisition owns remote identity, credentials, revision resolution and transport metadata. Credentials remain outside persisted manifests and progress events. |
+| Dependency discovery | Bounded package metadata → required file references | Readers interpret manifests, shard indexes and external references; acquisition resolves and fetches those files. |
+| Acquisition service | `DownloadPlan`, cancellation → operation progress and `ArtifactHandle` | Own transfers, staging, verification and publication. A writer lock for the resolved source and selection coordinates concurrent acquisitions. |
+| Artifact store | `ModelStoreConfig`, artifact ID → `ArtifactHandle` | Own the configured root, immutable files, manifests and leases. Deletion waits for readers and prepared models to release their leases. |
+| Format reader | `ArtifactHandle`, parsing limits → `ModelArtifact` | Own format validation and metadata/index construction. Retain backing ownership for views. |
+| Model adapter | `ModelArtifact`, model selection → `ResolvedModel` | Own model semantics and compatibility with available execution implementations. |
+| Resource planner | `ResolvedModel`, capabilities, user settings, current usage → eligibility and `LoadPlan` | Own memory estimates, reservations and admission limits. Every plan identifies its source artifact and settings. |
+| Execution preparation | Artifact lease and accepted `LoadPlan` → `PreparedModel` | Own mapping, materialization, transformation, framework compilation and device resource setup. |
+| Model catalog | Source/artifact IDs → availability, inspection, compatibility, eligibility and operation progress | Own the application-facing view; return reasons alongside each decision. |
+
+The configured model directory separates staging, original artifacts and derived
+execution assets. Original artifacts are immutable. Derived assets are keyed by
+source content, transformation version/options, encoding, and relevant
+device/OS/compiler compatibility. The runtime retains each mapping or resource
+through its final asynchronous consumer. Mapping size, resident memory and
+planner reservations are tracked separately.
+
+## Completion, failure and resource rules
+
+- **Resume preserves identity.** A persisted partial transfer records its source
+  identity, validator and verified length. Resume requires matching identity and
+  a valid server range response; changed content or incompatible responses cause
+  a clean restart. Local content hashes identify bytes; expected source digests
+  provide the comparison for integrity verification.
+- **Publication is transactional.** Completed files are published before their
+  artifact manifest. Interrupted operations retain eligible resumable data in
+  staging. Retry reconciles already verified files and publishes one complete
+  manifest. Acquisition reports success only after publication.
+- **Operations are bounded.** Transfer buffers, concurrent downloads, disk use,
+  metadata sizes and nesting, tensor counts, and decoded temporary storage have
+  explicit limits. Download concurrency is separate from inference worker count.
+  Artifact-store disk limits are separate from the inference sequence-cache budget.
+- **References stay within their artifact.** Package paths, shard references,
+  archive members and symlink resolution are validated against the store root.
+  Tensor address calculations use checked arithmetic and the size of the same
+  owned backing used for access.
+- **Compatibility is explicit.** Acquisition completeness, structural validity,
+  model support, device compatibility and memory eligibility are separate results.
+  Insufficient metadata produces an incomplete assessment with named missing
+  requirements. A load requires a complete, accepted resource plan.
+- **Cancellation has one terminal result.** Before publication, cancellation
+  ends acquisition with resumable staging retained according to disk policy.
+  Publication is the success boundary; cancellation after it observes completion.
+  During preparation, submitted accelerator work retains its resources until
+  completion, then releases reservations. Errors identify stage, artifact/file,
+  cause and retryability.
+
+## Design basis
+
+| Engine mechanism | Decision in metallm |
+| --- | --- |
+| vLLM resolves model, configuration and tokenizer repositories individually; llama.cpp builds HF URLs and snapshot paths from a resolved commit. [vLLM source](https://github.com/vllm-project/vllm/blob/36b0fd4d9409bb0c50543d19bd2a5f0c0dc36a7a/vllm/config/model.py#L637-L725), [llama.cpp source](https://github.com/ggml-org/llama.cpp/blob/de96f03cdc2114d6f00a2eae251e8ec800957907/common/hf-cache.cpp#L282-L352) | Record identity for every constituent source and distinguish revision from model-variant selection. |
+| HF snapshot acquisition assembles individually downloaded files, with offline completeness checks dependent on cached file listings. [Hub source](https://github.com/huggingface/huggingface_hub/blob/1cf47c3b88b1e2545194c2d5312c1d7f9ed89a4e/src/huggingface_hub/_snapshot_download.py#L522-L606) | Publish a manifest covering the complete selected artifact as the acquisition success boundary. |
+| vLLM's GGUF plugin builds a model-specific name/layout plan before constructing and loading the model. [Plugin source](https://github.com/vllm-project/vllm-gguf-plugin/blob/497542d12327a67f806345438238ea702cadd824/vllm_gguf_plugin/loader.py#L159-L232) | Keep container inspection, semantic adaptation and execution preparation as distinct interfaces. |
+| vLLM's PyTorch iterator uses `torch.load(weights_only=True)` to reconstruct a shard dictionary. [Checkpoint reader](https://github.com/vllm-project/vllm/blob/36b0fd4d9409bb0c50543d19bd2a5f0c0dc36a7a/vllm/model_executor/model_loader/weight_utils.py#L1452-L1499) | Define the native reader's accepted serialization profile explicitly and preserve storage/view relationships. |
+| llama.cpp transfers mappings used by mapped buffers into the loaded model's ownership. [Loader source](https://github.com/ggml-org/llama.cpp/blob/de96f03cdc2114d6f00a2eae251e8ec800957907/src/llama-model.cpp#L2159-L2183) | Retain backing owners through prepared-model lifetime and final in-flight use. |
+
+## Format references
+
+- [GGUF specification](https://github.com/ggml-org/ggml/blob/bb877c0c51f38c52ee2d5e41d58e3d0c20f3fed4/docs/gguf.md)
+- [Safetensors format](https://github.com/safetensors/safetensors/blob/4d5192420099720383d9447b165348b0328ec8fc/README.md#format)
+- [PyTorch serialization and storage sharing](https://docs.pytorch.org/docs/2.15/notes/serialization.html)
+- [ONNX external tensor data](https://onnx.ai/onnx/repo-docs/ExternalData.html)
+- [Core ML model specification](https://apple.github.io/coremltools/mlmodel/Format/Model.html)
+- [Hugging Face revision-specific downloads](https://huggingface.co/docs/huggingface_hub/guides/download)

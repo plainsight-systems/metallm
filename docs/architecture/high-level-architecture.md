@@ -67,7 +67,7 @@ and resources. The web UI uses the server. The public site explains the project.
 
 | Component | Where it runs | Responsibility and ownership |
 | --- | --- | --- |
-| Harness UI (`apps/web/`) | Browser | Cache budget, active-worker limit and model selection; display eligible models, capacity decisions, streamed text and metrics. |
+| Harness UI (`apps/web/`) | Browser | Model directory, cache budget, active-worker limit and model selection; display eligible models, capacity decisions, streamed text and metrics. |
 | CLI (`apps/cli/`) | Mac CPU, CLI process | Arguments, terminal interaction, library lifetime and result presentation. |
 | Server (`apps/server/`) | Mac CPU, server process | Serve the built web UI, provide loopback HTTP access and streaming, manage connection lifetime, and translate through the shared `api/` contract. |
 | Model catalog and preparation (`src/models/`) | CPU control; accelerator work submitted through runtime when needed | Inspect candidate model metadata and requirements before loading full weights. Resolve architecture, tensors and tokenizer/configuration; own loaded-model identity and metadata. |
@@ -86,7 +86,11 @@ request results, errors, and timing observations independently of HTTP or UI.
 
 ## Configuration and resource decisions
 
-The web UI exposes a sequence-cache budget and an active-worker limit. Here,
+The model directory is library configuration, set directly by library callers,
+through the CLI, or through the web UI's server configuration. It identifies the
+model store on the inference Mac.
+
+The web UI also exposes a sequence-cache budget and an active-worker limit. Here,
 **worker** means an active inference request.
 **Cache** means persistent KV and other sequence state, including retained
 prefixes when enabled. Weights and transient execution scratch have separate
@@ -126,6 +130,10 @@ draining or reloading is reported to the UI before application. Requested and
 effective limits remain visible.
 
 ## Model and request flows
+
+Model files enter through the
+[acquisition and parsing workflow](model-acquisition-and-parsing.md), which
+provides immutable artifacts and inspected model descriptions.
 
 **Model preparation.** An app asks the library to load a model from local
 storage. Model preparation resolves the architecture, weights, tokenizer and
