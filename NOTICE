@@ -16,6 +16,10 @@ The build downloads Apple's metal-cpp headers, release metal-cpp_macOS26_iOS26,
 commit f567ed836e4cbb85788c42115a2682bbe68097ee, under Apache-2.0.
 Source: https://github.com/apple/metal-cpp
 Its original LICENSE.txt remains in the downloaded source directory.
+Test builds download GoogleTest v1.18.0, commit
+063de7e9578f82b369302001269680b4b1553359, under BSD-3-Clause.
+Source: https://github.com/google/googletest
+It is used only by unit tests and is not distributed with the library.
 Apple SDKs and developer tools remain subject to their respective terms.
 
 Model weights are not bundled and retain their upstream licenses.

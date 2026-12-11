@@ -54,6 +54,15 @@ clangd uses build/debug/compile_commands.json through .clangd. Use the LLVM
 clangd from `brew --prefix llvm@22` in your editor. clang-tidy uses the same database
 and receives the selected SDK's system include path when run by check.sh.
 
+## Command-line application
+
+The `metallm` executable (build/<preset>/apps/cli/metallm) acquires, imports,
+lists, inspects, plans and deletes artifacts in a model store. Debug builds
+default `--model-dir` to the repository's ignored `models/`; release builds
+require it. `metallm` without arguments prints the commands. The Hugging Face
+token comes from `--hf-token-file` or the `HF_TOKEN` variable of that command;
+the library itself never reads the environment.
+
 ## VS Code
 
 Open the repository folder in VS Code. Install the extensions recommended by

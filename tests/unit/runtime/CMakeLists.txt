@@ -1,0 +1,2 @@
+metallm_add_unit_test(metallm_runtime_tests
+    planner_test.cpp)

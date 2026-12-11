@@ -12,7 +12,25 @@ set_tests_properties(toolchain.host PROPERTIES LABELS "integration;host;toolchai
 
 metallm_add_metal_library(metallm_smoke "${CMAKE_CURRENT_SOURCE_DIR}/integration/smoke.metal")
 add_dependencies(metallm_toolchain metallm_smoke)
+# The single acquisition integration probe (host only).
+add_executable(metallm_acquisition_probe integration/acquisition_probe_test.cpp)
+target_link_libraries(metallm_acquisition_probe PRIVATE
+    metallm::metallm metallm_build_options GTest::gtest_main)
+target_include_directories(metallm_acquisition_probe PRIVATE
+    "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/tests")
+gtest_discover_tests(metallm_acquisition_probe PROPERTIES LABELS integration)
+
 if(METALLM_GPU_TESTS)
     add_test(NAME toolchain.gpu COMMAND metallm_toolchain "${metallm_smoke_PATH}")
     set_tests_properties(toolchain.gpu PROPERTIES LABELS "integration;gpu;toolchain" TIMEOUT 30)
+
+    # Preparation on the real Metal device with the test-only execution
+    # implementation.
+    add_executable(metallm_preparation_gpu_tests integration/preparation_gpu_test.cpp)
+    target_link_libraries(metallm_preparation_gpu_tests PRIVATE
+        metallm::metallm metallm_build_options GTest::gtest_main)
+    target_include_directories(metallm_preparation_gpu_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/tests")
+    gtest_discover_tests(metallm_preparation_gpu_tests
+        PROPERTIES LABELS gpu)
 endif()

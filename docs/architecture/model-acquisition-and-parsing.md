@@ -16,7 +16,7 @@ flowchart TB
         server["Local server"]
         acquisition["Acquisition service<br/>Resolve, discover files, transfer, verify"]
         readers["Format readers<br/>Discover dependencies and inspect"]
-        artifact["ModelArtifact<br/>Identity, files, metadata, representations"]
+        artifact["ArtifactDescription<br/>Identity, files, metadata, representations"]
         adapter["Model adapter<br/>Architecture, tensor roles, tokenizer, state"]
         catalog["Model catalog<br/>Availability, compatibility, load eligibility"]
         planner["Resource planner"]
@@ -29,6 +29,7 @@ flowchart TB
         staging["Private staging area"]
         store["Immutable artifact store"]
         derived["Derived execution assets"]
+        index["Model index<br/>Recorded descriptions"]
     end
     accelerators["GPU / optional ANE"]
 
@@ -42,14 +43,15 @@ flowchart TB
     acquisition -->|"Publish complete artifact"| store
     store --> readers
     readers --> artifact
-    artifact --> adapter
-    artifact --> catalog
+    artifact -->|"Record once"| index
+    index -->|"Lease-free description"| catalog
+    index --> adapter
     adapter -->|"Resolved model description"| planner
     planner -->|"Eligibility and memory estimate"| catalog
     cli <--> catalog
     server <--> catalog
     planner -->|"Accepted reservation plan"| prepare
-    artifact --> prepare
+    store -->|"Lease and mapped weights"| prepare
     prepare <--> derived
     prepare --> runtime
     prepare <-->|"Conversion or compilation work"| accelerators
@@ -73,7 +75,7 @@ Development builds of the CLI and server default to the repository's ignored
 `models/` directory. The build configuration supplies that path to the
 applications; release builds have no default and require `--model-dir`.
 
-The configured root contains `staging/`, `artifacts/`, and `derived/`. The library
+The configured root contains `staging/`, `artifacts/`, `derived/` and `index/`. The library
 validates access and initializes the store before applying the setting, then
 reports the effective directory to callers. Changing the root applies to new
 operations; existing transfers, artifact handles and prepared models retain
@@ -86,7 +88,8 @@ original location.
    variant into a download plan. Hugging Face branches/tags resolve to a commit;
    a quantization or filename selector identifies files within that revision.
    Explicit dependencies from other sources carry their own pinned identities.
-2. **Discover the complete file set.** Read package metadata in staging and let
+2. **Discover the complete file set.** Read bounded package-metadata ranges from
+   the source into memory (range requests for remote sources) and let
    the appropriate reader identify required shards, external tensor data,
    configuration, tokenizer assets and program files. Follow dependencies until
    the selected package is complete. The plan records paths, roles, expected
@@ -96,13 +99,17 @@ original location.
    selected files. Progress and cancellation are observable for each operation.
 4. **Verify and publish.** Verify transferred lengths and available source
    digests, calculate local content digests, and close the manifest over the
-   required file set. Publish the immutable artifact manifest atomically after
-   all referenced files are complete. Readers opening the artifact see the
-   complete set. The acquisition result is an `ArtifactHandle`.
-5. **Inspect.** Format readers validate the completed files and produce an
-   immutable `ModelArtifact`. Tensor payloads remain in their source storage;
-   readers build metadata and storage indexes. The catalog records inspection
-   results and structured compatibility information.
+   required file set. The complete artifact directory, manifest included, is
+   assembled in staging and published by one rename into `artifacts/<id>`.
+   Readers opening the artifact see the complete set. The acquisition result
+   is an `ArtifactHandle`.
+5. **Inspect and index.** Format readers validate the completed files and
+   produce an `ArtifactDescription`: metadata, storage ranges and program
+   representations. Tensor payloads remain in their source storage. The
+   description, or the typed inspection error, is recorded in the model index
+   (`index/<id>`), once per inspector version and parse limits. The catalog
+   and loading read the record; neither re-parses the artifact nor holds its
+   lease to list it.
 
 Metadata discovery establishes acquisition dependencies. Full inspection checks
 the actual files, tensor extents, and cross-file consistency. A completed download
@@ -117,7 +124,8 @@ can therefore have a parsing error or unsupported encoding recorded separately.
    cache budget, worker limit, context limits and current reservations. It
    accounts for startup peaks as well as the prepared model and request state.
 3. On load, the runtime revalidates the plan and acquires reservations.
-   Preparation maps or reads weights, performs required transformations, and
+   Preparation leases the artifact, maps weights from the described storage
+   ranges without re-parsing, performs required transformations, and
    establishes executable resources and bindings.
 4. A `PreparedModel` becomes available for admission after preparation completes.
    Its owners retain source mappings and derived assets for as long as execution
@@ -125,8 +133,9 @@ can therefore have a parsing error or unsupported encoding recorded separately.
 
 ## Common model artifact
 
-`ModelArtifact` is an immutable description with a common envelope and typed
-representations. A package can expose several representations; preparation
+`ArtifactDescription` is an immutable, lease-free description with a common
+envelope and typed representations; `ModelArtifact` binds one to its lease and
+storage views. A package can expose several representations; preparation
 selects the compatible representation explicitly.
 
 | Part | Contents and invariant |
@@ -139,7 +148,8 @@ selects the compatible representation explicitly.
 | Backing owner | Artifact lease, open files, mappings and bounded decoded storage that keep every descriptor or borrowed view valid. |
 
 Storage references distinguish file ranges, shared storage views, embedded values
-and encoded payloads requiring materialization. Shape and byte extent are
+and encoded payloads requiring materialization. Packed protobuf integer fields
+declare their element width; materialization rejects values outside it. Shape and byte extent are
 separate: block quantization includes packing and auxiliary data, and strided
 views can share storage. Readers preserve source encodings; adapters resolve
 relationships such as packed weights with separate scales or zero points.
@@ -170,6 +180,20 @@ Core ML loading and compilation remain in the framework adapter. Each reader
 declares its accepted format versions and encoding features and returns a precise
 unsupported-feature result otherwise.
 
+### Accepted reader profiles
+
+| Reader | Accepted | Rejected as unsupported |
+| --- | --- | --- |
+| GGUF | Versions 2 and 3, little-endian; power-of-two `general.alignment` (default 32); aligned, in-bounds, non-overlapping tensor extents; known GGML type codes; numbered split series with consistent `split.*` metadata | Big-endian files, unknown type codes |
+| Safetensors | Header starting with `{`, strict UTF-8 JSON without duplicate keys; data region covered without holes or overlaps; shard index naming every tensor exactly once | Dtypes outside the encoding table |
+| PyTorch | ZIP/ZIP64 archives with stored members, `data.pkl` pickle protocols 2–5 limited to state-dictionary opcodes and the tensor/storage rebuild globals | Compressed members, legacy non-ZIP serialization, any other global |
+| ONNX | `ModelProto` with nested graphs, local functions and external data inside the artifact | External data outside the artifact; a tensor name repeated across graphs or functions |
+| Core ML | `.mlmodel`, `.mlpackage` and `.mlmodelc`; ML programs also exposed as a MIL `GraphProgram` | Compiled-package bindings before preparation; a tensor name repeated across MIL functions |
+
+Execution implementations register explicitly. Without one able to run a
+resolved model, its assessment is incomplete and names the missing
+implementation.
+
 ## Interfaces and ownership
 
 These operations define the logical library interfaces and their results.
@@ -180,11 +204,23 @@ These operations define the logical library interfaces and their results.
 | Dependency discovery | Bounded package metadata → required file references | Readers interpret manifests, shard indexes and external references; acquisition resolves and fetches those files. |
 | Acquisition service | `DownloadPlan`, cancellation → operation progress and `ArtifactHandle` | Own transfers, staging, verification and publication. A writer lock for the resolved source and selection coordinates concurrent acquisitions. |
 | Artifact store | `ModelStoreConfig`, artifact ID → `ArtifactHandle` | Own the configured root, immutable files, manifests and leases. Deletion waits for readers and prepared models to release their leases. |
-| Format reader | `ArtifactHandle`, parsing limits → `ModelArtifact` | Own format validation and metadata/index construction. Retain backing ownership for views. |
-| Model adapter | `ModelArtifact`, model selection → `ResolvedModel` | Own model semantics and compatibility with available execution implementations. |
+| Format reader | `ArtifactHandle`, parsing limits → `ModelArtifact` | Own format validation and metadata/index construction. `ModelArtifact` is the lease-free `ArtifactDescription` bound to the lease and mappings that back storage views. |
+| Model index | Store, artifact ID, parsing limits → manifest and `ArtifactDescription` or inspection error | Record each artifact's inspection outcome under `index/` and serve it without a lease. Rebuild records that are missing, damaged, foreign, or from another inspector version or limits. Failures of the attempt, such as an unreadable file, are returned but not recorded. |
+| Model adapter | `ArtifactDescription`, model selection → `ResolvedModel` | Own model semantics and compatibility with available execution implementations. |
 | Resource planner | `ResolvedModel`, capabilities, user settings, current usage → eligibility and `LoadPlan` | Own memory estimates, reservations and admission limits. Every plan identifies its source artifact and settings. |
 | Execution preparation | Artifact lease and accepted `LoadPlan` → `PreparedModel` | Own mapping, materialization, transformation, framework compilation and device resource setup. |
-| Model catalog | Source/artifact IDs → availability, inspection, compatibility, eligibility and operation progress | Own the application-facing view; return reasons alongside each decision. |
+| Model catalog | Source/artifact IDs → availability, inspection, compatibility, eligibility and operation progress | Own the application-facing view from the model index; entries hold no lease. Return reasons alongside each decision. |
+
+### Identity, locks and leases
+
+| Item | Rule |
+| --- | --- |
+| Artifact ID | SHA-256 over the canonical encoding of source identities, resolved revisions, variant selection and each file's path, length and content digest. Re-acquiring a pinned selection finds the published artifact. |
+| Writer lock | An exclusive `flock` per download plan under `staging/`. A concurrent acquisition in any process waits, then observes the published artifact. |
+| Model index record | `index/<id>`: a versioned binary record keyed by the artifact ID, inspector version and parsing limits, written by rename while a lease is held. Decoding checks every reference against the manifest. Deletion removes it. |
+| Lease | A shared `flock` on the artifact's lease file, held by `ModelArtifact`, preparation and prepared models; never by catalog entries or index records. Deletion refuses new leases with a deletion marker that the deleting process holds locked, then takes the exclusive lease lock, so it waits for every process's readers and prepared models. A marker no process holds is stale and ignored. |
+| Transport | `HttpTransport` performs one exchange without following redirects; acquisition handles redirects, ranges and validators. Callers supply credentials explicitly; the Hugging Face token is sent only to the configured endpoint host. |
+| Retry | Library operations do not retry internally. Errors state their retryability and the caller decides. |
 
 The configured model directory separates staging, original artifacts and derived
 execution assets. Original artifacts are immutable. Derived assets are keyed by
@@ -200,9 +236,9 @@ planner reservations are tracked separately.
   a valid server range response; changed content or incompatible responses cause
   a clean restart. Local content hashes identify bytes; expected source digests
   provide the comparison for integrity verification.
-- **Publication is transactional.** Completed files are published before their
-  artifact manifest. Interrupted operations retain eligible resumable data in
-  staging. Retry reconciles already verified files and publishes one complete
+- **Publication is transactional.** An artifact becomes visible only through
+  the rename of its complete staged directory. Interrupted operations retain
+  eligible resumable data in staging. Retry reconciles already verified files and publishes one complete
   manifest. Acquisition reports success only after publication.
 - **Operations are bounded.** Transfer buffers, concurrent downloads, disk use,
   metadata sizes and nesting, tensor counts, and decoded temporary storage have

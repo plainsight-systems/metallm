@@ -7,11 +7,11 @@ case "$preset" in debug|release|sanitize) ;; *) echo 'Usage: check.sh [debug|rel
 ./scripts/check-mcp.sh --config-only
 while IFS= read -r -d '' source_file; do
     clang-format --dry-run --Werror "$source_file"
-done < <(find include src tests -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.metal' \) -print0)
+done < <(find include src tests apps -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.mm' -o -name '*.metal' \) -print0)
 cmake --preset "$preset"
 cmake --build --preset "$preset"
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
 while IFS= read -r -d '' source_file; do
     clang-tidy -p "build/$preset" --extra-arg="-isysroot$sdk" "$source_file"
-done < <(find src tests -type f -name '*.cpp' -print0)
+done < <(find src tests apps -type f \( -name '*.cpp' -o -name '*.mm' \) -print0)
 ctest --preset "$preset"
