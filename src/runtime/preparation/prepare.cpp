@@ -1,3 +1,4 @@
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -106,8 +107,21 @@ Result<void> validate(const models::ResolvedModel& model, const LoadPlan& plan,
   if (plan.device_registry_id != device.registryID()) {
     return invalid("plan was made for a different device");
   }
-  if (reservation.bytes() != plan.estimate.steady_bytes()) {
-    return invalid("reservation does not belong to this plan");
+  if (reservation.phase() != Reservation::Phase::kPreparing) {
+    return invalid("reservation is not active for preparation");
+  }
+  auto steady = internal::checked_add(plan.estimate.source_weight_bytes,
+                                      plan.estimate.derived_weight_bytes);
+  steady = steady ? internal::checked_add(*steady, plan.estimate.state_bytes)
+                  : std::nullopt;
+  steady = steady ? internal::checked_add(*steady, plan.estimate.scratch_bytes)
+                  : std::nullopt;
+  const auto peak = steady ? internal::checked_add(
+                                 *steady, plan.estimate.preparation_peak_bytes)
+                           : std::nullopt;
+  if (!peak || reservation.steady_bytes() != *steady ||
+      reservation.held_bytes() != *peak) {
+    return invalid("reservation does not cover this plan");
   }
   if (!model.artifact.tensors) {
     return invalid("model has no tensor set");
@@ -214,30 +228,29 @@ Result<void> map_source_weights(PreparedModel::State& state,
 Result<void> publish_derived(const models::ModelStore::State& store_state,
                              const std::string& key,
                              std::span<const std::byte> bytes) {
-  const auto assembly =
-      models::store_internal::unique_staging_path(store_state, "derived-");
-  std::error_code ec;
-  std::filesystem::create_directories(assembly, ec);
-  if (ec) {
-    return fail(kStage, ErrorCode::kIo,
-                "cannot create derived staging directory: " + ec.message());
+  auto assembly = models::store_internal::create_staging_directory(
+      store_state, "derived-", kStage);
+  if (!assembly) {
+    return std::unexpected(assembly.error());
   }
-  auto written = internal::write_file_atomic(assembly / "weight.bin",
+  auto written = internal::write_file_atomic(assembly->path() / "weight.bin",
                                              internal::as_chars(bytes), kStage);
   if (!written) {
-    std::filesystem::remove_all(assembly, ec);
     return std::unexpected(written.error());
   }
-  if (::rename(assembly.c_str(), (store_state.derived / key).c_str()) != 0) {
+  ::chmod(assembly->path().c_str(), 0755);
+  if (::rename(assembly->path().c_str(), (store_state.derived / key).c_str()) !=
+      0) {
     const int code = errno;
-    std::filesystem::remove_all(assembly, ec);
     if (code != EEXIST && code != ENOTEMPTY) {
       return fail(
           kStage, ErrorCode::kIo,
           "cannot publish derived weight " + key + ": " + std::strerror(code));
     }
+    return {};
   }
-  return {};
+  assembly->release();
+  return internal::sync_directory(store_state.derived, kStage);
 }
 
 // Produces each transformed weight in a shared buffer, from the derived
@@ -382,6 +395,9 @@ Result<std::shared_ptr<const PreparedModel>> prepare(
             [](const PreparedWeight& a, const PreparedWeight& b) {
               return a.binding < b.binding;
             });
+  // All temporary preparation work and resources have finished; release
+  // transient preparation capacity while retaining steady capacity.
+  state->reservation.complete_preparation();
   return std::make_shared<const PreparedModel>(std::move(state));
 }
 

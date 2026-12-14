@@ -62,24 +62,52 @@ struct Assessment {
   std::optional<LoadPlan> plan;  // Present only when eligible.
 };
 
-// Budget held for a prepared model. Destruction returns it to the ledger it
-// came from, even if the ledger handle was destroyed first. Move-only.
+// Budget held for a model's preparation and prepared lifetime. Move-only.
+// Starts in Phase::kPreparing holding peak_bytes() (steady_bytes() plus
+// preparation_peak_bytes). complete_preparation() transitions once to
+// Phase::kSteady, releasing the transient preparation bytes and retaining
+// steady_bytes(). Destruction returns the currently held capacity to the
+// originating ledger, even if the ledger handle was destroyed first.
 class Reservation {
  public:
-  Reservation(Reservation&&) noexcept = default;
-  Reservation& operator=(Reservation&&) noexcept;
+  enum class Phase : std::uint8_t {
+    kEmpty,      // Moved-from; holds no capacity.
+    kPreparing,  // Holds steady_bytes() + preparation_peak_bytes.
+    kSteady,     // Holds steady_bytes() after preparation completed.
+  };
+
+  Reservation(Reservation&& other) noexcept;
+  Reservation& operator=(Reservation&& other) noexcept;
   Reservation(const Reservation&) = delete;
   Reservation& operator=(const Reservation&) = delete;
   ~Reservation();
 
-  std::uint64_t bytes() const { return bytes_; }
+  Phase phase() const { return phase_; }
+  // Capacity currently charged to the ledger: peak_bytes() while kPreparing,
+  // steady_bytes() while kSteady, and 0 when kEmpty.
+  std::uint64_t held_bytes() const { return held_bytes_; }
+  // Steady capacity retained after preparation completes (0 when kEmpty).
+  std::uint64_t steady_bytes() const { return steady_bytes_; }
+
+  // Transitions a kPreparing reservation to kSteady and releases its transient
+  // preparation bytes (held_bytes() - steady_bytes()) back to the ledger.
+  // Idempotent: calling again or on a kEmpty reservation releases nothing.
+  void complete_preparation() noexcept;
 
   struct LedgerState;
-  Reservation(std::shared_ptr<LedgerState> ledger, std::uint64_t bytes);
 
  private:
+  friend class ReservationLedger;
+  struct Charge {
+    std::uint64_t steady;
+    std::uint64_t peak;
+  };
+  Reservation(std::shared_ptr<LedgerState> ledger, Charge charge);
+
   std::shared_ptr<LedgerState> ledger_;
-  std::uint64_t bytes_ = 0;
+  std::uint64_t steady_bytes_ = 0;
+  std::uint64_t held_bytes_ = 0;
+  Phase phase_ = Phase::kEmpty;
 };
 
 // Tracks reserved bytes against a capacity. Copies share one ledger.
@@ -92,8 +120,10 @@ class ReservationLedger {
   std::uint64_t capacity() const;
   std::uint64_t reserved() const;
 
-  // Revalidates the plan's peak against the remaining capacity and reserves
-  // its steady bytes. kResourceExhausted when it no longer fits.
+  // Revalidates the plan's peak against the remaining capacity and atomically
+  // charges peak_bytes() (steady_bytes() + preparation_peak_bytes). Returns a
+  // Phase::kPreparing reservation; kResourceExhausted when it no longer fits,
+  // or kLimitExceeded if the plan's byte estimate overflows.
   Result<Reservation> reserve(const LoadPlan& plan) const;
 
  private:

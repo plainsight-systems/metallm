@@ -2,9 +2,11 @@
 
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <string>
 #include <utility>
 #include <vector>
@@ -195,22 +197,30 @@ Result<CompiledFrameworkProgram> prepare_framework_program(
                       "Core ML compilation failed: " + ns_error_text(error), *root);
         }
         // Move the compiler's output into staging, then publish by rename.
-        const auto assembly = models::store_internal::unique_staging_path(store_state, "coreml-");
-        std::filesystem::create_directories(assembly, ec);
         const std::filesystem::path produced(utf8(temporary.path));
-        if (!ec) {
-          std::filesystem::rename(produced, assembly / "model.mlmodelc", ec);
+        auto assembly =
+            models::store_internal::create_staging_directory(store_state, "coreml-", kStage);
+        if (!assembly) {
+          std::filesystem::remove_all(produced, ec);
+          return std::unexpected(assembly.error());
         }
+        std::filesystem::rename(produced, assembly->path() / "model.mlmodelc", ec);
         if (ec) {
-          std::filesystem::remove_all(assembly, ec);
           std::filesystem::remove_all(produced, ec);
           return fail(kStage, ErrorCode::kIo, "cannot stage compiled Core ML model");
         }
-        if (::rename(assembly.c_str(), destination.c_str()) != 0) {
-          // Another preparation published the same key first.
-          std::filesystem::remove_all(assembly, ec);
+        ::chmod(assembly->path().c_str(), 0755);
+        if (::rename(assembly->path().c_str(), destination.c_str()) != 0) {
+          const int code = errno;
+          // Another preparation may have published the same key first.
           if (!std::filesystem::is_directory(compiled, ec)) {
+            errno = code;
             return internal::errno_error(kStage, "publish compiled model", destination.string());
+          }
+        } else {
+          assembly->release();
+          if (auto synced = internal::sync_directory(store_state.derived, kStage); !synced) {
+            return std::unexpected(synced.error());
           }
         }
       }

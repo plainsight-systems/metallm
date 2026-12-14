@@ -7,8 +7,11 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <system_error>
 #include <thread>
+#include <utility>
 
 #include "core/errors.hpp"
 
@@ -150,28 +153,100 @@ Result<std::string> read_file(const std::filesystem::path& path,
   return contents;
 }
 
+Result<TempFile> TempFile::create(const std::filesystem::path& directory,
+                                  std::string_view prefix, Stage stage) {
+  std::string tmpl = (directory / (std::string(prefix) + "XXXXXX")).string();
+  const int fd = ::mkostemp(tmpl.data(), O_CLOEXEC);
+  if (fd < 0) {
+    return errno_error(stage, "create temporary file", directory.string());
+  }
+  return TempFile(std::filesystem::path(std::move(tmpl)), UniqueFd(fd));
+}
+
+TempFile::TempFile(TempFile&& other) noexcept
+    : path_(std::move(other.path_)), fd_(std::move(other.fd_)) {
+  other.path_.clear();
+}
+
+TempFile& TempFile::operator=(TempFile&& other) noexcept {
+  if (this != &other) {
+    const TempFile released(std::move(*this));
+    path_ = std::move(other.path_);
+    other.path_.clear();
+    fd_ = std::move(other.fd_);
+  }
+  return *this;
+}
+
+TempFile::~TempFile() {
+  fd_ = UniqueFd{};
+  if (!path_.empty()) {
+    ::unlink(path_.c_str());
+  }
+}
+
+Result<TempDirectory> TempDirectory::create(
+    const std::filesystem::path& directory, std::string_view prefix,
+    Stage stage) {
+  std::string tmpl = (directory / (std::string(prefix) + "XXXXXX")).string();
+  if (::mkdtemp(tmpl.data()) == nullptr) {
+    return errno_error(stage, "create temporary directory", directory.string());
+  }
+  return TempDirectory(std::filesystem::path(std::move(tmpl)));
+}
+
+TempDirectory::TempDirectory(TempDirectory&& other) noexcept
+    : path_(std::move(other.path_)) {
+  other.path_.clear();
+}
+
+TempDirectory& TempDirectory::operator=(TempDirectory&& other) noexcept {
+  if (this != &other) {
+    const TempDirectory released(std::move(*this));
+    path_ = std::move(other.path_);
+    other.path_.clear();
+  }
+  return *this;
+}
+
+void TempDirectory::remove() noexcept {
+  if (!path_.empty()) {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+    path_.clear();
+  }
+}
+
+TempDirectory::~TempDirectory() { remove(); }
+
 Result<void> write_file_atomic(const std::filesystem::path& path,
                                std::string_view contents, Stage stage) {
-  std::filesystem::path temporary = path;
-  temporary += ".tmp";
-  {
-    auto fd = open_write(temporary, stage, true);
-    if (!fd) {
-      return std::unexpected(fd.error());
-    }
-    const std::span<const std::byte> bytes(
-        reinterpret_cast<const std::byte*>(contents.data()), contents.size());
-    if (auto ok = write_all(*fd, bytes, stage, temporary.string()); !ok) {
-      return ok;
-    }
-    if (auto ok = sync_file(*fd, stage, temporary.string()); !ok) {
-      return ok;
-    }
+  const std::filesystem::path parent = path.parent_path().empty()
+                                           ? std::filesystem::path(".")
+                                           : path.parent_path();
+  auto temporary =
+      TempFile::create(parent, "." + path.filename().string() + ".tmp-", stage);
+  if (!temporary) {
+    return std::unexpected(temporary.error());
   }
-  if (::rename(temporary.c_str(), path.c_str()) != 0) {
+  const std::span<const std::byte> bytes(
+      reinterpret_cast<const std::byte*>(contents.data()), contents.size());
+  if (auto ok =
+          write_all(temporary->fd(), bytes, stage, temporary->path().string());
+      !ok) {
+    return ok;
+  }
+  ::fchmod(temporary->fd().get(), 0644);
+  if (auto ok = sync_file(temporary->fd(), stage, temporary->path().string());
+      !ok) {
+    return ok;
+  }
+  temporary->close();
+  if (::rename(temporary->path().c_str(), path.c_str()) != 0) {
     return errno_error(stage, "rename", path.string());
   }
-  return sync_directory(path.parent_path(), stage);
+  temporary->release();
+  return sync_directory(parent, stage);
 }
 
 Result<std::shared_ptr<const MappedFile>> MappedFile::map(
@@ -228,6 +303,12 @@ Result<FileLock> FileLock::try_acquire(const std::filesystem::path& path,
     return std::unexpected(fd.error());
   }
   return FileLock::lock(std::move(*fd), path, mode, stage);
+}
+
+Result<FileLock> FileLock::try_acquire_fd(UniqueFd fd,
+                                          const std::filesystem::path& path,
+                                          Mode mode, Stage stage) {
+  return FileLock::lock(std::move(fd), path, mode, stage);
 }
 
 Result<FileLock> FileLock::try_acquire_existing(

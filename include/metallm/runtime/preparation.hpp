@@ -29,7 +29,8 @@ struct PreparedWeight {
 // A model ready for admission. Owns, for its whole lifetime: the artifact
 // lease, every file mapping backing a no-copy buffer, derived assets and the
 // device buffers. Consumers that submit GPU work retain the shared pointer
-// until that work completes. Destruction releases the reservation.
+// until that work completes. Destruction releases buffers, mappings and the
+// artifact lease before releasing the steady reservation.
 class PreparedModel {
  public:
   const models::ResolvedModel& model() const;
@@ -50,10 +51,15 @@ class PreparedModel {
 // Maps or materializes weights per the plan, runs implementation transforms
 // (reusing a matching derived asset when present), and creates device
 // buffers. `plan` must come from an Eligible assessment of `model` with
-// `implementation`; mismatches are kInvalidArgument. Source weights use
-// no-copy shared buffers over page-aligned mapped ranges, split at the
-// device's buffer length limit. Failure or cancellation unwinds every
-// partial resource and drops the reservation.
+// `implementation`, and `reservation` must be an active Phase::kPreparing
+// reservation covering `plan`'s steady and peak byte counts; completed,
+// moved-from or mismatched reservations and plans are kInvalidArgument. Source
+// weights use no-copy shared buffers over page-aligned mapped ranges, split at
+// the device's buffer length limit. On success, once temporary preparation
+// work finishes, `prepare()` transitions the reservation to Phase::kSteady so
+// transient preparation bytes are released and steady capacity is retained by
+// the PreparedModel. Failure or cancellation unwinds every partial resource
+// before releasing the entire reservation.
 Result<std::shared_ptr<const PreparedModel>> prepare(
     const models::ResolvedModel& model, const LoadPlan& plan,
     Reservation reservation, const ExecutionImplementation& implementation,

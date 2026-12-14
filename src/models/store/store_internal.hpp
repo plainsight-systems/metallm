@@ -1,7 +1,6 @@
 #ifndef METALLM_SRC_MODELS_STORE_STORE_INTERNAL_HPP_
 #define METALLM_SRC_MODELS_STORE_STORE_INTERNAL_HPP_
 
-#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -36,7 +35,6 @@ struct ModelStore::State {
   std::filesystem::path derived;
   std::filesystem::path index;
   StoreLimits limits;
-  mutable std::atomic<std::uint64_t> sequence{0};  // Unique staging names.
 };
 
 struct ArtifactHandle::State {
@@ -92,9 +90,14 @@ Result<ArtifactHandle> publish(const ModelStore& store,
                                std::string selection,
                                const std::vector<StagedFile>& files);
 
-// A unique, not-yet-existing directory path under staging/.
-std::filesystem::path unique_staging_path(const ModelStore::State& store,
-                                          std::string_view prefix);
+// Atomically creates an exclusively owned temporary file under staging/.
+Result<internal::TempFile> create_staging_file(const ModelStore::State& store,
+                                               std::string_view prefix,
+                                               Stage stage);
+
+// Atomically creates an exclusively owned temporary directory under staging/.
+Result<internal::TempDirectory> create_staging_directory(
+    const ModelStore::State& store, std::string_view prefix, Stage stage);
 
 }  // namespace store_internal
 }  // namespace metallm::models

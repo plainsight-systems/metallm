@@ -70,11 +70,18 @@ class PreparationGpuTest : public ::testing::Test {
 };
 
 TEST_F(PreparationGpuTest, PlacesEveryBindingAndReusesDerivedAssets) {
-  testing::TestOnlyExecution implementation(
-      {.transformed_roles = {models::TensorRole::kOutputNorm}});
+  constexpr std::uint64_t kTransientBytes = 64ULL * 1024ULL;
+  testing::TestOnlyExecution::Options options;
+  options.transformed_roles = {models::TensorRole::kOutputNorm};
+  options.transient_bytes = kTransientBytes;
+  testing::TestOnlyExecution implementation(options);
   const LoadPlan plan = plan_for(implementation);
+  ASSERT_EQ(plan.estimate.preparation_peak_bytes, kTransientBytes);
   {
-    auto prepared = prepare(*model_, plan, ledger_.reserve(plan).value(),
+    auto reservation = ledger_.reserve(plan);
+    ASSERT_TRUE(reservation) << reservation.error().detail;
+    EXPECT_EQ(ledger_.reserved(), plan.estimate.peak_bytes());
+    auto prepared = prepare(*model_, plan, std::move(*reservation),
                             implementation, store_, std::stop_token{});
     ASSERT_TRUE(prepared) << prepared.error().detail;
     EXPECT_EQ(ledger_.reserved(), plan.estimate.steady_bytes());
@@ -102,6 +109,7 @@ TEST_F(PreparationGpuTest, PlacesEveryBindingAndReusesDerivedAssets) {
   auto again = prepare(*model_, plan, ledger_.reserve(plan).value(),
                        implementation, store_, std::stop_token{});
   ASSERT_TRUE(again) << again.error().detail;
+  EXPECT_EQ(ledger_.reserved(), plan.estimate.steady_bytes());
   EXPECT_EQ(implementation.transform_calls(), 1);
 }
 
@@ -134,14 +142,19 @@ TEST_F(PreparationGpuTest, PreparedModelHoldsTheArtifactLease) {
 }
 
 TEST_F(PreparationGpuTest, CorruptDerivedAssetIsReportedNotRecomputed) {
-  testing::TestOnlyExecution implementation(
-      {.transformed_roles = {models::TensorRole::kOutputNorm}});
+  constexpr std::uint64_t kTransientBytes = 64ULL * 1024ULL;
+  testing::TestOnlyExecution::Options options;
+  options.transformed_roles = {models::TensorRole::kOutputNorm};
+  options.transient_bytes = kTransientBytes;
+  testing::TestOnlyExecution implementation(options);
   const LoadPlan plan = plan_for(implementation);
   {
     auto first = prepare(*model_, plan, ledger_.reserve(plan).value(),
                          implementation, store_, std::stop_token{});
     ASSERT_TRUE(first) << first.error().detail;
+    EXPECT_EQ(ledger_.reserved(), plan.estimate.steady_bytes());
   }
+  EXPECT_EQ(ledger_.reserved(), 0U);
   int truncated = 0;
   for (const auto& entry :
        std::filesystem::recursive_directory_iterator(dir_.path() / "derived")) {
@@ -151,8 +164,11 @@ TEST_F(PreparationGpuTest, CorruptDerivedAssetIsReportedNotRecomputed) {
     }
   }
   ASSERT_EQ(truncated, 1);
-  auto second = prepare(*model_, plan, ledger_.reserve(plan).value(),
-                        implementation, store_, std::stop_token{});
+  auto reservation = ledger_.reserve(plan);
+  ASSERT_TRUE(reservation) << reservation.error().detail;
+  EXPECT_EQ(ledger_.reserved(), plan.estimate.peak_bytes());
+  auto second = prepare(*model_, plan, std::move(*reservation), implementation,
+                        store_, std::stop_token{});
   ASSERT_FALSE(second);
   EXPECT_EQ(second.error().code, ErrorCode::kIntegrity);
   EXPECT_EQ(implementation.transform_calls(), 1);
@@ -160,21 +176,55 @@ TEST_F(PreparationGpuTest, CorruptDerivedAssetIsReportedNotRecomputed) {
 }
 
 TEST_F(PreparationGpuTest, RejectsForeignPlanAndCancellationReleases) {
-  testing::TestOnlyExecution implementation;
+  constexpr std::uint64_t kTransientBytes = 64ULL * 1024ULL;
+  testing::TestOnlyExecution::Options base_options;
+  base_options.transient_bytes = kTransientBytes;
+  testing::TestOnlyExecution implementation(base_options);
   testing::TestOnlyExecution::Options newer;
   newer.version = 2;
+  newer.transient_bytes = kTransientBytes;
   const testing::TestOnlyExecution other(newer);
   const LoadPlan plan = plan_for(implementation);
 
-  auto mismatched = prepare(*model_, plan, ledger_.reserve(plan).value(), other,
+  auto mismatched_res = ledger_.reserve(plan);
+  ASSERT_TRUE(mismatched_res) << mismatched_res.error().detail;
+  EXPECT_EQ(ledger_.reserved(), plan.estimate.peak_bytes());
+  auto mismatched = prepare(*model_, plan, std::move(*mismatched_res), other,
                             store_, std::stop_token{});
   ASSERT_FALSE(mismatched);
   EXPECT_EQ(mismatched.error().code, ErrorCode::kInvalidArgument);
   EXPECT_EQ(ledger_.reserved(), 0U);
 
+  // Completed and moved-from reservations cannot authorize preparation.
+  auto completed_res = ledger_.reserve(plan);
+  ASSERT_TRUE(completed_res) << completed_res.error().detail;
+  completed_res->complete_preparation();
+  EXPECT_EQ(ledger_.reserved(), plan.estimate.steady_bytes());
+  auto completed = prepare(*model_, plan, std::move(*completed_res),
+                           implementation, store_, std::stop_token{});
+  ASSERT_FALSE(completed);
+  EXPECT_EQ(completed.error().code, ErrorCode::kInvalidArgument);
+  EXPECT_EQ(ledger_.reserved(), 0U);
+
+  {
+    auto held_res = ledger_.reserve(plan);
+    ASSERT_TRUE(held_res) << held_res.error().detail;
+    const Reservation owner(std::move(*held_res));
+    // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+    auto empty = prepare(*model_, plan, std::move(*held_res), implementation,
+                         store_, std::stop_token{});
+    ASSERT_FALSE(empty);
+    EXPECT_EQ(empty.error().code, ErrorCode::kInvalidArgument);
+    EXPECT_EQ(ledger_.reserved(), plan.estimate.peak_bytes());
+  }
+  EXPECT_EQ(ledger_.reserved(), 0U);
+
   std::stop_source stop;
   stop.request_stop();
-  auto cancelled = prepare(*model_, plan, ledger_.reserve(plan).value(),
+  auto cancel_res = ledger_.reserve(plan);
+  ASSERT_TRUE(cancel_res) << cancel_res.error().detail;
+  EXPECT_EQ(ledger_.reserved(), plan.estimate.peak_bytes());
+  auto cancelled = prepare(*model_, plan, std::move(*cancel_res),
                            implementation, store_, stop.get_token());
   ASSERT_FALSE(cancelled);
   EXPECT_EQ(cancelled.error().code, ErrorCode::kCancelled);

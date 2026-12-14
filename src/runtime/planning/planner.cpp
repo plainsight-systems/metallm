@@ -36,23 +36,46 @@ struct Reservation::LedgerState {
   std::uint64_t reserved = 0;  // Guarded by mutex.
 };
 
-Reservation::Reservation(std::shared_ptr<LedgerState> ledger,
-                         std::uint64_t bytes)
-    : ledger_(std::move(ledger)), bytes_(bytes) {}
+Reservation::Reservation(std::shared_ptr<LedgerState> ledger, Charge charge)
+    : ledger_(std::move(ledger)),
+      steady_bytes_(charge.steady),
+      held_bytes_(charge.peak),
+      phase_(Phase::kPreparing) {}
+
+Reservation::Reservation(Reservation&& other) noexcept
+    : ledger_(std::move(other.ledger_)),
+      steady_bytes_(std::exchange(other.steady_bytes_, 0)),
+      held_bytes_(std::exchange(other.held_bytes_, 0)),
+      phase_(std::exchange(other.phase_, Phase::kEmpty)) {}
 
 Reservation& Reservation::operator=(Reservation&& other) noexcept {
   if (this != &other) {
-    Reservation released(std::move(*this));
+    const Reservation released(std::move(*this));
     ledger_ = std::move(other.ledger_);
-    bytes_ = std::exchange(other.bytes_, 0);
+    steady_bytes_ = std::exchange(other.steady_bytes_, 0);
+    held_bytes_ = std::exchange(other.held_bytes_, 0);
+    phase_ = std::exchange(other.phase_, Phase::kEmpty);
   }
   return *this;
+}
+
+void Reservation::complete_preparation() noexcept {
+  if (phase_ != Phase::kPreparing || ledger_ == nullptr) {
+    return;
+  }
+  const std::uint64_t release = held_bytes_ - steady_bytes_;
+  if (release > 0) {
+    const std::scoped_lock lock(ledger_->mutex);
+    ledger_->reserved -= release;
+  }
+  held_bytes_ = steady_bytes_;
+  phase_ = Phase::kSteady;
 }
 
 Reservation::~Reservation() {
   if (ledger_ != nullptr) {
     const std::scoped_lock lock(ledger_->mutex);
-    ledger_->reserved -= bytes_;
+    ledger_->reserved -= held_bytes_;
   }
 }
 
@@ -67,19 +90,31 @@ std::uint64_t ReservationLedger::reserved() const {
 }
 
 Result<Reservation> ReservationLedger::reserve(const LoadPlan& plan) const {
-  const std::uint64_t steady = plan.estimate.steady_bytes();
-  const std::uint64_t peak = plan.estimate.peak_bytes();
+  auto steady = checked_add(plan.estimate.source_weight_bytes,
+                            plan.estimate.derived_weight_bytes);
+  steady =
+      steady ? checked_add(*steady, plan.estimate.state_bytes) : std::nullopt;
+  steady =
+      steady ? checked_add(*steady, plan.estimate.scratch_bytes) : std::nullopt;
+  const auto peak =
+      steady ? checked_add(*steady, plan.estimate.preparation_peak_bytes)
+             : std::nullopt;
+  if (!peak) {
+    return internal::fail(Stage::kPlanning, ErrorCode::kLimitExceeded,
+                          "plan memory estimate overflows");
+  }
   const std::scoped_lock lock(state_->mutex);
   const std::uint64_t remaining = state_->capacity - state_->reserved;
-  if (peak > remaining) {
+  if (*peak > remaining) {
     return internal::fail(Stage::kPlanning, ErrorCode::kResourceExhausted,
-                          "plan needs " + std::to_string(peak) +
+                          "plan needs " + std::to_string(*peak) +
                               " bytes at peak but " +
                               std::to_string(remaining) + " remain unreserved",
                           {}, Retryability::kTransient);
   }
-  state_->reserved += steady;
-  return Reservation(state_, steady);
+  state_->reserved += *peak;
+  return Reservation(state_,
+                     Reservation::Charge{.steady = *steady, .peak = *peak});
 }
 
 // --- assess ----------------------------------------------------------------
@@ -238,7 +273,7 @@ Candidate evaluate(const ExecutionImplementation& implementation,
     return fail(ErrorCode::kResourceExhausted,
                 "peak " + std::to_string(*peak) + " bytes exceeds the " +
                     std::to_string(unreserved) +
-                    " bytes not reserved by loaded models");
+                    " bytes not currently reserved");
   }
   candidate.plan =
       LoadPlan{.artifact = model.artifact.manifest.id,

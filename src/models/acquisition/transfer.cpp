@@ -88,10 +88,11 @@ void discard(const PlannedFile& file, const std::filesystem::path& work) {
   ::unlink(state_path(file, work).c_str());
 }
 
-std::uint64_t existing_length(const std::filesystem::path& path) {
+std::optional<std::uint64_t> existing_length(
+    const std::filesystem::path& path) {
   struct stat info{};
   if (::lstat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) {
-    return 0;
+    return std::nullopt;
   }
   return static_cast<std::uint64_t>(info.st_size);
 }
@@ -164,7 +165,12 @@ Result<StagedTransfer> verify(const PlannedFile& file,
                               const ProgressFn& progress,
                               const std::stop_token& stop) {
   const auto part = part_path(file, work);
-  const std::uint64_t length = existing_length(part);
+  const auto existing = existing_length(part);
+  if (!existing) {
+    discard(file, work);
+    return fail(kVerify, ErrorCode::kIo, "staged file is missing", file.path);
+  }
+  const std::uint64_t length = *existing;
   if (file.expected_length && length != *file.expected_length) {
     discard(file, work);
     return fail(kVerify, ErrorCode::kIntegrity,
@@ -209,10 +215,12 @@ Result<StagedTransfer> verify(const PlannedFile& file,
 // Streams one response into the partial file.
 class PartSink final : public HttpBodySink {
  public:
-  PartSink(const PlannedFile& file, internal::UniqueFd fd, std::uint64_t offset,
+  PartSink(const PlannedFile& file, std::filesystem::path part_path,
+           internal::UniqueFd fd, std::uint64_t offset,
            const TransferLimits& limits, ByteBudget& budget,
            const ProgressFn& progress)
       : file_(file),
+        part_path_(std::move(part_path)),
         fd_(std::move(fd)),
         offset_(offset),
         written_(offset),
@@ -264,6 +272,10 @@ class PartSink final : public HttpBodySink {
 
   // Writes buffered bytes and makes them durable.
   Result<void> finish() {
+    if (!fd_.valid()) {
+      return fail(kTransfer, ErrorCode::kInconsistent,
+                  "staged file was not opened", file_.path);
+    }
     if (auto ok = flush(); !ok) {
       return ok;
     }
@@ -272,6 +284,7 @@ class PartSink final : public HttpBodySink {
 
   int status() const { return status_; }
   std::uint64_t written() const { return written_; }
+  bool has_bytes() const { return written_ > 0 || !buffer_.empty(); }
   std::optional<std::uint64_t> body_length() const { return body_length_; }
 
  private:
@@ -307,6 +320,22 @@ class PartSink final : public HttpBodySink {
                     "source changed since the plan was resolved", file_.path);
       }
     }
+    std::optional<std::uint64_t> total = file_.expected_length;
+    std::optional<std::uint64_t> body_length;
+    if (const std::string* length =
+            find_header(head.headers, "content-length")) {
+      std::uint64_t value = 0;
+      const auto [ptr, ec] = std::from_chars(
+          length->data(), length->data() + length->size(), value);
+      if (ec == std::errc() && ptr == length->data() + length->size()) {
+        body_length = value;
+        if (total && value != *total) {
+          return fail(kTransfer, ErrorCode::kIntegrity,
+                      "source length differs from the plan", file_.path);
+        }
+        total = value;
+      }
+    }
     if (offset_ > 0) {
       // The server ignored the range (or If-Range failed): restart.
       if (::ftruncate(fd_.get(), 0) != 0 ||
@@ -317,22 +346,17 @@ class PartSink final : public HttpBodySink {
       budget_.used.fetch_sub(offset_);
       offset_ = 0;
       written_ = 0;
-    }
-    total_ = file_.expected_length;
-    if (const std::string* length =
-            find_header(head.headers, "content-length")) {
-      std::uint64_t value = 0;
-      const auto [ptr, ec] = std::from_chars(
-          length->data(), length->data() + length->size(), value);
-      if (ec == std::errc() && ptr == length->data() + length->size()) {
-        body_length_ = value;
-        if (total_ && value != *total_) {
-          return fail(kTransfer, ErrorCode::kIntegrity,
-                      "source length differs from the plan", file_.path);
-        }
-        total_ = value;
+    } else if (!fd_.valid()) {
+      // Create the staged file only after headers validate so a failed fresh
+      // transfer never leaves a zero-length .part file behind.
+      auto opened = internal::open_write(part_path_, kTransfer, true);
+      if (!opened) {
+        return std::unexpected(opened.error());
       }
+      fd_ = std::move(*opened);
     }
+    total_ = total;
+    body_length_ = body_length;
     return {};
   }
 
@@ -358,6 +382,7 @@ class PartSink final : public HttpBodySink {
   }
 
   const PlannedFile& file_;
+  std::filesystem::path part_path_;
   internal::UniqueFd fd_;
   std::uint64_t offset_;
   std::uint64_t written_;
@@ -370,22 +395,30 @@ class PartSink final : public HttpBodySink {
   std::vector<std::byte> buffer_;
 };
 
-Result<std::uint64_t> prepare_part(const PlannedFile& file,
-                                   const std::filesystem::path& work) {
+struct PreparedPart {
+  bool exists = false;
+  std::uint64_t offset = 0;
+};
+
+Result<PreparedPart> prepare_part(const PlannedFile& file,
+                                  const std::filesystem::path& work) {
   const auto part = part_path(file, work);
   const auto state = state_path(file, work);
   const std::string identity = identity_text(file);
   if (resumable(file)) {
     auto recorded = internal::read_file(state, 1U << 20U, kTransfer);
     if (recorded && *recorded == identity) {
-      return existing_length(part);
+      if (const auto length = existing_length(part)) {
+        return PreparedPart{.exists = true, .offset = *length};
+      }
+      return PreparedPart{.exists = false, .offset = 0};
     }
   }
   discard(file, work);
   if (auto ok = internal::write_file_atomic(state, identity, kTransfer); !ok) {
     return std::unexpected(ok.error());
   }
-  return 0;
+  return PreparedPart{.exists = false, .offset = 0};
 }
 
 }  // namespace
@@ -398,7 +431,7 @@ std::uint64_t resumable_bytes(const PlannedFile& file,
   auto recorded =
       internal::read_file(state_path(file, work), 1U << 20U, kTransfer);
   return recorded && *recorded == identity_text(file)
-             ? existing_length(part_path(file, work))
+             ? existing_length(part_path(file, work)).value_or(0)
              : 0;
 }
 
@@ -413,33 +446,40 @@ Result<StagedTransfer> transfer_remote(const Exchange& exchange,
   if (!url) {
     return std::unexpected(tag(url.error(), file));
   }
-  auto offset = prepare_part(file, work);
-  if (!offset) {
-    return std::unexpected(tag(offset.error(), file));
+  auto prepared = prepare_part(file, work);
+  if (!prepared) {
+    return std::unexpected(tag(prepared.error(), file));
   }
-  if (file.expected_length && *offset > *file.expected_length) {
+  if (prepared->exists && file.expected_length &&
+      prepared->offset > *file.expected_length) {
     discard(file, work);
-    offset = prepare_part(file, work);
-    if (!offset) {
-      return std::unexpected(tag(offset.error(), file));
+    prepared = prepare_part(file, work);
+    if (!prepared) {
+      return std::unexpected(tag(prepared.error(), file));
     }
   }
-  budget.used.fetch_add(*offset);
-  const bool complete =
-      file.expected_length && *offset == *file.expected_length;
+  const std::uint64_t offset = prepared->offset;
+  budget.used.fetch_add(offset);
+  const bool complete = prepared->exists && file.expected_length &&
+                        offset == *file.expected_length;
   if (!complete) {
-    auto fd = internal::open_write(part_path(file, work), kTransfer, false);
-    if (!fd) {
-      return std::unexpected(tag(fd.error(), file));
-    }
-    if (::lseek(fd->get(), static_cast<off_t>(*offset), SEEK_SET) < 0) {
-      return internal::errno_error(kTransfer, "seek partial file", file.path);
+    const auto part = part_path(file, work);
+    internal::UniqueFd fd;
+    if (offset > 0) {
+      auto opened = internal::open_write(part, kTransfer, false);
+      if (!opened) {
+        return std::unexpected(tag(opened.error(), file));
+      }
+      if (::lseek(opened->get(), static_cast<off_t>(offset), SEEK_SET) < 0) {
+        return internal::errno_error(kTransfer, "seek partial file", file.path);
+      }
+      fd = std::move(*opened);
     }
     std::vector<HttpHeader> headers = {
         HttpHeader{.name = "Accept-Encoding", .value = "identity"}};
-    if (*offset > 0) {
+    if (offset > 0) {
       headers.push_back(HttpHeader{
-          .name = "Range", .value = "bytes=" + std::to_string(*offset) + "-"});
+          .name = "Range", .value = "bytes=" + std::to_string(offset) + "-"});
       if (!file.source_digest && file.validator) {
         headers.push_back(
             HttpHeader{.name = "If-Range", .value = *file.validator});
@@ -447,16 +487,19 @@ Result<StagedTransfer> transfer_remote(const Exchange& exchange,
     }
     progress(ProgressEvent{.phase = ProgressEvent::Phase::kTransferring,
                            .path = file.path,
-                           .bytes_done = *offset,
+                           .bytes_done = offset,
                            .bytes_total = file.expected_length});
-    PartSink sink(file, std::move(*fd), *offset, limits, budget, progress);
+    PartSink sink(file, part, std::move(fd), offset, limits, budget, progress);
     auto head = exchange.fetch(HttpRequest::Method::kGet, *url,
                                std::move(headers), sink, kTransfer, stop);
     if (!head) {
       const Error error = tag(head.error(), file);
-      // Keep what arrived only when the failure is not about the content.
-      const bool keep = error.code == ErrorCode::kCancelled ||
-                        error.code == ErrorCode::kNetwork;
+      // Keep what arrived only when the failure is not about the content and
+      // at least one byte was received; an empty .part from an interrupted
+      // attempt must not look like a completed empty transfer.
+      const bool keep = (error.code == ErrorCode::kCancelled ||
+                         error.code == ErrorCode::kNetwork) &&
+                        sink.has_bytes();
       if (keep && sink.finish()) {
         return std::unexpected(error);
       }
@@ -470,16 +513,23 @@ Result<StagedTransfer> transfer_remote(const Exchange& exchange,
       return std::unexpected(tag(std::move(error), file));
     }
     if (head->status != 200 && head->status != 206) {
-      // Partial data stays: the failure says nothing about the bytes held.
+      // Existing partial data (when offset > 0) stays; fresh transfers have
+      // not created .part.
       return std::unexpected(
           tag(status_error(*head, kTransfer, "download"), file));
     }
     if (auto ok = sink.finish(); !ok) {
+      if (!sink.has_bytes()) {
+        discard(file, work);
+      }
       return std::unexpected(tag(ok.error(), file));
     }
     const std::uint64_t received =
-        sink.written() - (head->status == 206 ? *offset : 0);
+        sink.written() - (head->status == 206 ? offset : 0);
     if (sink.body_length() && received != *sink.body_length()) {
+      if (sink.written() == 0) {
+        discard(file, work);
+      }
       // A short body is resumable from what arrived.
       return fail(kTransfer, ErrorCode::kNetwork,
                   "connection ended after " + std::to_string(received) +
@@ -561,7 +611,9 @@ Result<StagedTransfer> import_local(const PlannedFile& file,
       return std::unexpected(ok.error());
     }
   }
-  if (file.expected_length && existing_length(part) != *file.expected_length) {
+  const auto staged_length = existing_length(part);
+  if (!staged_length ||
+      (file.expected_length && *staged_length != *file.expected_length)) {
     discard(file, work);
     return fail(kTransfer, ErrorCode::kInconsistent,
                 "local file changed since the plan was resolved", file.path);

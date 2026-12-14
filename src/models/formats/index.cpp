@@ -1,6 +1,8 @@
 // The model index: one record per artifact under <root>/index/, holding the
 // inspection outcome so listing and loading never re-parse an artifact.
 
+#include <sys/stat.h>
+
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -51,21 +53,30 @@ bool records_outcome(const Result<ArtifactDescription>& outcome) {
 Result<void> write_record(const ModelStore::State& store,
                           const std::filesystem::path& destination,
                           std::span<const std::byte> bytes) {
-  const auto temporary = store_internal::unique_staging_path(store, "index-");
-  if (auto ok = internal::write_file_atomic(temporary,
-                                            internal::as_chars(bytes), kStage);
+  auto temporary = store_internal::create_staging_file(store, "index-", kStage);
+  if (!temporary) {
+    return std::unexpected(temporary.error());
+  }
+  if (auto ok = internal::write_all(temporary->fd(), bytes, kStage,
+                                    temporary->path().string());
       !ok) {
-    std::remove(temporary.c_str());
     return ok;
   }
-  if (::rename(temporary.c_str(), destination.c_str()) != 0) {
+  ::fchmod(temporary->fd().get(), 0644);
+  if (auto ok = internal::sync_file(temporary->fd(), kStage,
+                                    temporary->path().string());
+      !ok) {
+    return ok;
+  }
+  temporary->close();
+  if (::rename(temporary->path().c_str(), destination.c_str()) != 0) {
     const int code = errno;
-    std::remove(temporary.c_str());
     return internal::fail(
         kStage, ErrorCode::kIo,
         std::string("cannot record index: ") + std::strerror(code),
         destination.string());
   }
+  temporary->release();
   return internal::sync_directory(destination.parent_path(), kStage);
 }
 

@@ -197,5 +197,186 @@ TEST_F(PlannerTest, ReservationsRevalidateAndRelease) {
   EXPECT_TRUE(small.reserve(plan));
 }
 
+// Contract: admission charges steady + transient preparation capacity under
+// the shared ledger until preparation completes, then releases transient bytes
+// once while retaining steady capacity; abandonment before completion releases
+// the full charge. Catches overlapping preparation peaks exceeding capacity.
+TEST_F(PlannerTest, ReservationHoldsPreparationPeakUntilComplete) {
+  const ReservationLedger ledger(100);
+  LoadPlan plan{};
+  plan.estimate.source_weight_bytes = 30;
+  plan.estimate.preparation_peak_bytes = 40;
+
+  // Capacity 100, S=30, T=40: reserve A (holds 70), B must fail while A
+  // prepares.
+  auto first_result = ledger.reserve(plan);
+  ASSERT_TRUE(first_result) << first_result.error().detail;
+  std::optional<Reservation> a(std::move(*first_result));
+  EXPECT_EQ(a->phase(), Reservation::Phase::kPreparing);
+  EXPECT_EQ(a->steady_bytes(), 30U);
+  EXPECT_EQ(a->held_bytes(), 70U);
+  EXPECT_EQ(ledger.reserved(), 70U);
+
+  auto blocked = ledger.reserve(plan);
+  ASSERT_FALSE(blocked);
+  EXPECT_EQ(blocked.error().code, ErrorCode::kResourceExhausted);
+  EXPECT_EQ(blocked.error().retryability, Retryability::kTransient);
+  EXPECT_EQ(ledger.reserved(), 70U);
+
+  // Completing A drops its charge to S=30 so B (peak 70) now fits (total 100).
+  a->complete_preparation();
+  EXPECT_EQ(a->phase(), Reservation::Phase::kSteady);
+  EXPECT_EQ(a->steady_bytes(), 30U);
+  EXPECT_EQ(a->held_bytes(), 30U);
+  EXPECT_EQ(ledger.reserved(), 30U);
+
+  auto second_result = ledger.reserve(plan);
+  ASSERT_TRUE(second_result) << second_result.error().detail;
+  std::optional<Reservation> b(std::move(*second_result));
+  EXPECT_EQ(b->phase(), Reservation::Phase::kPreparing);
+  EXPECT_EQ(b->held_bytes(), 70U);
+  EXPECT_EQ(ledger.reserved(), 100U);
+
+  // Repeating completion on A releases no additional capacity.
+  a->complete_preparation();
+  EXPECT_EQ(a->phase(), Reservation::Phase::kSteady);
+  EXPECT_EQ(a->held_bytes(), 30U);
+  EXPECT_EQ(ledger.reserved(), 100U);
+
+  // Abandoning B before completion releases its full 70; destroying A
+  // releases 30.
+  b.reset();
+  EXPECT_EQ(ledger.reserved(), 30U);
+  a.reset();
+  EXPECT_EQ(ledger.reserved(), 0U);
+
+  // T == 0 follows the same phase transition without changing the charge.
+  LoadPlan zero_transient{};
+  zero_transient.estimate.source_weight_bytes = 25;
+  auto zero = ledger.reserve(zero_transient);
+  ASSERT_TRUE(zero) << zero.error().detail;
+  EXPECT_EQ(zero->phase(), Reservation::Phase::kPreparing);
+  EXPECT_EQ(zero->held_bytes(), 25U);
+  EXPECT_EQ(ledger.reserved(), 25U);
+  zero->complete_preparation();
+  EXPECT_EQ(zero->phase(), Reservation::Phase::kSteady);
+  EXPECT_EQ(zero->held_bytes(), 25U);
+  EXPECT_EQ(ledger.reserved(), 25U);
+  zero->complete_preparation();
+  EXPECT_EQ(ledger.reserved(), 25U);
+}
+
+// Contract: assessments observe full in-flight preparation peaks from the
+// ledger and become eligible once transient capacity is released.
+TEST_F(PlannerTest, AssessmentObservesInFlightPreparationPeak) {
+  ExecutionRegistry transient_registry;
+  constexpr std::uint64_t kTransient = 64ULL * 1024ULL;
+  testing::TestOnlyExecution::Options options;
+  options.transient_bytes = kTransient;
+  transient_registry.add(std::make_shared<testing::TestOnlyExecution>(options));
+
+  const WorkloadSettings cfg = settings(per_sequence(64), 1, 64);
+  const Assessment probe = assess(*model_, device_, transient_registry, cfg,
+                                  ReservationLedger(kGiB));
+  ASSERT_EQ(probe.status, Assessment::Status::kEligible);
+  if (!probe.plan.has_value()) {
+    GTEST_FAIL() << "eligible assessment without a plan";
+  }
+  const LoadPlan& plan = *probe.plan;
+  EXPECT_EQ(plan.estimate.preparation_peak_bytes, kTransient);
+  const std::uint64_t steady = plan.estimate.steady_bytes();
+  const std::uint64_t peak = plan.estimate.peak_bytes();
+  EXPECT_EQ(peak, steady + kTransient);
+
+  // Capacity fits one steady model plus one preparing model, not two peaks.
+  const ReservationLedger ledger(steady + peak);
+  auto first = ledger.reserve(plan);
+  ASSERT_TRUE(first) << first.error().detail;
+  EXPECT_EQ(ledger.reserved(), peak);
+
+  const Assessment during =
+      assess(*model_, device_, transient_registry, cfg, ledger);
+  EXPECT_EQ(during.status, Assessment::Status::kIneligible);
+  ASSERT_FALSE(during.reasons.empty());
+  EXPECT_EQ(during.reasons[0].code, ErrorCode::kResourceExhausted);
+
+  first->complete_preparation();
+  EXPECT_EQ(ledger.reserved(), steady);
+  const Assessment after =
+      assess(*model_, device_, transient_registry, cfg, ledger);
+  EXPECT_EQ(after.status, Assessment::Status::kEligible);
+}
+
+// Contract: moves and move-assignments across both phases conserve capacity,
+// clear moved-from owners, and keep ledger accounting valid after the
+// originating ledger handle is destroyed.
+TEST_F(PlannerTest, ReservationMovesAndLedgerLifetimeConserveCapacity) {
+  struct MoveCase {
+    const char* name;
+    bool complete_target;
+    bool complete_source;
+  };
+  const MoveCase cases[] = {
+      {"PrepOverwritesPrep", false, false},
+      {"SteadyOverwritesPrep", false, true},
+      {"PrepOverwritesSteady", true, false},
+      {"SteadyOverwritesSteady", true, true},
+  };
+  LoadPlan plan_a{};
+  plan_a.estimate.source_weight_bytes = 20;
+  plan_a.estimate.preparation_peak_bytes = 15;  // Peak 35.
+  LoadPlan plan_b{};
+  plan_b.estimate.source_weight_bytes = 10;
+  plan_b.estimate.preparation_peak_bytes = 30;  // Peak 40.
+
+  for (const MoveCase& row : cases) {
+    SCOPED_TRACE(row.name);
+    std::optional<ReservationLedger> ledger(std::in_place, 200);
+    const ReservationLedger observer = *ledger;
+
+    auto res_a = ledger->reserve(plan_a);
+    auto res_b = ledger->reserve(plan_b);
+    ASSERT_TRUE(res_a && res_b);
+    if (row.complete_target) {
+      res_a->complete_preparation();
+    }
+    if (row.complete_source) {
+      res_b->complete_preparation();
+    }
+    // Destroy the originating handle; reservations must keep accounting alive.
+    ledger.reset();
+
+    const std::uint64_t expected_a = row.complete_target ? 20U : 35U;
+    const std::uint64_t expected_b = row.complete_source ? 10U : 40U;
+    EXPECT_EQ(observer.reserved(), expected_a + expected_b);
+
+    // Move-construct leaves source empty without changing reserved total.
+    Reservation target(std::move(*res_a));
+    EXPECT_EQ(res_a->phase(), Reservation::Phase::kEmpty);
+    EXPECT_EQ(res_a->held_bytes(), 0U);
+    EXPECT_EQ(res_a->steady_bytes(), 0U);
+    res_a->complete_preparation();  // No-op on moved-from reservation.
+    EXPECT_EQ(observer.reserved(), expected_a + expected_b);
+
+    // Move-assign releases overwritten target charge exactly once.
+    target = std::move(*res_b);
+    EXPECT_EQ(res_b->phase(), Reservation::Phase::kEmpty);
+    EXPECT_EQ(res_b->held_bytes(), 0U);
+    EXPECT_EQ(target.held_bytes(), expected_b);
+    EXPECT_EQ(observer.reserved(), expected_b);
+
+    // Transitioning or destroying the remaining owner releases everything.
+    target.complete_preparation();
+    EXPECT_EQ(observer.reserved(), 10U);
+    {
+      const Reservation consumed(std::move(target));
+      // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+      EXPECT_EQ(target.phase(), Reservation::Phase::kEmpty);
+      EXPECT_EQ(observer.reserved(), 10U);
+    }
+    EXPECT_EQ(observer.reserved(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace metallm::runtime

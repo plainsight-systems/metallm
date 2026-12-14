@@ -123,13 +123,16 @@ can therefore have a parsing error or unsupported encoding recorded separately.
 2. The resource planner combines that description with execution capabilities,
    cache budget, worker limit, context limits and current reservations. It
    accounts for startup peaks as well as the prepared model and request state.
-3. On load, the runtime revalidates the plan and acquires reservations.
-   Preparation leases the artifact, maps weights from the described storage
-   ranges without re-parsing, performs required transformations, and
-   establishes executable resources and bindings.
-4. A `PreparedModel` becomes available for admission after preparation completes.
-   Its owners retain source mappings and derived assets for as long as execution
-   needs them. Failure unwinds partial resources and reservations.
+3. On load, the runtime revalidates the plan and acquires a reservation covering
+   steady and transient preparation capacity. Preparation leases the artifact,
+   maps weights from the described storage ranges without re-parsing, performs
+   required transformations, and establishes executable resources and bindings.
+4. Once preparation finishes its temporary work, the reservation releases
+   transient preparation capacity and retains steady capacity for the
+   `PreparedModel`'s lifetime. A `PreparedModel` then becomes available for
+   admission; its owners retain source mappings and derived assets for as long
+   as execution needs them. Failure or cancellation unwinds partial resources
+   before releasing the entire reservation.
 
 ## Common model artifact
 

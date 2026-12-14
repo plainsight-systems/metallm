@@ -73,11 +73,6 @@ bool path_exists(const std::filesystem::path& path) {
   return ::lstat(path.c_str(), &info) == 0;
 }
 
-void remove_tree_quietly(const std::filesystem::path& path) {
-  std::error_code ec;
-  std::filesystem::remove_all(path, ec);
-}
-
 }  // namespace
 
 // --- FileMapping -----------------------------------------------------------
@@ -319,18 +314,22 @@ Result<void> ModelStore::remove(const ArtifactId& id,
   // The marker is locked before it becomes visible, so no observer can see
   // an unlocked marker from a live deletion.
   const auto marker = deleting_marker(*state_, id);
-  const auto pending = store_internal::unique_staging_path(*state_, "marker-");
-  auto marker_lock = internal::FileLock::try_acquire(
-      pending, internal::FileLock::Mode::kExclusive, kStage);
+  auto pending =
+      store_internal::create_staging_file(*state_, "marker-", kStage);
+  if (!pending) {
+    return std::unexpected(pending.error());
+  }
+  auto marker_lock = internal::FileLock::try_acquire_fd(
+      pending->take_fd(), pending->path(), internal::FileLock::Mode::kExclusive,
+      kStage);
   if (!marker_lock) {
     return std::unexpected(marker_lock.error());
   }
-  if (::rename(pending.c_str(), marker.c_str()) != 0) {
-    const auto error = internal::errno_error(kStage, "publish deletion marker",
-                                             marker.string());
-    ::unlink(pending.c_str());
-    return error;
+  if (::rename(pending->path().c_str(), marker.c_str()) != 0) {
+    return internal::errno_error(kStage, "publish deletion marker",
+                                 marker.string());
   }
+  pending->release();
   const auto drop_marker = [&] {
     if (marker_lock->names(marker)) {
       ::unlink(marker.c_str());
@@ -345,8 +344,14 @@ Result<void> ModelStore::remove(const ArtifactId& id,
     drop_marker();
     return std::unexpected(lock.error());
   }
-  const auto trash = store_internal::unique_staging_path(*state_, "trash-");
-  if (::rename(directory.c_str(), trash.c_str()) != 0) {
+  auto trash =
+      store_internal::create_staging_directory(*state_, "trash-", kStage);
+  if (!trash) {
+    drop_marker();
+    return std::unexpected(trash.error());
+  }
+  const auto trashed_artifact = trash->path() / "artifact";
+  if (::rename(directory.c_str(), trashed_artifact.c_str()) != 0) {
     const auto error = internal::errno_error(kStage, "rename for deletion",
                                              directory.string());
     drop_marker();
@@ -356,17 +361,21 @@ Result<void> ModelStore::remove(const ArtifactId& id,
   // lease, which this exclusive lock excluded.
   ::unlink((state_->index / id.hex).c_str());
   drop_marker();
-  remove_tree_quietly(trash);
+  trash->remove();
   return {};
 }
 
 namespace store_internal {
 
-std::filesystem::path unique_staging_path(const ModelStore::State& store,
-                                          std::string_view prefix) {
-  const std::uint64_t n = store.sequence.fetch_add(1);
-  return store.staging / (std::string(prefix) + std::to_string(::getpid()) +
-                          "-" + std::to_string(n));
+Result<internal::TempFile> create_staging_file(const ModelStore::State& store,
+                                               std::string_view prefix,
+                                               Stage stage) {
+  return internal::TempFile::create(store.staging, prefix, stage);
+}
+
+Result<internal::TempDirectory> create_staging_directory(
+    const ModelStore::State& store, std::string_view prefix, Stage stage) {
+  return internal::TempDirectory::create(store.staging, prefix, stage);
 }
 
 Result<ArtifactHandle> publish(const ModelStore& store,
@@ -415,17 +424,18 @@ Result<ArtifactHandle> publish(const ModelStore& store,
     return store.open_artifact(manifest.id);
   }
 
-  const auto assembly = unique_staging_path(state, "publish-");
+  auto assembly = create_staging_directory(state, "publish-", stage);
+  if (!assembly) {
+    Error error = assembly.error();
+    error.artifact = manifest.id.hex;
+    return std::unexpected(std::move(error));
+  }
   const auto discard = [&](Error error) {
-    remove_tree_quietly(assembly);
     error.artifact = manifest.id.hex;
     return std::unexpected(std::move(error));
   };
-  if (auto ok = ensure_directory(assembly, stage); !ok) {
-    return discard(ok.error());
-  }
   for (const auto& file : files) {
-    const auto target = assembly / file.entry.path;
+    const auto target = assembly->path() / file.entry.path;
     std::error_code ec;
     std::filesystem::create_directories(target.parent_path(), ec);
     if (ec) {
@@ -455,23 +465,25 @@ Result<ArtifactHandle> publish(const ModelStore& store,
     }
     ::chmod(target.c_str(), 0444);
   }
-  if (auto ok = internal::write_file_atomic(
-          assembly / kManifestName, serialize_manifest(manifest), stage);
+  if (auto ok =
+          internal::write_file_atomic(assembly->path() / kManifestName,
+                                      serialize_manifest(manifest), stage);
       !ok) {
     return discard(ok.error());
   }
   {
-    auto lease = internal::open_write(assembly / kLeaseName, stage, false);
+    auto lease =
+        internal::open_write(assembly->path() / kLeaseName, stage, false);
     if (!lease) {
       return discard(lease.error());
     }
   }
-  if (auto ok = internal::sync_directory(assembly, stage); !ok) {
+  ::chmod(assembly->path().c_str(), 0755);
+  if (auto ok = internal::sync_directory(assembly->path(), stage); !ok) {
     return discard(ok.error());
   }
-  if (::rename(assembly.c_str(), destination.c_str()) != 0) {
+  if (::rename(assembly->path().c_str(), destination.c_str()) != 0) {
     const int code = errno;
-    remove_tree_quietly(assembly);
     if (code == EEXIST || code == ENOTEMPTY) {
       // Another acquisition published the same artifact first.
       return store.open_artifact(manifest.id);
@@ -479,6 +491,7 @@ Result<ArtifactHandle> publish(const ModelStore& store,
     errno = code;
     return internal::errno_error(stage, "publish rename", destination.string());
   }
+  assembly->release();
   if (auto ok = internal::sync_directory(state.artifacts, stage); !ok) {
     return std::unexpected(ok.error());
   }

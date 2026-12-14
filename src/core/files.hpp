@@ -55,9 +55,65 @@ Result<void> sync_directory(const std::filesystem::path& path, Stage stage);
 Result<std::string> read_file(const std::filesystem::path& path,
                               std::uint64_t max_bytes, Stage stage);
 
-// Writes a file durably: write, fsync, then rename into place.
+// Writes a file durably: write to a unique sibling temp file, fsync, then
+// rename into place.
 Result<void> write_file_atomic(const std::filesystem::path& path,
                                std::string_view contents, Stage stage);
+
+// Owns an atomically created temporary file (mkostemp). Destruction closes
+// the descriptor and unlinks the path unless release() was called after
+// renaming the file into place.
+class TempFile {
+ public:
+  static Result<TempFile> create(const std::filesystem::path& directory,
+                                 std::string_view prefix, Stage stage);
+
+  TempFile(TempFile&& other) noexcept;
+  TempFile& operator=(TempFile&& other) noexcept;
+  TempFile(const TempFile&) = delete;
+  TempFile& operator=(const TempFile&) = delete;
+  ~TempFile();
+
+  const std::filesystem::path& path() const { return path_; }
+  const UniqueFd& fd() const { return fd_; }
+  UniqueFd take_fd() { return std::move(fd_); }
+  void close() { fd_ = UniqueFd{}; }
+  // Disarms unlinking on destruction (call only after renaming away).
+  void release() noexcept { path_.clear(); }
+
+ private:
+  TempFile(std::filesystem::path path, UniqueFd fd)
+      : path_(std::move(path)), fd_(std::move(fd)) {}
+
+  std::filesystem::path path_;
+  UniqueFd fd_;
+};
+
+// Owns an atomically created temporary directory (mkdtemp). Destruction
+// recursively removes the directory unless release() was called after renaming
+// it into place.
+class TempDirectory {
+ public:
+  static Result<TempDirectory> create(const std::filesystem::path& directory,
+                                      std::string_view prefix, Stage stage);
+
+  TempDirectory(TempDirectory&& other) noexcept;
+  TempDirectory& operator=(TempDirectory&& other) noexcept;
+  TempDirectory(const TempDirectory&) = delete;
+  TempDirectory& operator=(const TempDirectory&) = delete;
+  ~TempDirectory();
+
+  const std::filesystem::path& path() const { return path_; }
+  // Disarms recursive removal on destruction (call only after renaming away).
+  void release() noexcept { path_.clear(); }
+  // Removes the directory immediately and disarms destructor cleanup.
+  void remove() noexcept;
+
+ private:
+  explicit TempDirectory(std::filesystem::path path) : path_(std::move(path)) {}
+
+  std::filesystem::path path_;
+};
 
 // A read-only private mapping of an entire file. Empty files map to an empty
 // span. The mapping stays valid until destruction, independent of the fd.
@@ -88,6 +144,11 @@ class FileLock {
   // Acquires without waiting; kBusy if another holder conflicts.
   static Result<FileLock> try_acquire(const std::filesystem::path& path,
                                       Mode mode, Stage stage);
+  // Acquires without waiting on an already-open descriptor; kBusy if another
+  // holder conflicts.
+  static Result<FileLock> try_acquire_fd(UniqueFd fd,
+                                         const std::filesystem::path& path,
+                                         Mode mode, Stage stage);
   // As try_acquire, but never creates the file: kNotFound if it is absent.
   static Result<FileLock> try_acquire_existing(
       const std::filesystem::path& path, Mode mode, Stage stage);
