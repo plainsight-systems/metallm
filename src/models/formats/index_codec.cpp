@@ -57,7 +57,9 @@ void put_value(Writer& w, const MetadataValue& value) {
   std::visit(
       [&](const auto& v) {
         using T = std::decay_t<decltype(v)>;
-        if constexpr (std::is_same_v<T, bool>) {
+        if constexpr (std::is_same_v<T, MetadataValue::Null>) {
+          // No payload bytes.
+        } else if constexpr (std::is_same_v<T, bool>) {
           w.u8(v ? 1 : 0);
         } else if constexpr (std::is_same_v<T, std::int64_t>) {
           w.i64(v);
@@ -363,6 +365,10 @@ Result<MetadataValue> get_value(Reader& r, std::uint32_t depth) {
   MetadataValue value;
   switch (kind) {
     case 0: {
+      value.value = MetadataValue::Null{};
+      break;
+    }
+    case 1: {
       METALLM_INDEX_TRY(b, r.get<std::uint8_t>());
       if (b > 1) {
         return r.malformed("invalid boolean");
@@ -370,27 +376,27 @@ Result<MetadataValue> get_value(Reader& r, std::uint32_t depth) {
       value.value = b == 1;
       break;
     }
-    case 1: {
+    case 2: {
       METALLM_INDEX_TRY(v, r.get<std::int64_t>());
       value.value = v;
       break;
     }
-    case 2: {
+    case 3: {
       METALLM_INDEX_TRY(v, r.get<std::uint64_t>());
       value.value = v;
       break;
     }
-    case 3: {
+    case 4: {
       METALLM_INDEX_TRY(v, r.f64());
       value.value = v;
       break;
     }
-    case 4: {
+    case 5: {
       METALLM_INDEX_TRY(v, r.str());
       value.value = std::move(v);
       break;
     }
-    case 5: {
+    case 6: {
       METALLM_INDEX_TRY(n, r.count());
       MetadataValue::Array items;
       items.reserve(n);

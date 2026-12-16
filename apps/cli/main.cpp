@@ -373,7 +373,8 @@ void print_entry(const models::CatalogEntry& entry, bool detailed) {
               << "), " << model.layers.size() << " layers, hidden "
               << model.hidden_size << ", vocabulary " << model.vocabulary_size
               << ", context " << model.max_context
-              << (model.tied_output_head ? ", tied output head" : "") << '\n';
+              << (model.output.tied_embedding ? ", tied output head" : "")
+              << '\n';
   } else if (entry.resolution) {
     report(entry.resolution->error());
   }

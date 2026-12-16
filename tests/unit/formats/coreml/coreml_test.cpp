@@ -599,9 +599,10 @@ TEST(CoreMlTest, DiscoveryClosesPackageFromListing) {
   EXPECT_EQ(o->artifact.error().stage, Stage::kInspection);
 
   const auto nn = ProtoWriter().varint(1, 4).message(500, ProtoWriter()).data();
-  auto chosen =
-      run({{"a.mlmodel", nn}, {"b.mlmodelc/model.mil", testing::to_bytes("p")}},
-          {}, VariantSelection{.filename = "b.mlmodelc", .quantization = {}});
+  auto chosen = run(
+      {{"a.mlmodel", nn}, {"b.mlmodelc/model.mil", testing::to_bytes("p")}}, {},
+      VariantSelection{
+          .filename = "b.mlmodelc", .quantization = {}, .components = {}});
   ASSERT_TRUE(chosen->handle) << chosen->error().detail;
   ASSERT_EQ(chosen->handle->manifest().files.size(), 1U);
   EXPECT_EQ(chosen->handle->manifest().files[0].path, "b.mlmodelc/model.mil");
@@ -753,7 +754,8 @@ TEST(CoreMlTest, RejectsInputOutsideProfile) {
        Stage::kDiscovery,
        ErrorCode::kNotFound,
        {},
-       VariantSelection{.filename = "c.mlmodel", .quantization = {}}},
+       VariantSelection{
+           .filename = "c.mlmodel", .quantization = {}, .components = {}}},
       {"PackageWithoutManifest",
        {{"m.mlpackage/Data/com.apple.CoreML/model.mlmodel", nn}},
        Stage::kDiscovery,

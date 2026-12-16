@@ -54,6 +54,9 @@ void flatten(const JsonValue& root, const std::string& prefix,
     bool representable = true;
     const auto scalar = [](const JsonValue& v, MetadataValue& m) -> bool {
       switch (v.kind) {
+        case JsonValue::Kind::kNull:
+          m.value = MetadataValue::Null{};
+          return true;
         case JsonValue::Kind::kBool:
           m.value = v.boolean;
           return true;
@@ -73,9 +76,6 @@ void flatten(const JsonValue& root, const std::string& prefix,
           return false;
       }
     };
-    if (value.kind == JsonValue::Kind::kNull) {
-      continue;  // Null carries no value; the key is simply absent.
-    }
     if (value.is_array()) {
       MetadataValue::Array array;
       for (const auto& element : value.items) {
@@ -105,7 +105,7 @@ void flatten(const JsonValue& root, const std::string& prefix,
 
 std::vector<RequiredFile> repository_sidecars(
     std::span<const ListedFile> listing, std::string_view directory) {
-  static constexpr std::array<std::pair<std::string_view, FileRole>, 14>
+  static constexpr std::array<std::pair<std::string_view, FileRole>, 17>
       kSidecars{{
           {"config.json", FileRole::kConfig},
           {"generation_config.json", FileRole::kGenerationConfig},
@@ -118,9 +118,12 @@ std::vector<RequiredFile> repository_sidecars(
           {"vocab.json", FileRole::kTokenizer},
           {"merges.txt", FileRole::kTokenizer},
           {"tokenizer.model", FileRole::kTokenizer},
+          {"tiktoken.model", FileRole::kTokenizer},
           {"chat_template.jinja", FileRole::kPromptTemplate},
           {"chat_template.json", FileRole::kPromptTemplate},
+          {"processor_config.json", FileRole::kConfig},
           {"preprocessor_config.json", FileRole::kConfig},
+          {"video_preprocessor_config.json", FileRole::kConfig},
       }};
   std::vector<RequiredFile> files;
   for (const auto& [name, role] : kSidecars) {
@@ -250,7 +253,9 @@ Result<void> append_repository_assets(InspectionContext& context,
     const bool flattened =
         name == "config.json" || name == "generation_config.json" ||
         name == "tokenizer_config.json" || name == "quantization_config.json" ||
-        name == "quant_config.json";
+        name == "quant_config.json" || name == "processor_config.json" ||
+        name == "preprocessor_config.json" ||
+        name == "video_preprocessor_config.json";
     if (!flattened) {
       continue;
     }

@@ -91,8 +91,10 @@ original location.
 2. **Discover the complete file set.** Read bounded package-metadata ranges from
    the source into memory (range requests for remote sources) and let
    the appropriate reader identify required shards, external tensor data,
-   configuration, tokenizer assets and program files. Follow dependencies until
-   the selected package is complete. The plan records paths, roles, expected
+   configuration, tokenizer assets, auxiliary embedding data and program files.
+   Component selection and its dependency closure identify required assets;
+   acquisition records the selection and component ownership. Follow dependencies
+   until the selected package is complete. The plan records paths, roles, expected
    sizes, source validators and available digests.
 3. **Acquire into staging.** Stream files with bounded buffers and bounded
    transfer concurrency. Local import creates a store-owned snapshot of the
@@ -123,10 +125,12 @@ can therefore have a parsing error or unsupported encoding recorded separately.
 2. The resource planner combines that description with execution capabilities,
    cache budget, worker limit, context limits and current reservations. It
    accounts for startup peaks as well as the prepared model and request state.
-3. On load, the runtime revalidates the plan and acquires a reservation covering
-   steady and transient preparation capacity. Preparation leases the artifact,
-   maps weights from the described storage ranges without re-parsing, performs
-   required transformations, and establishes executable resources and bindings.
+3. On load, admission revalidates capacity against the immutable assessed
+   `LoadPlan` and acquires a reservation bound to that plan covering steady and
+   transient preparation capacity. Preparation verifies model, selection,
+   implementation and device compatibility, leases the artifact, maps weights
+   from the described storage ranges without re-parsing, performs required
+   transformations, and establishes executable resources and bindings.
 4. Once preparation finishes its temporary work, the reservation releases
    transient preparation capacity and retains steady capacity for the
    `PreparedModel`'s lifetime. A `PreparedModel` then becomes available for
@@ -164,6 +168,13 @@ the generation bindings: prefill/decode inputs, persistent state, and logits for
 GPU sampling. Execution preparation owns layout conversion and compiled-resource
 creation.
 
+[Model semantics and resources](model-semantics-and-resources.md) defines the
+resolved layer, component, binding and state contracts. Adapters preserve nested
+configuration scopes and classify the complete acquired inventory. Model
+selection identifies an entry point and its required components; the description
+retains identities for acquired components outside that selection. Format,
+architecture and execution compatibility remain separate catalog results.
+
 ## Format reader responsibilities
 
 | Reader | Acquisition dependencies | Inspection and representation |
@@ -188,7 +199,7 @@ unsupported-feature result otherwise.
 | Reader | Accepted | Rejected as unsupported |
 | --- | --- | --- |
 | GGUF | Versions 2 and 3, little-endian; power-of-two `general.alignment` (default 32); aligned, in-bounds, non-overlapping tensor extents; known GGML type codes; numbered split series with consistent `split.*` metadata | Big-endian files, unknown type codes |
-| Safetensors | Header starting with `{`, strict UTF-8 JSON without duplicate keys; data region covered without holes or overlaps; shard index naming every tensor exactly once | Dtypes outside the encoding table |
+| Safetensors | Header starting with `{`, strict UTF-8 JSON without duplicate keys; data region covered without holes or overlaps; shard index naming every tensor exactly once (component-filtered selections may omit a shard only when every indexed tensor in it is positively identified as an unselected component for that selection) | Dtypes outside the encoding table |
 | PyTorch | ZIP/ZIP64 archives with stored members, `data.pkl` pickle protocols 2–5 limited to state-dictionary opcodes and the tensor/storage rebuild globals | Compressed members, legacy non-ZIP serialization, any other global |
 | ONNX | `ModelProto` with nested graphs, local functions and external data inside the artifact | External data outside the artifact; a tensor name repeated across graphs or functions |
 | Core ML | `.mlmodel`, `.mlpackage` and `.mlmodelc`; ML programs also exposed as a MIL `GraphProgram` | Compiled-package bindings before preparation; a tensor name repeated across MIL functions |
@@ -204,14 +215,14 @@ These operations define the logical library interfaces and their results.
 | Interface | Inputs → outputs | Owner and responsibility |
 | --- | --- | --- |
 | Source resolver | `SourceRequest`, variant selection → `DownloadPlan` | Acquisition owns remote identity, credentials, revision resolution and transport metadata. Credentials remain outside persisted manifests and progress events. |
-| Dependency discovery | Bounded package metadata → required file references | Readers interpret manifests, shard indexes and external references; acquisition resolves and fetches those files. |
+| Dependency discovery | Bounded package metadata and component selection → required file references | Readers interpret manifests, shard indexes and external references; model profiles identify component and auxiliary assets. Acquisition resolves and fetches the combined file closure. |
 | Acquisition service | `DownloadPlan`, cancellation → operation progress and `ArtifactHandle` | Own transfers, staging, verification and publication. A writer lock for the resolved source and selection coordinates concurrent acquisitions. |
 | Artifact store | `ModelStoreConfig`, artifact ID → `ArtifactHandle` | Own the configured root, immutable files, manifests and leases. Deletion waits for readers and prepared models to release their leases. |
 | Format reader | `ArtifactHandle`, parsing limits → `ModelArtifact` | Own format validation and metadata/index construction. `ModelArtifact` is the lease-free `ArtifactDescription` bound to the lease and mappings that back storage views. |
 | Model index | Store, artifact ID, parsing limits → manifest and `ArtifactDescription` or inspection error | Record each artifact's inspection outcome under `index/` and serve it without a lease. Rebuild records that are missing, damaged, foreign, or from another inspector version or limits. Failures of the attempt, such as an unreadable file, are returned but not recorded. |
 | Model adapter | `ArtifactDescription`, model selection → `ResolvedModel` | Own model semantics and compatibility with available execution implementations. |
-| Resource planner | `ResolvedModel`, capabilities, user settings, current usage → eligibility and `LoadPlan` | Own memory estimates, reservations and admission limits. Every plan identifies its source artifact and settings. |
-| Execution preparation | Artifact lease and accepted `LoadPlan` → `PreparedModel` | Own mapping, materialization, transformation, framework compilation and device resource setup. |
+| Resource planner | `ResolvedModel`, capabilities, user settings, current usage → eligibility and immutable `LoadPlan` | Own memory estimates, reservations and admission limits. Plans are constructed only by assessment and expose read-only access to their artifact, selection, settings, requirements and estimates. |
+| Execution preparation | Artifact lease, immutable `LoadPlan` and bound reservation → `PreparedModel` | Own mapping, materialization, transformation, framework compilation and device resource setup. |
 | Model catalog | Source/artifact IDs → availability, inspection, compatibility, eligibility and operation progress | Own the application-facing view from the model index; entries hold no lease. Return reasons alongside each decision. |
 
 ### Identity, locks and leases
@@ -227,7 +238,8 @@ These operations define the logical library interfaces and their results.
 
 The configured model directory separates staging, original artifacts and derived
 execution assets. Original artifacts are immutable. Derived assets are keyed by
-source content, transformation version/options, encoding, and relevant
+all input content and transform dependencies, effective semantic parameters,
+component selection, transformation version/options, encoding, and relevant
 device/OS/compiler compatibility. The runtime retains each mapping or resource
 through its final asynchronous consumer. Mapping size, resident memory and
 planner reservations are tracked separately.

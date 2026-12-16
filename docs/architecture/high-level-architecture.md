@@ -116,6 +116,12 @@ depends on the model, representation and context length. Model eligibility is
 evaluated against the combined footprint of existing resources and the candidate
 model under the configured workload limits.
 
+[Model semantics and resources](model-semantics-and-resources.md) defines the
+layer, expert and state contracts behind these decisions. Each layer may own
+full-history, window-bounded or fixed recurrent state, with separate auxiliary
+state. The planner budgets their distinct physical allocations and the complete
+resident weight set, including experts and auxiliary embeddings.
+
 Settings produce a capacity preview with model eligibility and reasons for
 exclusion, estimated memory use, and the effective request/context limits. The
 planner requires complete resource requirements before marking a model eligible.
@@ -137,7 +143,8 @@ provides immutable artifacts and inspected model descriptions.
 
 **Model preparation.** An app asks the library to load a model from local
 storage. Model resolution interprets the architecture, weights, tokenizer and
-configuration together. The planner checks eligibility against the applied
+configuration together for the selected entry point and component dependencies.
+The planner checks eligibility against the applied
 configuration and current reservations. The runtime prepares the resources
 required by the accepted plan before admitting inference.
 File parsing and tokenization stay on the CPU; any weight transformation assigned

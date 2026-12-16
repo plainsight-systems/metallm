@@ -23,11 +23,11 @@
 
 namespace metallm::models::formats {
 
-inline constexpr std::uint32_t kIndexFormatVersion = 1;
+inline constexpr std::uint32_t kIndexFormatVersion = 2;
 
 // Bumped whenever any reader changes what it produces for the same files, so
 // indexes written by an older inspector are rebuilt rather than trusted.
-inline constexpr std::uint32_t kInspectorVersion = 1;
+inline constexpr std::uint32_t kInspectorVersion = 2;
 
 struct IndexRecord {
   ArtifactId artifact;

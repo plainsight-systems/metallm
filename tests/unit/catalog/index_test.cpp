@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -16,7 +17,9 @@
 #include "metallm/models/artifact.hpp"
 #include "metallm/models/catalog.hpp"
 #include "support/fixtures.hpp"
+#include "support/gemma4_fixture.hpp"
 #include "support/qwen3_fixture.hpp"
+#include "support/qwen4_fixture.hpp"
 
 namespace metallm::models {
 namespace {
@@ -195,6 +198,84 @@ TEST_F(IndexTest, CatalogHoldsNoLeaseAndDeletionRemovesTheRecord) {
   auto gone = describe(store_, id, ParseLimits{});
   ASSERT_FALSE(gone);
   EXPECT_EQ(gone.error().code, ErrorCode::kNotFound);
+}
+
+// Contract: extended metadata (explicit JSON null values, nested text_config,
+// processor_config.json, tokenizer-compat sidecars) survives index round-trip
+// and reopening without reading weight files or holding a lease.
+TEST_F(IndexTest, ExtendedQwen4AndGemma4MetadataSurvivesIndexRoundTrip) {
+  const ArtifactId q4_id =
+      testing::publish_files(store_, testing::qwen4_safetensors({}))
+          .manifest()
+          .id;
+  const ArtifactId g4_id =
+      testing::publish_files(store_, testing::gemma4_safetensors({}))
+          .manifest()
+          .id;
+
+  auto q4_first = describe(store_, q4_id, ParseLimits{});
+  auto g4_first = describe(store_, g4_id, ParseLimits{});
+  ASSERT_TRUE(q4_first && q4_first->inspection)
+      << (q4_first ? q4_first->inspection.error().detail
+                   : q4_first.error().detail);
+  ASSERT_TRUE(g4_first && g4_first->inspection)
+      << (g4_first ? g4_first->inspection.error().detail
+                   : g4_first.error().detail);
+
+  // Verify explicit JSON null survived inspection into the index record.
+  const auto has_null = [](const ArtifactDescription& d, std::string_view key) {
+    return std::any_of(
+        d.metadata.begin(), d.metadata.end(), [&](const MetadataEntry& e) {
+          return e.key == key &&
+                 std::holds_alternative<MetadataValue::Null>(e.value.value);
+        });
+  };
+  EXPECT_TRUE(
+      has_null(*q4_first->inspection, "config.json:text_config.rope_scaling"));
+
+  // Deny reads on the published safetensors shards and reopen store to ensure
+  // catalog listing reads solely from the persisted index without a lease.
+  const auto deny_shards = [&](const ArtifactId& id) {
+    for (const auto& f : {"model-00001-of-00002.safetensors",
+                          "model-00002-of-00002.safetensors"}) {
+      std::filesystem::permissions(dir_.path() / "artifacts" / id.hex / f,
+                                   perms::none);
+    }
+  };
+  const auto allow_shards = [&](const ArtifactId& id) {
+    for (const auto& f : {"model-00001-of-00002.safetensors",
+                          "model-00002-of-00002.safetensors"}) {
+      std::filesystem::permissions(dir_.path() / "artifacts" / id.hex / f,
+                                   perms::owner_read);
+    }
+  };
+  deny_shards(q4_id);
+  deny_shards(g4_id);
+
+  const ModelStore reopened = testing::open_store(dir_.path());
+  const ModelCatalog catalog(reopened, AdapterRegistry::default_adapters(),
+                             ParseLimits{});
+  auto entries = catalog.entries(std::stop_token{});
+  allow_shards(q4_id);
+  allow_shards(g4_id);
+
+  ASSERT_TRUE(entries) << entries.error().detail;
+  ASSERT_EQ(entries->size(), 2U);
+  for (const CatalogEntry& e : *entries) {
+    ASSERT_TRUE(e.inspection) << e.inspection.error().detail;
+    if (!e.resolution.has_value()) {
+      GTEST_FAIL() << "inspected entry has no resolution";
+    }
+    const auto& res = *e.resolution;
+    ASSERT_TRUE(res.has_value()) << res.error().detail;
+    if (e.manifest.id == q4_id) {
+      EXPECT_TRUE(*e.inspection == *q4_first->inspection);
+      EXPECT_EQ(res->family, "qwen4_moe");
+    } else {
+      EXPECT_TRUE(*e.inspection == *g4_first->inspection);
+      EXPECT_EQ(res->family, "gemma4");
+    }
+  }
 }
 
 }  // namespace

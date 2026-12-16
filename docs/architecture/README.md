@@ -6,6 +6,10 @@ components, application boundaries, execution locations, and data ownership.
 See [model-acquisition-and-parsing](model-acquisition-and-parsing.md) for artifact
 downloads, format readers, model resolution, and execution preparation.
 
+See [model-semantics-and-resources](model-semantics-and-resources.md) for
+heterogeneous layers, component selection, tensor bindings and state capacity
+across dense, recurrent and mixture-of-experts models.
+
 | Boundary | Responsibility |
 | --- | --- |
 | `include/metallm/`, `src/` | Native C++23 library interface, inference, and execution |

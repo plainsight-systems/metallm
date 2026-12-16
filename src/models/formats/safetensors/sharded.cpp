@@ -10,6 +10,7 @@
 #include "core/errors.hpp"
 #include "core/files.hpp"
 #include "core/json.hpp"
+#include "models/adapters/component_classifier.hpp"
 #include "models/formats/format_paths.hpp"
 
 namespace metallm::models::formats::sharded {
@@ -117,6 +118,70 @@ std::optional<MetadataValue> scalar_value(const JsonValue& value) {
     default:
       return std::nullopt;
   }
+}
+
+Result<components::FamilyConfig> load_discovery_family_config(
+    std::span<const ListedFile> listing, std::string_view directory,
+    PackageReader& reader, const DiscoveryLimits& limits) {
+  const std::string local = join(directory, "config.json");
+  const ListedFile* cfg_file = find_listed(listing, local);
+  if (cfg_file == nullptr && !directory.empty()) {
+    cfg_file = find_listed(listing, "config.json");
+  }
+  if (cfg_file == nullptr) {
+    return components::FamilyConfig{};
+  }
+  auto bytes = read_whole(reader, *cfg_file, limits.max_metadata_bytes);
+  if (!bytes) {
+    return std::unexpected(bytes.error());
+  }
+  internal::JsonLimits json_limits;
+  json_limits.max_bytes = limits.max_metadata_bytes;
+  auto parsed = internal::parse_json(internal::as_chars(*bytes), json_limits,
+                                     Stage::kDiscovery, cfg_file->path);
+  if (!parsed) {
+    return std::unexpected(parsed.error());
+  }
+  return components::parse_family_config_json(*parsed);
+}
+
+Result<components::FamilyConfig> load_inspection_family_config(
+    InspectionContext& context, std::string_view directory) {
+  const std::string local = join(directory, "config.json");
+  std::optional<std::uint32_t> cfg_index;
+  const auto& files = context.manifest().files;
+  for (std::size_t i = 0; i < files.size(); ++i) {
+    if (files[i].path == local) {
+      cfg_index = static_cast<std::uint32_t>(i);
+      break;
+    }
+  }
+  if (!cfg_index.has_value() && !directory.empty()) {
+    for (std::size_t i = 0; i < files.size(); ++i) {
+      if (files[i].path == "config.json") {
+        cfg_index = static_cast<std::uint32_t>(i);
+        break;
+      }
+    }
+  }
+  if (!cfg_index.has_value()) {
+    return components::FamilyConfig{};
+  }
+  auto bytes = context.bytes(*cfg_index);
+  if (!bytes) {
+    return std::unexpected(bytes.error());
+  }
+  internal::JsonLimits json_limits;
+  json_limits.max_bytes = context.limits().max_header_bytes;
+  auto parsed =
+      internal::parse_json(internal::as_chars(*bytes), json_limits,
+                           Stage::kInspection, files[*cfg_index].path);
+  if (!parsed) {
+    Error error = parsed.error();
+    error.artifact = context.manifest().id.hex;
+    return std::unexpected(std::move(error));
+  }
+  return components::parse_family_config_json(*parsed);
 }
 
 }  // namespace
@@ -250,7 +315,38 @@ Result<DiscoveryResult> discover(std::span<const ListedFile> listing,
     }
     result.files.push_back(
         RequiredFile{.path = *index_path, .role = FileRole::kWeightIndex});
+    directory = directory_of(*index_path);
+    std::optional<std::set<std::string>> needed_shards;
+    if (selection.components.has_value()) {
+      auto family_cfg =
+          load_discovery_family_config(listing, directory, reader, limits);
+      if (!family_cfg) {
+        return std::unexpected(family_cfg.error());
+      }
+      if (family_cfg->family != components::Family::kUnknown) {
+        // Keep every shard that contains at least one tensor NOT positively
+        // identified as an unselected optional component. Shared shards and
+        // shards containing unknown or out-of-bounds tensors are kept whole.
+        std::set<std::string> selected_shards;
+        for (const auto& [tensor, shard] : index->weight_map) {
+          if (!components::is_omittable_optional_tensor(
+                  *family_cfg, *selection.components, tensor)) {
+            selected_shards.insert(shard);
+          }
+        }
+        if (selected_shards.empty()) {
+          return discovery_error(
+              ErrorCode::kInconsistent,
+              "component selection left no weight shards to acquire",
+              *index_path);
+        }
+        needed_shards = std::move(selected_shards);
+      }
+    }
     for (const auto& shard : index->shards) {
+      if (needed_shards.has_value() && !needed_shards->contains(shard)) {
+        continue;
+      }
       if (find_listed(listing, shard) == nullptr) {
         return discovery_error(
             ErrorCode::kInconsistent,
@@ -261,11 +357,18 @@ Result<DiscoveryResult> discover(std::span<const ListedFile> listing,
           RequiredFile{.path = shard, .role = FileRole::kWeights});
     }
     result.selection = *index_path;
-    directory = directory_of(*index_path);
+    if (selection.components.has_value()) {
+      result.selection +=
+          components::format_selection_suffix(*selection.components);
+    }
   } else {
     result.files.push_back(
         RequiredFile{.path = *single_path, .role = FileRole::kWeights});
     result.selection = *single_path;
+    if (selection.components.has_value()) {
+      result.selection +=
+          components::format_selection_suffix(*selection.components);
+    }
     directory = directory_of(*single_path);
   }
   for (auto& sidecar : repository_sidecars(listing, directory)) {
@@ -323,19 +426,67 @@ Result<void> reconcile(
     std::span<const std::pair<std::string, std::string>> tensor_files,
     std::span<const std::uint32_t> weight_files) {
   const std::set<std::string> shards(index.shards.begin(), index.shards.end());
+  std::set<std::string> present_shards;
   for (const std::uint32_t file : weight_files) {
-    if (!shards.contains(context.manifest().files[file].path)) {
+    const std::string& path = context.manifest().files[file].path;
+    if (!shards.contains(path)) {
       return context.error(ErrorCode::kInconsistent,
                            "weight file is not named by the shard index", file);
     }
+    present_shards.insert(path);
   }
+  auto parsed_selection = components::parse_selection_suffix(
+      context.manifest().selection, Stage::kInspection);
+  if (!parsed_selection) {
+    return context.error(parsed_selection.error().code,
+                         parsed_selection.error().detail, index_file);
+  }
+  std::set<std::string> allowed_omitted_shards;
+  if (present_shards.size() < shards.size() && parsed_selection->has_value()) {
+    const std::string_view index_dir =
+        directory_of(context.manifest().files[index_file].path);
+    auto family_cfg = load_inspection_family_config(context, index_dir);
+    if (!family_cfg) {
+      return std::unexpected(family_cfg.error());
+    }
+    if (family_cfg->family != components::Family::kUnknown) {
+      std::set<std::string> disallowed_omissions;
+      for (const auto& [tensor, shard] : index.weight_map) {
+        if (present_shards.contains(shard)) {
+          continue;
+        }
+        if (!components::is_omittable_optional_tensor(
+                *family_cfg, **parsed_selection, tensor)) {
+          disallowed_omissions.insert(shard);
+        }
+      }
+      for (const std::string& shard : shards) {
+        if (!present_shards.contains(shard) &&
+            !disallowed_omissions.contains(shard)) {
+          allowed_omitted_shards.insert(shard);
+        }
+      }
+    }
+  }
+
   std::unordered_map<std::string, std::string> actual;
   actual.reserve(tensor_files.size());
   for (const auto& [tensor, file] : tensor_files) {
     actual.emplace(tensor, file);
   }
+  std::size_t expected_present_count = 0;
   for (const auto& [tensor, shard] : index.weight_map) {
     const auto it = actual.find(tensor);
+    if (allowed_omitted_shards.contains(shard)) {
+      if (it != actual.end()) {
+        return context.error(ErrorCode::kInconsistent,
+                             concat("indexed tensor ", tensor, " is in ",
+                                    it->second, ", not ", shard),
+                             index_file);
+      }
+      continue;
+    }
+    ++expected_present_count;
     if (it == actual.end()) {
       return context.error(
           ErrorCode::kInconsistent,
@@ -349,7 +500,7 @@ Result<void> reconcile(
                            index_file);
     }
   }
-  if (actual.size() != index.weight_map.size()) {
+  if (actual.size() != expected_present_count) {
     std::set<std::string> indexed;
     for (const auto& entry : index.weight_map) {
       indexed.insert(entry.first);

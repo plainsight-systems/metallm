@@ -46,6 +46,10 @@ reading the application's setup instructions. Claude and Gemini import this file
 - **Testing the implementation instead of its contract.** A behavior-preserving
   refactor must leave contract tests intact. Do not expose private structure or
   move code just to make a test pass. See [testing](agents/testing.md).
+- **Blocking changes over contrived misuse.** Ground review findings in a
+  plausible production path. Show how a real workload or external input can
+  trigger the failure and what it costs. Trust established internal invariants
+  unless that path can break them. Avoid redundant checks in hot paths.
 - **Claiming more than a check observes.** Report the commands and observations
   that support the claim. A build is not inference validation or a performance
   result; a missing GPU or oracle remains a gap in the report to the user.

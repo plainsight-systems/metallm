@@ -3,11 +3,15 @@
 // attention layers with Q/K RMS norms and gated-SiLU feed-forward blocks.
 //
 // Sources for names and configuration keys:
-//  - transformers models/qwen3/modeling_qwen3.py and configuration_qwen3.py.
+//  - transformers models/qwen3/modeling_qwen3.py and configuration_qwen3.py
+//    (pinned at
+//    huggingface/transformers@74b176d73f676e79b6b80fd240b16543898e43af).
+//  - Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca.
 //  - llama.cpp gguf-py constants.py, MODEL_ARCH.QWEN3 tensor list, and
 //    src/llama-model.cpp LLM_ARCH_QWEN3 hyperparameter loading.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 #include <set>
@@ -15,123 +19,11 @@
 #include <utility>
 #include <variant>
 
-#include "core/errors.hpp"
 #include "models/adapters/adapters_internal.hpp"
 
 namespace metallm::models {
 
 namespace {
-
-constexpr Stage kStage = Stage::kAdaptation;
-
-// Typed access to an artifact's metadata entries.
-class Metadata {
- public:
-  explicit Metadata(const ArtifactDescription& artifact)
-      : artifact_(artifact) {}
-
-  const MetadataEntry* entry(std::string_view key) const {
-    for (const auto& e : artifact_.metadata) {
-      if (e.key == key) {
-        return &e;
-      }
-    }
-    return nullptr;
-  }
-
-  // The first JSON-asset entry for `key` in a file whose base name is
-  // `file_name`, e.g. ("config.json", "hidden_size").
-  const MetadataEntry* json(std::string_view file_name,
-                            std::string_view key) const {
-    for (const auto& e : artifact_.metadata) {
-      if (e.origin != MetadataEntry::Origin::kJsonAsset) {
-        continue;
-      }
-      const std::string& path = artifact_.manifest.files[e.file_index].path;
-      const std::string_view base =
-          std::string_view(path).substr(path.rfind('/') + 1);
-      if (base == file_name && e.key == path + ":" + std::string(key)) {
-        return &e;
-      }
-    }
-    return nullptr;
-  }
-
-  static std::optional<std::uint64_t> as_uint(const MetadataEntry* e) {
-    if (e == nullptr) {
-      return std::nullopt;
-    }
-    if (const auto* u = std::get_if<std::uint64_t>(&e->value.value)) {
-      return *u;
-    }
-    if (const auto* i = std::get_if<std::int64_t>(&e->value.value)) {
-      return *i >= 0 ? std::optional<std::uint64_t>(*i) : std::nullopt;
-    }
-    return std::nullopt;
-  }
-
-  static std::optional<double> as_double(const MetadataEntry* e) {
-    if (e == nullptr) {
-      return std::nullopt;
-    }
-    if (const auto* d = std::get_if<double>(&e->value.value)) {
-      return *d;
-    }
-    if (const auto u = as_uint(e)) {
-      return static_cast<double>(*u);
-    }
-    return std::nullopt;
-  }
-
-  static std::optional<std::string> as_string(const MetadataEntry* e) {
-    if (e == nullptr) {
-      return std::nullopt;
-    }
-    if (const auto* s = std::get_if<std::string>(&e->value.value)) {
-      return *s;
-    }
-    return std::nullopt;
-  }
-
-  static std::optional<bool> as_bool(const MetadataEntry* e) {
-    if (e == nullptr) {
-      return std::nullopt;
-    }
-    if (const auto* b = std::get_if<bool>(&e->value.value)) {
-      return *b;
-    }
-    return std::nullopt;
-  }
-
-  // Token IDs given as one integer or an array of integers.
-  static std::vector<std::uint32_t> as_token_ids(const MetadataEntry* e) {
-    std::vector<std::uint32_t> ids;
-    if (e == nullptr) {
-      return ids;
-    }
-    const auto push = [&](const MetadataValue& v) {
-      MetadataEntry wrapper{.key = {},
-                            .value = v,
-                            .origin = e->origin,
-                            .file_index = e->file_index};
-      if (const auto u = as_uint(&wrapper); u && *u <= UINT32_MAX) {
-        ids.push_back(static_cast<std::uint32_t>(*u));
-      }
-    };
-    if (const auto* array =
-            std::get_if<MetadataValue::Array>(&e->value.value)) {
-      for (const auto& v : *array) {
-        push(v);
-      }
-    } else {
-      push(e->value);
-    }
-    return ids;
-  }
-
- private:
-  const ArtifactDescription& artifact_;
-};
 
 // Hyperparameters common to both source spellings.
 struct Hyperparameters {
@@ -146,11 +38,12 @@ struct Hyperparameters {
   std::uint64_t max_context = 0;
   double norm_epsilon = 0;
   double rope_theta = 0;
-  std::string rope_scaling;
+  RopeSpec::ScalingKind rope_scaling = RopeSpec::ScalingKind::kDefault;
   std::optional<bool> tied;  // Declared by the source, when it says.
+  std::optional<std::uint64_t> quant_bits;
+  std::optional<std::uint64_t> quant_group_size;
 };
 
-// Tensor naming for one source spelling.
 struct Naming {
   std::string embedding;
   std::string output_norm;
@@ -159,60 +52,86 @@ struct Naming {
 };
 
 std::string gguf_layer(std::uint32_t layer, TensorRole role) {
-  const std::string prefix = "blk." + std::to_string(layer) + ".";
+  std::string name = "blk.";
+  name.append(std::to_string(layer));
+  name.push_back('.');
   switch (role) {
     case TensorRole::kAttentionNorm:
-      return prefix + "attn_norm.weight";
+      name.append("attn_norm.weight");
+      return name;
     case TensorRole::kQueryProjection:
-      return prefix + "attn_q.weight";
+      name.append("attn_q.weight");
+      return name;
     case TensorRole::kKeyProjection:
-      return prefix + "attn_k.weight";
+      name.append("attn_k.weight");
+      return name;
     case TensorRole::kValueProjection:
-      return prefix + "attn_v.weight";
+      name.append("attn_v.weight");
+      return name;
     case TensorRole::kOutputProjection:
-      return prefix + "attn_output.weight";
+      name.append("attn_output.weight");
+      return name;
     case TensorRole::kQueryNorm:
-      return prefix + "attn_q_norm.weight";
+      name.append("attn_q_norm.weight");
+      return name;
     case TensorRole::kKeyNorm:
-      return prefix + "attn_k_norm.weight";
+      name.append("attn_k_norm.weight");
+      return name;
     case TensorRole::kFeedForwardNorm:
-      return prefix + "ffn_norm.weight";
+      name.append("ffn_norm.weight");
+      return name;
     case TensorRole::kGateProjection:
-      return prefix + "ffn_gate.weight";
+      name.append("ffn_gate.weight");
+      return name;
     case TensorRole::kUpProjection:
-      return prefix + "ffn_up.weight";
+      name.append("ffn_up.weight");
+      return name;
     case TensorRole::kDownProjection:
-      return prefix + "ffn_down.weight";
+      name.append("ffn_down.weight");
+      return name;
     default:
       return {};
   }
 }
 
 std::string hf_layer(std::uint32_t layer, TensorRole role) {
-  const std::string prefix = "model.layers." + std::to_string(layer) + ".";
+  std::string name = "model.layers.";
+  name.append(std::to_string(layer));
+  name.push_back('.');
   switch (role) {
     case TensorRole::kAttentionNorm:
-      return prefix + "input_layernorm.weight";
+      name.append("input_layernorm.weight");
+      return name;
     case TensorRole::kQueryProjection:
-      return prefix + "self_attn.q_proj.weight";
+      name.append("self_attn.q_proj.weight");
+      return name;
     case TensorRole::kKeyProjection:
-      return prefix + "self_attn.k_proj.weight";
+      name.append("self_attn.k_proj.weight");
+      return name;
     case TensorRole::kValueProjection:
-      return prefix + "self_attn.v_proj.weight";
+      name.append("self_attn.v_proj.weight");
+      return name;
     case TensorRole::kOutputProjection:
-      return prefix + "self_attn.o_proj.weight";
+      name.append("self_attn.o_proj.weight");
+      return name;
     case TensorRole::kQueryNorm:
-      return prefix + "self_attn.q_norm.weight";
+      name.append("self_attn.q_norm.weight");
+      return name;
     case TensorRole::kKeyNorm:
-      return prefix + "self_attn.k_norm.weight";
+      name.append("self_attn.k_norm.weight");
+      return name;
     case TensorRole::kFeedForwardNorm:
-      return prefix + "post_attention_layernorm.weight";
+      name.append("post_attention_layernorm.weight");
+      return name;
     case TensorRole::kGateProjection:
-      return prefix + "mlp.gate_proj.weight";
+      name.append("mlp.gate_proj.weight");
+      return name;
     case TensorRole::kUpProjection:
-      return prefix + "mlp.up_proj.weight";
+      name.append("mlp.up_proj.weight");
+      return name;
     case TensorRole::kDownProjection:
-      return prefix + "mlp.down_proj.weight";
+      name.append("mlp.down_proj.weight");
+      return name;
     default:
       return {};
   }
@@ -227,30 +146,15 @@ constexpr TensorRole kLayerRoles[] = {
     TensorRole::kDownProjection,
 };
 
-std::string shape_text(const std::vector<std::uint64_t>& shape) {
-  std::string text = "[";
-  for (std::size_t i = 0; i < shape.size(); ++i) {
-    text += (i == 0 ? "" : ", ") + std::to_string(shape[i]);
-  }
-  return text + "]";
-}
-
-std::unexpected<Error> adaptation_error(const ArtifactDescription& artifact,
-                                        ErrorCode code, std::string detail) {
-  return std::unexpected(Error{.stage = kStage,
-                               .code = code,
-                               .retryability = Retryability::kPermanent,
-                               .artifact = artifact.manifest.id.hex,
-                               .file = {},
-                               .detail = std::move(detail)});
-}
-
 Result<Hyperparameters> gguf_hyperparameters(
-    const ArtifactDescription& artifact, const Metadata& m) {
+    const ArtifactDescription& artifact, const AdapterMetadata& m,
+    std::vector<ConfigProvenance>& provenance) {
   Hyperparameters h;
   h.architecture = "qwen3";
   const auto u = [&](std::string_view key) {
-    return Metadata::as_uint(m.entry("qwen3." + std::string(key)));
+    std::string full = "qwen3.";
+    full.append(key);
+    return AdapterMetadata::as_uint(m.entry(full));
   };
   const auto missing = [&](std::string_view key) {
     return adaptation_error(
@@ -271,7 +175,15 @@ Result<Hyperparameters> gguf_hyperparameters(
     }
     *out = *value;
   }
-  h.key_value_heads = u("attention.head_count_kv").value_or(h.query_heads);
+  if (const auto kv = u("attention.head_count_kv")) {
+    h.key_value_heads = *kv;
+  } else {
+    h.key_value_heads = h.query_heads;
+    provenance.push_back(
+        ConfigProvenance{.parameter = "key_value_heads",
+                         .origin = ConfigOrigin::kDerived,
+                         .source = "qwen3.attention.head_count"});
+  }
   if (const auto key_length = u("attention.key_length")) {
     h.head_dimension = *key_length;
     if (u("attention.value_length").value_or(*key_length) != *key_length) {
@@ -280,10 +192,14 @@ Result<Hyperparameters> gguf_hyperparameters(
     }
   } else if (h.query_heads > 0) {
     h.head_dimension = h.hidden / h.query_heads;
+    provenance.push_back(ConfigProvenance{.parameter = "head_dimension",
+                                          .origin = ConfigOrigin::kDerived,
+                                          .source = "hidden_size/query_heads"});
   }
-  const auto eps =
-      Metadata::as_double(m.entry("qwen3.attention.layer_norm_rms_epsilon"));
-  const auto theta = Metadata::as_double(m.entry("qwen3.rope.freq_base"));
+  const auto eps = AdapterMetadata::as_double(
+      m.entry("qwen3.attention.layer_norm_rms_epsilon"));
+  const auto theta =
+      AdapterMetadata::as_double(m.entry("qwen3.rope.freq_base"));
   if (!eps) {
     return missing("attention.layer_norm_rms_epsilon");
   }
@@ -292,12 +208,22 @@ Result<Hyperparameters> gguf_hyperparameters(
   }
   h.norm_epsilon = *eps;
   h.rope_theta = *theta;
+  provenance.push_back(
+      ConfigProvenance{.parameter = "norm_epsilon",
+                       .origin = ConfigOrigin::kExplicit,
+                       .source = "qwen3.attention.layer_norm_rms_epsilon"});
+  provenance.push_back(ConfigProvenance{.parameter = "rope_theta",
+                                        .origin = ConfigOrigin::kExplicit,
+                                        .source = "qwen3.rope.freq_base"});
   if (const auto scaling =
-          Metadata::as_string(m.entry("qwen3.rope.scaling.type"));
-      scaling && *scaling != "none") {
-    h.rope_scaling = *scaling;
+          AdapterMetadata::as_string(m.entry("qwen3.rope.scaling.type"))) {
+    const auto parsed = parse_rope_scaling(*scaling);
+    if (!parsed) {
+      return adaptation_error(artifact, ErrorCode::kUnsupported,
+                              "unsupported rope scaling type " + *scaling);
+    }
+    h.rope_scaling = *parsed;
   }
-  // The vocabulary is the token list length.
   if (const MetadataEntry* tokens = m.entry("tokenizer.ggml.tokens")) {
     if (const auto* array =
             std::get_if<MetadataValue::Array>(&tokens->value.value)) {
@@ -310,8 +236,9 @@ Result<Hyperparameters> gguf_hyperparameters(
   return h;
 }
 
-Result<Hyperparameters> hf_hyperparameters(const ArtifactDescription& artifact,
-                                           const Metadata& m) {
+Result<Hyperparameters> hf_hyperparameters(
+    const ArtifactDescription& artifact, const AdapterMetadata& m,
+    std::vector<ConfigProvenance>& provenance) {
   Hyperparameters h;
   h.architecture = "Qwen3ForCausalLM";
   const auto missing = [&](std::string_view key) {
@@ -328,20 +255,35 @@ Result<Hyperparameters> hf_hyperparameters(const ArtifactDescription& artifact,
       {"max_position_embeddings", &h.max_context},
   };
   for (const auto& [key, out] : required) {
-    const auto value = Metadata::as_uint(m.json("config.json", key));
+    const auto value = AdapterMetadata::as_uint(m.json("config.json", key));
     if (!value) {
       return missing(key);
     }
     *out = *value;
   }
-  h.key_value_heads =
-      Metadata::as_uint(m.json("config.json", "num_key_value_heads"))
-          .value_or(h.query_heads);
-  h.head_dimension =
-      Metadata::as_uint(m.json("config.json", "head_dim"))
-          .value_or(h.query_heads > 0 ? h.hidden / h.query_heads : 0);
-  const auto eps = Metadata::as_double(m.json("config.json", "rms_norm_eps"));
-  const auto theta = Metadata::as_double(m.json("config.json", "rope_theta"));
+  if (const auto kv = AdapterMetadata::as_uint(
+          m.json("config.json", "num_key_value_heads"))) {
+    h.key_value_heads = *kv;
+  } else {
+    h.key_value_heads = h.query_heads;
+    provenance.push_back(
+        ConfigProvenance{.parameter = "key_value_heads",
+                         .origin = ConfigOrigin::kDerived,
+                         .source = "config.json:num_attention_heads"});
+  }
+  if (const auto hd =
+          AdapterMetadata::as_uint(m.json("config.json", "head_dim"))) {
+    h.head_dimension = *hd;
+  } else if (h.query_heads > 0) {
+    h.head_dimension = h.hidden / h.query_heads;
+    provenance.push_back(ConfigProvenance{.parameter = "head_dimension",
+                                          .origin = ConfigOrigin::kDerived,
+                                          .source = "hidden_size/query_heads"});
+  }
+  const auto eps =
+      AdapterMetadata::as_double(m.json("config.json", "rms_norm_eps"));
+  const auto theta =
+      AdapterMetadata::as_double(m.json("config.json", "rope_theta"));
   if (!eps) {
     return missing("rms_norm_eps");
   }
@@ -350,18 +292,62 @@ Result<Hyperparameters> hf_hyperparameters(const ArtifactDescription& artifact,
   }
   h.norm_epsilon = *eps;
   h.rope_theta = *theta;
+  provenance.push_back(ConfigProvenance{.parameter = "norm_epsilon",
+                                        .origin = ConfigOrigin::kExplicit,
+                                        .source = "config.json:rms_norm_eps"});
+  provenance.push_back(ConfigProvenance{.parameter = "rope_theta",
+                                        .origin = ConfigOrigin::kExplicit,
+                                        .source = "config.json:rope_theta"});
   for (const char* key : {"rope_scaling.rope_type", "rope_scaling.type"}) {
-    if (const auto scaling = Metadata::as_string(m.json("config.json", key))) {
-      h.rope_scaling = *scaling;
+    if (const auto scaling =
+            AdapterMetadata::as_string(m.json("config.json", key))) {
+      const auto parsed = parse_rope_scaling(*scaling);
+      if (!parsed) {
+        return adaptation_error(artifact, ErrorCode::kUnsupported,
+                                "unsupported rope scaling type " + *scaling);
+      }
+      h.rope_scaling = *parsed;
       break;
     }
   }
-  if (Metadata::as_bool(m.json("config.json", "attention_bias"))
+  if (const auto act =
+          AdapterMetadata::as_string(m.json("config.json", "hidden_act"))) {
+    if (*act != "silu") {
+      return adaptation_error(artifact, ErrorCode::kUnsupported,
+                              "unsupported Qwen3 activation " + *act);
+    }
+  }
+  if (AdapterMetadata::as_bool(m.json("config.json", "attention_bias"))
           .value_or(false)) {
     return adaptation_error(artifact, ErrorCode::kUnsupported,
                             "attention biases are not part of dense Qwen3");
   }
-  h.tied = Metadata::as_bool(m.json("config.json", "tie_word_embeddings"));
+  if (AdapterMetadata::as_bool(m.json("config.json", "use_sliding_window"))
+          .value_or(false)) {
+    return adaptation_error(
+        artifact, ErrorCode::kUnsupported,
+        "sliding window attention is not supported in Qwen3");
+  }
+  h.tied =
+      AdapterMetadata::as_bool(m.json("config.json", "tie_word_embeddings"));
+  if (h.tied.has_value()) {
+    provenance.push_back(
+        ConfigProvenance{.parameter = "tie_word_embeddings",
+                         .origin = ConfigOrigin::kExplicit,
+                         .source = "config.json:tie_word_embeddings"});
+  }
+  h.quant_bits = AdapterMetadata::as_uint(
+      m.json("config.json", "quantization_config.bits"));
+  if (!h.quant_bits) {
+    h.quant_bits =
+        AdapterMetadata::as_uint(m.json("quantization_config.json", "bits"));
+  }
+  h.quant_group_size = AdapterMetadata::as_uint(
+      m.json("config.json", "quantization_config.group_size"));
+  if (!h.quant_group_size) {
+    h.quant_group_size = AdapterMetadata::as_uint(
+        m.json("quantization_config.json", "group_size"));
+  }
   return h;
 }
 
@@ -399,14 +385,17 @@ Result<void> validate_hyperparameters(const ArtifactDescription& artifact,
 }
 
 TokenizerSpec gguf_tokenizer(const ArtifactDescription& artifact,
-                             const Metadata& m, std::uint64_t vocabulary) {
+                             const AdapterMetadata& m, std::uint64_t vocabulary,
+                             std::vector<ConfigProvenance>& provenance) {
   TokenizerSpec spec{
       .source = TokenizerSpec::Source::kGgufMetadata,
-      .model =
-          Metadata::as_string(m.entry("tokenizer.ggml.model")).value_or(""),
+      .model = AdapterMetadata::as_string(m.entry("tokenizer.ggml.model"))
+                   .value_or(""),
       .vocabulary_size = vocabulary,
       .file_indices = {},
+      .compat_file_indices = {},
       .bos_token = std::nullopt,
+      .pad_token = std::nullopt,
       .eos_tokens = {},
       .chat_template_file = std::nullopt,
       .chat_template_key = std::nullopt};
@@ -414,14 +403,21 @@ TokenizerSpec gguf_tokenizer(const ArtifactDescription& artifact,
     spec.file_indices.push_back(e->file_index);
   }
   if (const auto bos =
-          Metadata::as_uint(m.entry("tokenizer.ggml.bos_token_id"));
+          AdapterMetadata::as_uint(m.entry("tokenizer.ggml.bos_token_id"));
       bos && *bos <= UINT32_MAX &&
-      Metadata::as_bool(m.entry("tokenizer.ggml.add_bos_token"))
+      AdapterMetadata::as_bool(m.entry("tokenizer.ggml.add_bos_token"))
           .value_or(true)) {
     spec.bos_token = static_cast<std::uint32_t>(*bos);
   }
-  spec.eos_tokens =
-      Metadata::as_token_ids(m.entry("tokenizer.ggml.eos_token_id"));
+  if (const auto pad =
+          AdapterMetadata::as_uint(m.entry("tokenizer.ggml.padding_token_id"));
+      pad && *pad <= UINT32_MAX) {
+    spec.pad_token = static_cast<std::uint32_t>(*pad);
+  }
+  const std::array<std::pair<const MetadataEntry*, std::string_view>, 1>
+      eos_sources{{{m.entry("tokenizer.ggml.eos_token_id"),
+                    "tokenizer.ggml.eos_token_id"}}};
+  spec.eos_tokens = resolve_eos_tokens(eos_sources, provenance);
   if (const MetadataEntry* t = m.entry("tokenizer.chat_template")) {
     spec.chat_template_key = t->key;
     spec.chat_template_file = t->file_index;
@@ -430,30 +426,57 @@ TokenizerSpec gguf_tokenizer(const ArtifactDescription& artifact,
   return spec;
 }
 
-TokenizerSpec hf_tokenizer(const ArtifactDescription& artifact,
-                           const Metadata& m, std::uint64_t vocabulary) {
+Result<TokenizerSpec> hf_tokenizer(const ArtifactDescription& artifact,
+                                   const AdapterMetadata& m,
+                                   std::uint64_t vocabulary,
+                                   std::vector<ConfigProvenance>& provenance) {
   TokenizerSpec spec{
       .source = TokenizerSpec::Source::kTokenizerJson,
-      .model = Metadata::as_string(
+      .model = AdapterMetadata::as_string(
                    m.json("tokenizer_config.json", "tokenizer_class"))
                    .value_or(""),
       .vocabulary_size = vocabulary,
       .file_indices = {},
+      .compat_file_indices = {},
       .bos_token = std::nullopt,
+      .pad_token = std::nullopt,
       .eos_tokens = {},
       .chat_template_file = std::nullopt,
       .chat_template_key = std::nullopt};
+  bool has_tokenizer_json = false;
+  bool has_vocab = false;
+  bool has_merges = false;
+  bool has_tokenizer_model = false;
   const auto& files = artifact.manifest.files;
   for (std::size_t i = 0; i < files.size(); ++i) {
     const std::string& path = files[i].path;
+    const std::size_t slash = path.rfind('/');
     const std::string_view base =
-        std::string_view(path).substr(path.rfind('/') + 1);
+        slash == std::string_view::npos
+            ? std::string_view(path)
+            : std::string_view(path).substr(slash + 1);
+    if (base == "tokenizer.json") {
+      has_tokenizer_json = true;
+    } else if (base == "vocab.json") {
+      has_vocab = true;
+    } else if (base == "merges.txt") {
+      has_merges = true;
+    } else if (base == "tokenizer.model") {
+      has_tokenizer_model = true;
+    }
     if (files[i].role == FileRole::kTokenizer) {
       spec.file_indices.push_back(static_cast<std::uint32_t>(i));
     }
     if (base == "chat_template.jinja") {
       spec.chat_template_file = static_cast<std::uint32_t>(i);
     }
+  }
+  if (!has_tokenizer_json && !(has_vocab && has_merges) &&
+      !has_tokenizer_model) {
+    return adaptation_error(
+        artifact, ErrorCode::kInconsistent,
+        "missing required tokenizer payload for Qwen3 text generation "
+        "(expected tokenizer.json, vocab.json+merges.txt, or tokenizer.model)");
   }
   if (!spec.chat_template_file) {
     if (const MetadataEntry* t =
@@ -462,18 +485,118 @@ TokenizerSpec hf_tokenizer(const ArtifactDescription& artifact,
       spec.chat_template_key = t->key;
     }
   }
-  if (const auto bos =
-          Metadata::as_uint(m.json("generation_config.json", "bos_token_id"));
+  if (const auto bos = AdapterMetadata::as_uint(
+          m.json("generation_config.json", "bos_token_id"));
       bos && *bos <= UINT32_MAX) {
     spec.bos_token = static_cast<std::uint32_t>(*bos);
   }
-  spec.eos_tokens =
-      Metadata::as_token_ids(m.json("generation_config.json", "eos_token_id"));
-  if (spec.eos_tokens.empty()) {
-    spec.eos_tokens =
-        Metadata::as_token_ids(m.json("config.json", "eos_token_id"));
+  if (const auto pad = AdapterMetadata::as_uint(
+          m.json("generation_config.json", "pad_token_id"));
+      pad && *pad <= UINT32_MAX) {
+    spec.pad_token = static_cast<std::uint32_t>(*pad);
+  } else if (const auto cfg_pad = AdapterMetadata::as_uint(
+                 m.json("config.json", "pad_token_id"));
+             cfg_pad && *cfg_pad <= UINT32_MAX) {
+    spec.pad_token = static_cast<std::uint32_t>(*cfg_pad);
   }
+  const std::array<std::pair<const MetadataEntry*, std::string_view>, 2>
+      eos_sources{{{m.json("generation_config.json", "eos_token_id"),
+                    "generation_config.json:eos_token_id"},
+                   {m.json("config.json", "eos_token_id"),
+                    "config.json:eos_token_id"}}};
+  spec.eos_tokens = resolve_eos_tokens(eos_sources, provenance);
   return spec;
+}
+
+bool is_packed_integer_encoding(Encoding encoding) {
+  return encoding == Encoding::kU32 || encoding == Encoding::kI32 ||
+         encoding == Encoding::kU8 || encoding == Encoding::kI8;
+}
+
+std::uint64_t carrier_bits(Encoding encoding) {
+  switch (encoding) {
+    case Encoding::kU32:
+    case Encoding::kI32:
+      return 32;
+    case Encoding::kU8:
+    case Encoding::kI8:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+enum class PackedAxis : std::uint8_t { kNone, kInner, kOuter };
+
+PackedAxis detect_packed_axis(const TensorDescriptor& desc,
+                              const std::vector<std::uint64_t>& logical_shape,
+                              const Hyperparameters& h) {
+  if (!h.quant_bits || *h.quant_bits == 0 || *h.quant_bits >= 32 ||
+      logical_shape.size() != 2 || !is_packed_integer_encoding(desc.encoding)) {
+    return PackedAxis::kNone;
+  }
+  const std::uint64_t bits = carrier_bits(desc.encoding);
+  if (bits == 0 || bits % *h.quant_bits != 0) {
+    return PackedAxis::kNone;
+  }
+  const std::uint64_t pack = bits / *h.quant_bits;
+  const auto actual = outermost_first(desc);
+  if (actual.size() != 2) {
+    return PackedAxis::kNone;
+  }
+  if (logical_shape[1] % pack == 0 && actual[0] == logical_shape[0] &&
+      actual[1] == logical_shape[1] / pack) {
+    return PackedAxis::kInner;
+  }
+  if (logical_shape[0] % pack == 0 && actual[0] == logical_shape[0] / pack &&
+      actual[1] == logical_shape[1]) {
+    return PackedAxis::kOuter;
+  }
+  return PackedAxis::kNone;
+}
+
+bool validate_auxiliary_shape(const TensorDescriptor& aux,
+                              const std::vector<std::uint64_t>& logical_shape,
+                              PackedAxis packed_axis,
+                              const Hyperparameters& h) {
+  const auto dims = outermost_first(aux);
+  if (dims.empty() || dims.size() > 2) {
+    return false;
+  }
+  for (const std::uint64_t d : dims) {
+    if (d == 0) {
+      return false;
+    }
+  }
+  if (packed_axis != PackedAxis::kNone) {
+    // Packed weights with an explicit group_size must match exact group counts
+    // along the packed axis.
+    if (h.quant_group_size.has_value()) {
+      const std::uint64_t gs = *h.quant_group_size;
+      if (gs == 0 || dims.size() != 2) {
+        return false;
+      }
+      if (packed_axis == PackedAxis::kInner) {
+        return logical_shape[1] % gs == 0 && dims[0] == logical_shape[0] &&
+               dims[1] == logical_shape[1] / gs;
+      }
+      return logical_shape[0] % gs == 0 && dims[0] == logical_shape[0] / gs &&
+             dims[1] == logical_shape[1];
+    }
+    // Without group_size, only per-row or per-tensor scales are permitted.
+    if (dims.size() == 2) {
+      return (dims[0] == logical_shape[0] && dims[1] == 1) ||
+             (dims[0] == 1 && dims[1] == 1);
+    }
+    return dims[0] == 1 || dims[0] == logical_shape[0];
+  }
+  if (logical_shape.size() == 2 && dims.size() == 2) {
+    return (logical_shape[0] % dims[0] == 0 && logical_shape[1] % dims[1] == 0);
+  }
+  if (dims.size() == 1) {
+    return dims[0] == 1 || dims[0] == logical_shape[0];
+  }
+  return false;
 }
 
 class Qwen3Adapter final : public ModelAdapter {
@@ -481,24 +604,29 @@ class Qwen3Adapter final : public ModelAdapter {
   std::string_view family() const override { return "qwen3"; }
 
   bool claims(const ArtifactDescription& artifact) const override {
-    const Metadata m(artifact);
+    const AdapterMetadata m(artifact);
     if (artifact.format == ContainerFormat::kGguf) {
-      return Metadata::as_string(m.entry("general.architecture")) == "qwen3";
+      return AdapterMetadata::as_string(m.entry("general.architecture")) ==
+             "qwen3";
     }
-    const MetadataEntry* architectures = m.json("config.json", "architectures");
-    if (architectures == nullptr) {
-      return false;
-    }
-    const auto* array =
-        std::get_if<MetadataValue::Array>(&architectures->value.value);
-    return array != nullptr && array->size() == 1 &&
-           std::get_if<std::string>(&(*array)[0].value) != nullptr &&
-           std::get<std::string>((*array)[0].value) == "Qwen3ForCausalLM";
+    static constexpr std::array<std::string_view, 1> kArchs{"Qwen3ForCausalLM"};
+    return match_hf_architecture(m, kArchs).has_value();
   }
 
   Result<ResolvedModel> resolve(
-      const ArtifactDescription& artifact) const override {
-    const Metadata m(artifact);
+      const ArtifactDescription& artifact,
+      const ModelSelection& selection) const override {
+    if (selection.entry_point != EntryPoint::kTextGeneration) {
+      return adaptation_error(artifact, ErrorCode::kUnsupported,
+                              "Qwen3 supports text generation only");
+    }
+    for (const ComponentKind extra : selection.extra_components) {
+      if (extra != ComponentKind::kTextDecoder) {
+        return adaptation_error(artifact, ErrorCode::kUnsupported,
+                                "Qwen3 has no non-text optional components");
+      }
+    }
+    const AdapterMetadata m(artifact);
     const bool gguf = artifact.format == ContainerFormat::kGguf;
     if (!gguf && artifact.format != ContainerFormat::kSafetensors &&
         artifact.format != ContainerFormat::kPytorch) {
@@ -511,8 +639,9 @@ class Qwen3Adapter final : public ModelAdapter {
       return adaptation_error(artifact, ErrorCode::kUnsupported,
                               "artifact exposes no tensors");
     }
-    auto h = gguf ? gguf_hyperparameters(artifact, m)
-                  : hf_hyperparameters(artifact, m);
+    std::vector<ConfigProvenance> provenance;
+    auto h = gguf ? gguf_hyperparameters(artifact, m, provenance)
+                  : hf_hyperparameters(artifact, m, provenance);
     if (!h) {
       return std::unexpected(h.error());
     }
@@ -543,6 +672,8 @@ class Qwen3Adapter final : public ModelAdapter {
 
     std::vector<TensorBinding> bindings;
     std::set<std::size_t> used;
+    std::vector<std::uint32_t> component_tensors;
+
     const auto bind =
         [&](TensorRole role, std::optional<std::uint32_t> layer,
             const std::string& name,
@@ -552,19 +683,97 @@ class Qwen3Adapter final : public ModelAdapter {
         return adaptation_error(artifact, ErrorCode::kInconsistent,
                                 "missing tensor " + name);
       }
-      const auto actual = outermost_first(tensors->tensors[*index]);
-      if (actual != shape) {
+      const TensorDescriptor& desc = tensors->tensors[*index];
+      const auto actual = outermost_first(desc);
+      const PackedAxis packed_axis = (!gguf && actual != shape)
+                                         ? detect_packed_axis(desc, shape, *h)
+                                         : PackedAxis::kNone;
+      const bool packed = packed_axis != PackedAxis::kNone;
+      if (actual != shape && !packed) {
         return adaptation_error(artifact, ErrorCode::kInconsistent,
                                 "tensor " + name + " has shape " +
                                     shape_text(actual) + ", expected " +
                                     shape_text(shape));
       }
+
+      std::vector<AuxiliaryTensorRef> auxiliaries;
+      if (!gguf && shape.size() == 2) {
+        const std::array<std::tuple<std::string_view, AuxiliaryTensorRef::Kind,
+                                    std::string_view>,
+                         3>
+            aux_suffixes{{
+                {"_scale", AuxiliaryTensorRef::Kind::kScale, "scale"},
+                {"_scale_inv", AuxiliaryTensorRef::Kind::kScale, "scale_inv"},
+                {"_zero_point", AuxiliaryTensorRef::Kind::kZeroPoint,
+                 "zero_point"},
+            }};
+        bool has_scale = false;
+        bool has_zero_point = false;
+        std::vector<std::uint64_t> scale_dims;
+        for (const auto& [suffix, kind, input_name] : aux_suffixes) {
+          std::string aux_name = name;
+          aux_name.append(suffix);
+          if (const auto aux_idx = tensors->find(aux_name)) {
+            if (!validate_auxiliary_shape(tensors->tensors[*aux_idx], shape,
+                                          packed_axis, *h)) {
+              return adaptation_error(
+                  artifact, ErrorCode::kInconsistent,
+                  "auxiliary tensor " + aux_name + " has incompatible shape");
+            }
+            if (kind == AuxiliaryTensorRef::Kind::kScale) {
+              if (has_scale) {
+                return adaptation_error(
+                    artifact, ErrorCode::kInconsistent,
+                    "tensor " + name + " carries duplicate scale auxiliaries");
+              }
+              has_scale = true;
+              scale_dims = outermost_first(tensors->tensors[*aux_idx]);
+            } else if (kind == AuxiliaryTensorRef::Kind::kZeroPoint) {
+              has_zero_point = true;
+            }
+            used.insert(*aux_idx);
+            component_tensors.push_back(static_cast<std::uint32_t>(*aux_idx));
+            auxiliaries.push_back(AuxiliaryTensorRef{
+                .kind = kind,
+                .name = std::string(input_name),
+                .tensor = static_cast<std::uint32_t>(*aux_idx)});
+          }
+        }
+        if (packed && !has_scale) {
+          return adaptation_error(
+              artifact, ErrorCode::kInconsistent,
+              "packed tensor " + name + " is missing a quantization scale");
+        }
+        if (has_zero_point && !has_scale) {
+          return adaptation_error(
+              artifact, ErrorCode::kInconsistent,
+              "tensor " + name + " has zero_point without a scale auxiliary");
+        }
+        if (has_zero_point) {
+          for (const auto& aux : auxiliaries) {
+            if (aux.kind == AuxiliaryTensorRef::Kind::kZeroPoint &&
+                outermost_first(tensors->tensors[aux.tensor]) != scale_dims) {
+              return adaptation_error(
+                  artifact, ErrorCode::kInconsistent,
+                  "tensor " + name +
+                      " zero_point shape does not match its scale shape");
+            }
+          }
+        }
+      }
+
       used.insert(*index);
+      component_tensors.push_back(static_cast<std::uint32_t>(*index));
       bindings.push_back(
-          TensorBinding{.role = role,
+          TensorBinding{.component = ComponentKind::kTextDecoder,
+                        .role = role,
                         .layer = layer,
+                        .group = std::nullopt,
                         .tensor = static_cast<std::uint32_t>(*index),
-                        .logical_shape = shape});
+                        .logical_shape = shape,
+                        .view = std::nullopt,
+                        .alias_of_binding = std::nullopt,
+                        .auxiliaries = std::move(auxiliaries)});
       return {};
     };
 
@@ -586,19 +795,39 @@ class Qwen3Adapter final : public ModelAdapter {
     }
     const bool tied = !has_head;
     if (tied) {
-      // Tied output heads bind the embedding table.
-      bindings.push_back(TensorBinding{.role = TensorRole::kOutputHead,
+      bindings.push_back(TensorBinding{.component = ComponentKind::kTextDecoder,
+                                       .role = TensorRole::kOutputHead,
                                        .layer = std::nullopt,
+                                       .group = std::nullopt,
                                        .tensor = bindings.front().tensor,
-                                       .logical_shape = table});
+                                       .logical_shape = table,
+                                       .view = std::nullopt,
+                                       .alias_of_binding = 0U,
+                                       .auxiliaries = {}});
     } else if (auto ok = bind(TensorRole::kOutputHead, std::nullopt,
                               naming.output_head, table);
                !ok) {
       return std::unexpected(ok.error());
     }
 
+    const NormSpec rms_norm{.kind = NormSpec::Kind::kRmsNorm,
+                            .epsilon = h->norm_epsilon,
+                            .group_size = std::nullopt,
+                            .gate_activation = std::nullopt};
+    const RopeSpec rope{
+        .theta = h->rope_theta,
+        .dimension = static_cast<std::uint32_t>(h->head_dimension),
+        .partial_rotary_factor = 1.0,
+        .scaling = h->rope_scaling,
+        .mrope_section = {},
+        .mrope_interleaved = false};
+    const double attn_scale =
+        1.0 / std::sqrt(static_cast<double>(h->head_dimension));
+
     std::vector<LayerSpec> layers;
-    std::vector<StateGeometry> state;
+    std::vector<StateSpec> state;
+    layers.reserve(h->layers);
+    state.reserve(h->layers);
     for (std::uint32_t layer = 0; layer < h->layers; ++layer) {
       for (const TensorRole role : kLayerRoles) {
         if (auto ok = bind(role, layer, naming.layer(layer, role),
@@ -608,23 +837,57 @@ class Qwen3Adapter final : public ModelAdapter {
         }
       }
       layers.push_back(LayerSpec{
-          .mixer = MixerKind::kGroupedQueryAttention,
-          .feed_forward = FeedForwardKind::kGatedSilu,
-          .state = StateKind::kKeyValueCache,
-          .query_heads = static_cast<std::uint32_t>(h->query_heads),
-          .key_value_heads = static_cast<std::uint32_t>(h->key_value_heads),
-          .head_dimension = static_cast<std::uint32_t>(h->head_dimension),
-          .feed_forward_dimension = static_cast<std::uint32_t>(h->feed_forward),
-          .query_key_norm = true});
-      state.push_back(StateGeometry{
-          .layer = layer,
-          .kind = StateKind::kKeyValueCache,
-          .key_value_heads = static_cast<std::uint32_t>(h->key_value_heads),
-          .key_dimension = static_cast<std::uint32_t>(h->head_dimension),
-          .value_dimension = static_cast<std::uint32_t>(h->head_dimension)});
+          .index = layer,
+          .mixer =
+              AttentionMixerSpec{
+                  .query_heads = static_cast<std::uint32_t>(h->query_heads),
+                  .key_value_heads =
+                      static_cast<std::uint32_t>(h->key_value_heads),
+                  .head_dimension =
+                      static_cast<std::uint32_t>(h->head_dimension),
+                  .attention_scale = attn_scale,
+                  .mask =
+                      AttentionMaskSpec{
+                          .kind = AttentionMaskSpec::Kind::kCausal,
+                          .sliding_window = std::nullopt},
+                  .rope = rope,
+                  .query_norm = rms_norm,
+                  .key_norm = rms_norm,
+                  .value_norm = std::nullopt,
+                  .output_gate = std::nullopt,
+                  .value_reuses_key_projection = false,
+                  .sparse_indexer = std::nullopt,
+                  .kv_source_layer = std::nullopt},
+          .feed_forward = DenseMlpSpec{.intermediate_size = h->feed_forward,
+                                       .activation = ActivationKind::kSilu,
+                                       .gated = true},
+          .residual =
+              StandardResidualSpec{.pre_mixer_norm = rms_norm,
+                                   .post_mixer_norm = std::nullopt,
+                                   .pre_feed_forward_norm = rms_norm,
+                                   .post_feed_forward_norm = std::nullopt,
+                                   .has_layer_scalar = false},
+          .auxiliary_embedding = std::nullopt});
+      state.push_back(
+          StateSpec{.id = layer,
+                    .component = ComponentKind::kTextDecoder,
+                    .layer = layer,
+                    .role = StateRole::kKeyValueCache,
+                    .reset = StateResetPolicy::kZeroFill,
+                    .reset_token_id = std::nullopt,
+                    .geometry =
+                        FullHistoryKvState{
+                            .key_value_heads =
+                                static_cast<std::uint32_t>(h->key_value_heads),
+                            .key_dimension =
+                                static_cast<std::uint32_t>(h->head_dimension),
+                            .value_dimension =
+                                static_cast<std::uint32_t>(h->head_dimension),
+                            .distinct_k_and_v = true},
+                    .alias_of_state = std::nullopt});
     }
-    // Every tensor must be accounted for: an unrecognized tensor means the
-    // artifact uses a feature this adapter does not interpret.
+
+    // Every tensor must be accounted for.
     for (std::size_t i = 0; i < tensors->tensors.size(); ++i) {
       if (!used.contains(i)) {
         return adaptation_error(artifact, ErrorCode::kUnsupported,
@@ -634,25 +897,42 @@ class Qwen3Adapter final : public ModelAdapter {
       }
     }
 
-    TokenizerSpec tokenizer = gguf ? gguf_tokenizer(artifact, m, h->vocabulary)
-                                   : hf_tokenizer(artifact, m, h->vocabulary);
+    std::sort(component_tensors.begin(), component_tensors.end());
+    std::vector<ComponentInventory> components;
+    components.push_back(ComponentInventory{
+        .kind = ComponentKind::kTextDecoder,
+        .selected = true,
+        .name = "language_model",
+        .tensor_indices = component_tensors,
+        .file_indices = collect_tensor_files(*tensors, component_tensors)});
+
+    Result<TokenizerSpec> tokenizer =
+        gguf ? Result<TokenizerSpec>(
+                   gguf_tokenizer(artifact, m, h->vocabulary, provenance))
+             : hf_tokenizer(artifact, m, h->vocabulary, provenance);
+    if (!tokenizer) {
+      return std::unexpected(tokenizer.error());
+    }
+
     return ResolvedModel{
         .artifact = artifact,
+        .selection = selection,
         .family = "qwen3",
         .architecture = h->architecture,
         .hidden_size = h->hidden,
         .vocabulary_size = h->vocabulary,
         .max_context = h->max_context,
-        .norm_epsilon = h->norm_epsilon,
-        .rope =
-            RopeSpec{.theta = h->rope_theta,
-                     .dimension = static_cast<std::uint32_t>(h->head_dimension),
-                     .scaling = h->rope_scaling},
-        .tied_output_head = tied,
+        .output = OutputHeadSpec{.embedding_scale = std::nullopt,
+                                 .final_norm = rms_norm,
+                                 .final_hyper_connection_mixer = std::nullopt,
+                                 .tied_embedding = tied,
+                                 .logit_softcapping = std::nullopt},
+        .components = std::move(components),
+        .config_provenance = std::move(provenance),
         .layers = std::move(layers),
         .bindings = std::move(bindings),
         .state = std::move(state),
-        .tokenizer = std::move(tokenizer)};
+        .tokenizer = std::move(*tokenizer)};
   }
 };
 

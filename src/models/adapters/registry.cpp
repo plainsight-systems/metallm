@@ -36,6 +36,8 @@ std::string declared_architecture(const ArtifactDescription& artifact) {
 AdapterRegistry AdapterRegistry::default_adapters() {
   AdapterRegistry registry;
   registry.add(make_qwen3_adapter());
+  registry.add(make_qwen4_moe_adapter());
+  registry.add(make_gemma4_adapter());
   return registry;
 }
 
@@ -45,6 +47,12 @@ void AdapterRegistry::add(std::shared_ptr<const ModelAdapter> adapter) {
 
 Result<ResolvedModel> AdapterRegistry::resolve(
     const ArtifactDescription& artifact) const {
+  return resolve(artifact, ModelSelection{});
+}
+
+Result<ResolvedModel> AdapterRegistry::resolve(
+    const ArtifactDescription& artifact,
+    const ModelSelection& selection) const {
   const ModelAdapter* chosen = nullptr;
   for (const auto& adapter : adapters_) {
     if (!adapter->claims(artifact)) {
@@ -72,7 +80,7 @@ Result<ResolvedModel> AdapterRegistry::resolve(
         .file = {},
         .detail = "no adapter supports " + declared_architecture(artifact)});
   }
-  return chosen->resolve(artifact);
+  return chosen->resolve(artifact, selection);
 }
 
 }  // namespace metallm::models

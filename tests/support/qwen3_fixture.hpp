@@ -29,6 +29,7 @@ struct Qwen3Shape {
   std::uint32_t vocabulary = 12;
   std::uint32_t context = 64;
   bool tied = false;
+  bool include_tokenizer = true;
   // Mutations for rejection tests.
   std::set<std::string> omit;  // Tensor names to leave out.
   std::string extra_tensor;    // Added when non-empty.
@@ -244,11 +245,15 @@ inline std::vector<InMemoryFile> qwen3_safetensors(const Qwen3Shape& s) {
   const std::string generation = "{\"bos_token_id\":0,\"eos_token_id\":[" +
                                  std::to_string(s.vocabulary - 1) + "," +
                                  std::to_string(s.vocabulary - 2) + "]}";
-  return {
+  std::vector<InMemoryFile> files = {
       {"config.json", to_bytes(config)},
       {"generation_config.json", to_bytes(generation)},
       {"model.safetensors", file.take()},
   };
+  if (s.include_tokenizer) {
+    files.push_back({"tokenizer.json", to_bytes("{}")});
+  }
+  return files;
 }
 
 }  // namespace metallm::testing

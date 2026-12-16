@@ -66,7 +66,8 @@ struct ModelCatalog::State {
 
   // The entry from the model index. Resolution runs on the recorded
   // description in memory; it reads no files and takes no lease.
-  Result<CatalogEntry> describe_entry(const ArtifactId& id) const {
+  Result<CatalogEntry> describe_entry(const ArtifactId& id,
+                                      const ModelSelection& selection) const {
     auto indexed = describe(store, id, parse_limits);
     if (!indexed) {
       return std::unexpected(indexed.error());
@@ -75,7 +76,7 @@ struct ModelCatalog::State {
                        .inspection = std::move(indexed->inspection),
                        .resolution = std::nullopt};
     if (entry.inspection) {
-      entry.resolution = adapters.resolve(*entry.inspection);
+      entry.resolution = adapters.resolve(*entry.inspection, selection);
     }
     return entry;
   }
@@ -88,6 +89,11 @@ ModelCatalog::ModelCatalog(ModelStore store, AdapterRegistry adapters,
 
 Result<std::vector<CatalogEntry>> ModelCatalog::entries(
     const std::stop_token& stop) const {
+  return entries(stop, ModelSelection{});
+}
+
+Result<std::vector<CatalogEntry>> ModelCatalog::entries(
+    const std::stop_token& stop, const ModelSelection& selection) const {
   auto ids = state_->store.list();
   if (!ids) {
     return std::unexpected(ids.error());
@@ -99,7 +105,7 @@ Result<std::vector<CatalogEntry>> ModelCatalog::entries(
       return internal::fail(Stage::kInspection, ErrorCode::kCancelled,
                             "catalog listing was cancelled");
     }
-    auto entry = state_->describe_entry(id);
+    auto entry = state_->describe_entry(id, selection);
     if (!entry) {
       if (entry.error().code == ErrorCode::kNotFound) {
         continue;  // Removed since it was listed.
@@ -112,7 +118,12 @@ Result<std::vector<CatalogEntry>> ModelCatalog::entries(
 }
 
 Result<CatalogEntry> ModelCatalog::entry(const ArtifactId& id) const {
-  return state_->describe_entry(id);
+  return entry(id, ModelSelection{});
+}
+
+Result<CatalogEntry> ModelCatalog::entry(
+    const ArtifactId& id, const ModelSelection& selection) const {
+  return state_->describe_entry(id, selection);
 }
 
 Result<runtime::Assessment> ModelCatalog::assess(
@@ -120,7 +131,16 @@ Result<runtime::Assessment> ModelCatalog::assess(
     const runtime::ExecutionRegistry& registry,
     const runtime::WorkloadSettings& settings,
     const runtime::ReservationLedger& ledger) const {
-  auto described = entry(id);
+  return assess(id, ModelSelection{}, device, registry, settings, ledger);
+}
+
+Result<runtime::Assessment> ModelCatalog::assess(
+    const ArtifactId& id, const ModelSelection& selection,
+    const runtime::DeviceCapabilities& device,
+    const runtime::ExecutionRegistry& registry,
+    const runtime::WorkloadSettings& settings,
+    const runtime::ReservationLedger& ledger) const {
+  auto described = entry(id, selection);
   if (!described) {
     return std::unexpected(described.error());
   }

@@ -7,9 +7,13 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
+#include <set>
 #include <span>
 #include <string>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 #include "core/bytes.hpp"
 #include "core/checked.hpp"
@@ -33,20 +37,37 @@ std::unexpected<Error> cancelled() {
   return fail(kStage, ErrorCode::kCancelled, "preparation was cancelled");
 }
 
-// One source-byte weight located in its file.
+// One source-byte weight (or resident auxiliary) located in its file.
 struct SourceRange {
   std::uint32_t binding;
+  std::optional<std::string> auxiliary_name;
   std::uint64_t start;  // Absolute file offset.
   std::uint64_t length;
 };
 
-Result<SourceRange> locate(const models::ResolvedModel& model,
-                           std::uint32_t binding, std::uint32_t& file_index) {
+struct TensorSlice {
+  std::uint32_t tensor = 0;
+  std::uint64_t offset = 0;
+  std::uint64_t length = 0;
+};
+
+struct TensorLocation {
+  std::uint32_t file_index = 0;
+  std::uint64_t start = 0;
+  std::uint64_t length = 0;
+};
+
+Result<TensorLocation> locate_tensor(const models::ResolvedModel& model,
+                                     const TensorSlice& slice) {
   if (!model.artifact.tensors) {
     return fail(kStage, ErrorCode::kInvalidArgument, "model has no tensor set");
   }
   const models::TensorSet& set = *model.artifact.tensors;
-  const TensorDescriptor& tensor = set.tensors[model.bindings[binding].tensor];
+  if (slice.tensor >= set.tensors.size()) {
+    return fail(kStage, ErrorCode::kInvalidArgument,
+                "tensor index out of range");
+  }
+  const TensorDescriptor& tensor = set.tensors[slice.tensor];
   if (tensor.storage >= set.storages.size()) {
     return fail(kStage, ErrorCode::kInvalidArgument,
                 "tensor refers to an unknown storage", tensor.name);
@@ -58,34 +79,85 @@ Result<SourceRange> locate(const models::ResolvedModel& model,
                 "without a copy",
                 tensor.name);
   }
-  const auto start = internal::checked_add(storage.offset, tensor.byte_offset);
+  const std::uint64_t effective_length =
+      (slice.length == 0 && slice.offset == 0) ? tensor.byte_extent
+                                               : slice.length;
+  if (!internal::range_within(slice.offset, effective_length,
+                              tensor.byte_extent)) {
+    return fail(kStage, ErrorCode::kInvalidArgument,
+                "input byte range lies outside tensor extent", tensor.name);
+  }
+  const auto base = internal::checked_add(storage.offset, tensor.byte_offset);
+  const auto start =
+      base ? internal::checked_add(*base, slice.offset) : std::nullopt;
   if (!start) {
     return fail(kStage, ErrorCode::kIntegrity, "tensor offset overflows",
                 tensor.name);
   }
-  file_index = storage.file_index;
-  return SourceRange{
-      .binding = binding, .start = *start, .length = tensor.byte_extent};
+  return TensorLocation{.file_index = storage.file_index,
+                        .start = *start,
+                        .length = effective_length};
 }
 
-// Cache key for one transformed weight: the source bytes' content digest and
-// range, the implementation and its version, the binding and the device.
+// Cache key for one TransformOutputSpec: covers all input file content digests,
+// exact byte ranges and tensor descriptors, selection, output encoding, size,
+// alignment, transform parameters, implementation and device identity.
 std::string derived_key(const models::ResolvedModel& model,
-                        const LoadPlan& plan, const WeightPlacement& placement,
-                        std::uint32_t file_index, const SourceRange& range) {
-  const auto& file = model.artifact.manifest.files[file_index];
+                        const models::TensorSet& set, const LoadPlan& plan,
+                        const TransformOutputSpec& output,
+                        const std::vector<TensorLocation>& input_locations) {
   using internal::JsonValue;
+
+  std::vector<JsonValue> extra_components;
+  extra_components.reserve(plan.selection().extra_components.size());
+  for (const models::ComponentKind comp : plan.selection().extra_components) {
+    extra_components.push_back(
+        JsonValue::make_unsigned(static_cast<std::uint64_t>(comp)));
+  }
+
+  std::vector<JsonValue> inputs_json;
+  inputs_json.reserve(output.inputs.size());
+  for (std::size_t i = 0; i < output.inputs.size(); ++i) {
+    const TransformInput& in = output.inputs[i];
+    const TensorLocation& loc = input_locations[i];
+    const auto& file = model.artifact.manifest.files[loc.file_index];
+    const TensorDescriptor& desc = set.tensors[in.tensor];
+    std::vector<JsonValue> dims_json;
+    dims_json.reserve(desc.dims.size());
+    for (const std::uint64_t d : desc.dims) {
+      dims_json.push_back(JsonValue::make_unsigned(d));
+    }
+    inputs_json.push_back(JsonValue::make_object({
+        {"name", JsonValue::make_string(in.name)},
+        {"source_sha256",
+         JsonValue::make_string(internal::to_hex(file.content_digest))},
+        {"offset", JsonValue::make_unsigned(loc.start)},
+        {"length", JsonValue::make_unsigned(loc.length)},
+        {"encoding",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(desc.encoding))},
+        {"order",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(desc.order))},
+        {"byte_order",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(desc.byte_order))},
+        {"dims", JsonValue::make_array(std::move(dims_json))},
+    }));
+  }
+
   const std::string text = internal::write_json(JsonValue::make_object({
-      {"metallm_derived", JsonValue::make_unsigned(1)},
-      {"source_sha256",
-       JsonValue::make_string(internal::to_hex(file.content_digest))},
-      {"offset", JsonValue::make_unsigned(range.start)},
-      {"length", JsonValue::make_unsigned(range.length)},
-      {"implementation", JsonValue::make_string(plan.implementation_id)},
-      {"version", JsonValue::make_unsigned(plan.implementation_version)},
-      {"binding", JsonValue::make_unsigned(placement.binding)},
-      {"output_bytes", JsonValue::make_unsigned(placement.output_bytes)},
-      {"device", JsonValue::make_unsigned(plan.device_registry_id)},
+      {"metallm_derived", JsonValue::make_unsigned(2)},
+      {"entry_point", JsonValue::make_unsigned(static_cast<std::uint64_t>(
+                          plan.selection().entry_point))},
+      {"extra_components", JsonValue::make_array(std::move(extra_components))},
+      {"implementation",
+       JsonValue::make_string(std::string(plan.implementation_id()))},
+      {"version", JsonValue::make_unsigned(plan.implementation_version())},
+      {"device", JsonValue::make_unsigned(plan.device_registry_id())},
+      {"output_encoding", JsonValue::make_unsigned(static_cast<std::uint64_t>(
+                              output.output_encoding))},
+      {"output_bytes", JsonValue::make_unsigned(output.output_bytes)},
+      {"alignment", JsonValue::make_unsigned(output.alignment)},
+      {"parameters", JsonValue::make_string(output.parameters)},
+      {"inputs", JsonValue::make_array(std::move(inputs_json))},
   }));
   return internal::to_hex(internal::sha256(internal::as_bytes(text)));
 }
@@ -97,40 +169,45 @@ Result<void> validate(const models::ResolvedModel& model, const LoadPlan& plan,
   const auto invalid = [](std::string detail) {
     return fail(kStage, ErrorCode::kInvalidArgument, std::move(detail));
   };
-  if (!(plan.artifact == model.artifact.manifest.id)) {
+  if (!(plan.artifact() == model.artifact.manifest.id)) {
     return invalid("plan was made for a different artifact");
   }
-  if (plan.implementation_id != implementation.id() ||
-      plan.implementation_version != implementation.version()) {
+  if (!(plan.selection() == model.selection)) {
+    return invalid("plan was made for a different model selection");
+  }
+  if (plan.implementation_id() != implementation.id() ||
+      plan.implementation_version() != implementation.version()) {
     return invalid("plan was made for a different execution implementation");
   }
-  if (plan.device_registry_id != device.registryID()) {
+  if (plan.device_registry_id() != device.registryID()) {
     return invalid("plan was made for a different device");
   }
   if (reservation.phase() != Reservation::Phase::kPreparing) {
     return invalid("reservation is not active for preparation");
   }
-  auto steady = internal::checked_add(plan.estimate.source_weight_bytes,
-                                      plan.estimate.derived_weight_bytes);
-  steady = steady ? internal::checked_add(*steady, plan.estimate.state_bytes)
-                  : std::nullopt;
-  steady = steady ? internal::checked_add(*steady, plan.estimate.scratch_bytes)
-                  : std::nullopt;
-  const auto peak = steady ? internal::checked_add(
-                                 *steady, plan.estimate.preparation_peak_bytes)
-                           : std::nullopt;
-  if (!peak || reservation.steady_bytes() != *steady ||
-      reservation.held_bytes() != *peak) {
+  if (!reservation.matches_plan(plan)) {
+    return invalid("reservation was not issued for this plan");
+  }
+  const MemoryEstimate& estimate = plan.estimate();
+  if (reservation.steady_bytes() != estimate.steady_bytes() ||
+      reservation.held_bytes() != estimate.peak_bytes()) {
     return invalid("reservation does not cover this plan");
+  }
+  if (estimate.peak_bytes() > device.recommendedMaxWorkingSetSize()) {
+    return invalid("plan peak bytes exceed the device working set limit");
   }
   if (!model.artifact.tensors) {
     return invalid("model has no tensor set");
   }
-  for (const auto& placement : plan.requirements.weights) {
-    if (placement.binding >= model.bindings.size() ||
-        model.bindings[placement.binding].tensor >=
-            model.artifact.tensors->tensors.size()) {
-      return invalid("plan refers to an unknown binding");
+  for (const TransformOutputSpec& spec : plan.requirements().transforms) {
+    if (spec.output_bytes > device.maxBufferLength()) {
+      return fail(kStage, ErrorCode::kResourceExhausted,
+                  "transformed weight exceeds device buffer length limit");
+    }
+  }
+  for (const WeightPlacement& placement : plan.requirements().weights) {
+    if (placement.binding >= model.bindings.size()) {
+      return invalid("model bindings do not match the assessed plan");
     }
   }
   return {};
@@ -144,16 +221,33 @@ Result<void> map_source_weights(PreparedModel::State& state,
                                 const std::stop_token& stop) {
   const models::ResolvedModel& model = state.model;
   std::map<std::uint32_t, std::vector<SourceRange>> by_file;
-  for (const auto& placement : state.plan.requirements.weights) {
+  for (const auto& placement : state.plan.requirements().weights) {
     if (placement.kind != WeightPlacement::Kind::kSourceBytes) {
       continue;
     }
-    std::uint32_t file_index = 0;
-    auto range = locate(model, placement.binding, file_index);
-    if (!range) {
-      return std::unexpected(range.error());
+    const models::TensorBinding& binding = model.bindings[placement.binding];
+    std::uint32_t target_tensor = binding.tensor;
+    if (placement.auxiliary_name.has_value()) {
+      const auto aux_it =
+          std::find_if(binding.auxiliaries.begin(), binding.auxiliaries.end(),
+                       [&](const models::AuxiliaryTensorRef& aux) {
+                         return aux.name == *placement.auxiliary_name;
+                       });
+      if (aux_it == binding.auxiliaries.end()) {
+        return fail(kStage, ErrorCode::kInvalidArgument,
+                    "placement refers to unknown auxiliary tensor");
+      }
+      target_tensor = aux_it->tensor;
     }
-    by_file[file_index].push_back(*range);
+    auto loc = locate_tensor(model, TensorSlice{.tensor = target_tensor});
+    if (!loc) {
+      return std::unexpected(loc.error());
+    }
+    by_file[loc->file_index].push_back(
+        SourceRange{.binding = placement.binding,
+                    .auxiliary_name = placement.auxiliary_name,
+                    .start = loc->start,
+                    .length = loc->length});
   }
   const std::uint64_t max_length =
       device.maxBufferLength() / page_size * page_size;
@@ -211,6 +305,7 @@ Result<void> map_source_weights(PreparedModel::State& state,
       for (std::size_t i = next; i < last; ++i) {
         state.weights.push_back(
             PreparedWeight{.binding = ranges[i].binding,
+                           .auxiliary_name = ranges[i].auxiliary_name,
                            .kind = WeightPlacement::Kind::kSourceBytes,
                            .buffer = buffer_index,
                            .offset = ranges[i].start - begin,
@@ -253,30 +348,57 @@ Result<void> publish_derived(const models::ModelStore::State& store_state,
   return internal::sync_directory(store_state.derived, kStage);
 }
 
-// Produces each transformed weight in a shared buffer, from the derived
-// cache when a matching asset exists, otherwise by running the transform and
-// publishing the result to the cache.
+// Produces each unique TransformOutputSpec in one shared buffer, reusing a
+// matching derived asset when present, otherwise running the multi-input
+// transform and publishing the result atomically. Attaches all referencing
+// WeightPlacement views to that buffer.
 Result<void> transform_weights(PreparedModel::State& state,
                                const ExecutionImplementation& implementation,
                                MTL::Device& device,
                                const models::ModelStore& store,
                                const std::stop_token& stop) {
   const models::ResolvedModel& model = state.model;
+  if (!model.artifact.tensors) {
+    return fail(kStage, ErrorCode::kInvalidArgument, "model has no tensor set");
+  }
+  const models::TensorSet& tensor_set = *model.artifact.tensors;
   const auto& store_state = *store.state();
-  for (const auto& placement : state.plan.requirements.weights) {
-    if (placement.kind != WeightPlacement::Kind::kTransformed) {
+
+  std::map<std::uint32_t, std::vector<const WeightPlacement*>> placements_by_id;
+  for (const auto& placement : state.plan.requirements().weights) {
+    if (placement.kind == WeightPlacement::Kind::kTransformed) {
+      placements_by_id[placement.transform_output].push_back(&placement);
+    }
+  }
+
+  for (const TransformOutputSpec& output :
+       state.plan.requirements().transforms) {
+    const auto it = placements_by_id.find(output.id);
+    if (it == placements_by_id.end() || it->second.empty()) {
       continue;
     }
     if (stop.stop_requested()) {
       return cancelled();
     }
-    std::uint32_t file_index = 0;
-    auto range = locate(model, placement.binding, file_index);
-    if (!range) {
-      return std::unexpected(range.error());
+    if (output.output_bytes > device.maxBufferLength()) {
+      return fail(kStage, ErrorCode::kResourceExhausted,
+                  "transformed weight exceeds device buffer length limit");
     }
+
+    std::vector<TensorLocation> locations;
+    locations.reserve(output.inputs.size());
+    for (const TransformInput& in : output.inputs) {
+      auto loc = locate_tensor(model, TensorSlice{.tensor = in.tensor,
+                                                  .offset = in.byte_offset,
+                                                  .length = in.byte_length});
+      if (!loc) {
+        return std::unexpected(loc.error());
+      }
+      locations.push_back(*loc);
+    }
+
     MTL::Buffer* buffer =
-        device.newBuffer(std::max<std::uint64_t>(placement.output_bytes, 1),
+        device.newBuffer(std::max<std::uint64_t>(output.output_bytes, 1),
                          MTL::ResourceStorageModeShared);
     if (buffer == nullptr) {
       return fail(kStage, ErrorCode::kResourceExhausted,
@@ -285,16 +407,16 @@ Result<void> transform_weights(PreparedModel::State& state,
     const auto buffer_index = static_cast<std::uint32_t>(state.buffers.size());
     state.buffers.push_back(buffer);
     const std::span<std::byte> destination(
-        static_cast<std::byte*>(buffer->contents()), placement.output_bytes);
+        static_cast<std::byte*>(buffer->contents()), output.output_bytes);
 
     const std::string key =
-        derived_key(model, state.plan, placement, file_index, *range);
+        derived_key(model, tensor_set, state.plan, output, locations);
     const auto cached = store_state.derived / key / "weight.bin";
-    auto existing = internal::read_file(cached, placement.output_bytes, kStage);
+    auto existing = internal::read_file(cached, output.output_bytes, kStage);
     if (!existing && existing.error().code != ErrorCode::kNotFound) {
       return std::unexpected(existing.error());
     }
-    if (existing && existing->size() != placement.output_bytes) {
+    if (existing && existing->size() != output.output_bytes) {
       return fail(kStage, ErrorCode::kIntegrity,
                   "derived weight " + key + " has the wrong length");
     }
@@ -302,18 +424,33 @@ Result<void> transform_weights(PreparedModel::State& state,
       std::copy(existing->begin(), existing->end(),
                 reinterpret_cast<char*>(destination.data()));
     } else {
-      auto mapping = state.lease.map_file(file_index);
-      if (!mapping) {
-        return std::unexpected(internal::restage(mapping.error(), kStage));
+      // Map each distinct input file once for this transform invocation.
+      std::map<std::uint32_t, models::FileMapping> temp_mappings;
+      std::vector<NamedInputView> input_views;
+      input_views.reserve(output.inputs.size());
+      for (std::size_t i = 0; i < output.inputs.size(); ++i) {
+        const TensorLocation& loc = locations[i];
+        auto map_it = temp_mappings.find(loc.file_index);
+        if (map_it == temp_mappings.end()) {
+          auto mapping = state.lease.map_file(loc.file_index);
+          if (!mapping) {
+            return std::unexpected(internal::restage(mapping.error(), kStage));
+          }
+          map_it =
+              temp_mappings.emplace(loc.file_index, std::move(*mapping)).first;
+        }
+        const std::span<const std::byte> file_bytes = map_it->second.bytes();
+        if (!internal::range_within(loc.start, loc.length, file_bytes.size())) {
+          return fail(kStage, ErrorCode::kIntegrity,
+                      "transform input lies outside its file");
+        }
+        input_views.push_back(
+            NamedInputView{.name = output.inputs[i].name,
+                           .tensor = output.inputs[i].tensor,
+                           .bytes = file_bytes.subspan(loc.start, loc.length)});
       }
-      if (!internal::range_within(range->start, range->length,
-                                  mapping->bytes().size())) {
-        return fail(kStage, ErrorCode::kIntegrity,
-                    "weight lies outside its file");
-      }
-      auto transformed = implementation.transform(
-          model, placement,
-          mapping->bytes().subspan(range->start, range->length), destination);
+      auto transformed =
+          implementation.transform(model, output, input_views, destination);
       if (!transformed) {
         return std::unexpected(internal::restage(transformed.error(), kStage));
       }
@@ -322,12 +459,20 @@ Result<void> transform_weights(PreparedModel::State& state,
         return std::unexpected(published.error());
       }
     }
-    state.weights.push_back(
-        PreparedWeight{.binding = placement.binding,
-                       .kind = WeightPlacement::Kind::kTransformed,
-                       .buffer = buffer_index,
-                       .offset = 0,
-                       .length = placement.output_bytes});
+
+    for (const WeightPlacement* placement : it->second) {
+      const std::uint64_t view_len =
+          (placement->view_length == 0 && placement->view_offset == 0)
+              ? output.output_bytes
+              : placement->view_length;
+      state.weights.push_back(
+          PreparedWeight{.binding = placement->binding,
+                         .auxiliary_name = placement->auxiliary_name,
+                         .kind = WeightPlacement::Kind::kTransformed,
+                         .buffer = buffer_index,
+                         .offset = placement->view_offset,
+                         .length = view_len});
+    }
   }
   return {};
 }
@@ -348,6 +493,19 @@ const std::vector<PreparedWeight>& PreparedModel::weights() const {
 }
 std::uint32_t PreparedModel::buffer_count() const {
   return static_cast<std::uint32_t>(state_->buffers.size());
+}
+std::span<const std::byte> PreparedModel::weight_bytes(
+    const PreparedWeight& weight) const {
+  if (weight.buffer >= state_->buffers.size()) {
+    return {};
+  }
+  MTL::Buffer* buffer = state_->buffers[weight.buffer];
+  if (buffer == nullptr || buffer->contents() == nullptr ||
+      !internal::range_within(weight.offset, weight.length, buffer->length())) {
+    return {};
+  }
+  return {static_cast<const std::byte*>(buffer->contents()) + weight.offset,
+          weight.length};
 }
 
 // --- prepare ---------------------------------------------------------------
@@ -370,16 +528,10 @@ Result<std::shared_ptr<const PreparedModel>> prepare(
   if (page <= 0) {
     return fail(kStage, ErrorCode::kIo, "cannot determine the VM page size");
   }
-  // Loading starts from the lease-free description: the artifact is leased
-  // here, for as long as the prepared model exists, and its weights are
-  // mapped from the described ranges without re-parsing. The ID covers every
-  // file's content, so the leased manifest is the described one.
   auto lease = store.open_artifact(model.artifact.manifest.id);
   if (!lease) {
     return std::unexpected(internal::restage(lease.error(), kStage));
   }
-  // On any failure below, `state` unwinds: buffers, mappings, the lease and
-  // the reservation are released.
   auto state = std::make_unique<PreparedModel::State>(
       model, plan, std::move(reservation), std::move(*lease));
   if (auto ok = map_source_weights(*state, *device,
@@ -393,7 +545,8 @@ Result<std::shared_ptr<const PreparedModel>> prepare(
   }
   std::sort(state->weights.begin(), state->weights.end(),
             [](const PreparedWeight& a, const PreparedWeight& b) {
-              return a.binding < b.binding;
+              return std::tie(a.binding, a.auxiliary_name) <
+                     std::tie(b.binding, b.auxiliary_name);
             });
   // All temporary preparation work and resources have finished; release
   // transient preparation capacity while retaining steady capacity.

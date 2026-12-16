@@ -60,15 +60,26 @@ class ModelCatalog {
   // Every published artifact, from the model index (see describe()): an
   // artifact is inspected once per inspector version and parse limits, and
   // its recorded outcome is read afterwards. Entries hold no lease; deleting
-  // an artifact never waits for a catalog entry.
+  // an artifact never waits for a catalog entry. Overloads without
+  // ModelSelection use the default text-generation selection.
   Result<std::vector<CatalogEntry>> entries(const std::stop_token& stop) const;
+  Result<std::vector<CatalogEntry>> entries(
+      const std::stop_token& stop, const ModelSelection& selection) const;
   Result<CatalogEntry> entry(const ArtifactId& id) const;
+  Result<CatalogEntry> entry(const ArtifactId& id,
+                             const ModelSelection& selection) const;
 
   // Eligibility for one artifact under the given settings and current
   // reservations. kNotFound when the artifact is absent; an inspection or
   // resolution failure is returned as that error.
   Result<runtime::Assessment> assess(
       const ArtifactId& id, const runtime::DeviceCapabilities& device,
+      const runtime::ExecutionRegistry& registry,
+      const runtime::WorkloadSettings& settings,
+      const runtime::ReservationLedger& ledger) const;
+  Result<runtime::Assessment> assess(
+      const ArtifactId& id, const ModelSelection& selection,
+      const runtime::DeviceCapabilities& device,
       const runtime::ExecutionRegistry& registry,
       const runtime::WorkloadSettings& settings,
       const runtime::ReservationLedger& ledger) const;

@@ -31,8 +31,10 @@ enum class ContainerFormat : std::uint8_t {
 // Metadata.
 
 struct MetadataValue {
+  using Null = std::monostate;
   using Array = std::vector<MetadataValue>;
-  std::variant<bool, std::int64_t, std::uint64_t, double, std::string, Array>
+  std::variant<Null, bool, std::int64_t, std::uint64_t, double, std::string,
+               Array>
       value;
   friend bool operator==(const MetadataValue&, const MetadataValue&) = default;
 };

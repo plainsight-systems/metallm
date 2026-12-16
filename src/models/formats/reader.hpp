@@ -76,6 +76,13 @@ Result<DiscoveryResult> discover(std::span<const ListedFile> listing,
 std::vector<RequiredFile> repository_sidecars(
     std::span<const ListedFile> listing, std::string_view directory);
 
+// Discovers model-profile-specific auxiliary assets (such as custom tokenizer
+// scripts, compat tokenizer directories, or processor configs) using bounded
+// reads of package metadata files in `listing`.
+Result<std::vector<RequiredFile>> discover_model_profile_assets(
+    std::span<const ListedFile> listing, std::string_view directory,
+    PackageReader& reader, const DiscoveryLimits& limits);
+
 // ---------------------------------------------------------------------------
 // Inspection.
 

@@ -13,10 +13,10 @@ namespace metallm::runtime {
 // destroyed in reverse order: buffers are released before the mappings and
 // lease that back them.
 struct PreparedModel::State {
-  State(models::ResolvedModel resolved, LoadPlan load_plan, Reservation held,
-        models::ArtifactHandle artifact_lease)
+  State(models::ResolvedModel resolved, const LoadPlan& load_plan,
+        Reservation held, models::ArtifactHandle artifact_lease)
       : model(std::move(resolved)),
-        plan(std::move(load_plan)),
+        plan(load_plan),
         reservation(std::move(held)),
         lease(std::move(artifact_lease)) {}
   State(const State&) = delete;

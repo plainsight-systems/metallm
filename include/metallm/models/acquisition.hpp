@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "metallm/core/error.hpp"
+#include "metallm/models/adapter.hpp"
 #include "metallm/models/store.hpp"
 
 namespace metallm::models {
@@ -101,12 +102,17 @@ struct LocalSource {
 
 using SourceRequest = std::variant<HuggingFaceSource, HttpsSource, LocalSource>;
 
-// Selects files within a resolved revision. At most one field is set; with
-// neither, the reader-specific default for the package is used and the plan
-// reports which variant it chose.
+// Selects files within a resolved revision. At most one of `filename` or
+// `quantization` is set; with neither, the reader-specific default for the
+// package is used and the plan reports which variant it chose. When
+// `components` is set, multi-component sharded packages omit a shard only when
+// every indexed tensor in that shard is positively identified as belonging to
+// an unselected known optional component, acquiring every required, shared or
+// unrecognized shard whole.
 struct VariantSelection {
   std::optional<std::string> filename;      // Exact repository path.
   std::optional<std::string> quantization;  // GGUF variant, e.g. "Q4_K_M".
+  std::optional<ModelSelection> components;
 };
 
 // Files taken from another source, such as a tokenizer from a different

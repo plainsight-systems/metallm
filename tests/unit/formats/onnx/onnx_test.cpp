@@ -474,7 +474,9 @@ TEST(OnnxTest, DiscoveryClosesExternalDataWithinMetadataBound) {
   auto chosen =
       run({{"a.onnx", model(ProtoWriter()).data()},
            {"b.onnx", model(ProtoWriter()).data()}},
-          {}, {}, VariantSelection{.filename = "b.onnx", .quantization = {}});
+          {}, {},
+          VariantSelection{
+              .filename = "b.onnx", .quantization = {}, .components = {}});
   ASSERT_TRUE(chosen->artifact) << chosen->error().detail;
   ASSERT_EQ(chosen->handle->manifest().files.size(), 1U);
   EXPECT_EQ(chosen->handle->manifest().files[0].path, "b.onnx");

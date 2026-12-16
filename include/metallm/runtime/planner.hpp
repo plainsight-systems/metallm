@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "metallm/core/error.hpp"
@@ -12,6 +13,8 @@
 #include "metallm/runtime/execution.hpp"
 
 namespace metallm::runtime {
+
+struct Assessment;
 
 // User-facing workload settings. "Worker" means an active request; the cache
 // budget covers persistent sequence state only.
@@ -26,25 +29,60 @@ struct WorkloadSettings {
 struct MemoryEstimate {
   std::uint64_t source_weight_bytes = 0;   // Mapped artifact bytes used.
   std::uint64_t derived_weight_bytes = 0;  // Transformed weights.
-  std::uint64_t state_bytes = 0;           // Sequence cache pool.
+  std::uint64_t state_bytes = 0;           // Persistent sequence state pool.
   std::uint64_t scratch_bytes = 0;
+  std::uint64_t host_overhead_bytes = 0;     // Steady host-side overhead.
   std::uint64_t preparation_peak_bytes = 0;  // Transient during load.
   std::uint64_t steady_bytes() const;
   std::uint64_t peak_bytes() const;
 };
 
-// A reservation-ready plan. Every plan identifies its source artifact,
-// settings, implementation and device.
-struct LoadPlan {
-  models::ArtifactId artifact;
-  WorkloadSettings settings;
-  std::string implementation_id;
-  std::uint32_t implementation_version;
-  std::uint64_t device_registry_id;
-  ExecutionRequirements requirements;
-  MemoryEstimate estimate;
-  std::uint32_t max_sequences;  // Effective concurrent sequences.
-  std::uint64_t max_context_tokens;
+class Reservation;
+class ReservationLedger;
+
+// An immutable, reservation-ready plan produced exclusively by `assess()`.
+// Every invariant (complete primary and auxiliary weight placement or transform
+// consumption, valid tensor views, semantic and physical state aliasing,
+// positive payload sizes for non-empty states, checked byte accounting and
+// workload limits) is established at assessment time and cannot be altered
+// afterwards. Copying is O(1) and shares the immutable payload; there is no
+// empty or unassessed LoadPlan state.
+class LoadPlan {
+ public:
+  LoadPlan() = delete;
+  LoadPlan(const LoadPlan&) = default;
+  LoadPlan& operator=(const LoadPlan&) = default;
+  ~LoadPlan() = default;
+
+  const models::ArtifactId& artifact() const;
+  const models::ModelSelection& selection() const;
+  const WorkloadSettings& settings() const;
+  std::string_view implementation_id() const;
+  std::uint32_t implementation_version() const;
+  std::uint64_t device_registry_id() const;
+  const ExecutionRequirements& requirements() const;
+  const MemoryEstimate& estimate() const;
+  std::uint32_t max_sequences() const;  // Effective concurrent sequences.
+  std::uint64_t max_context_tokens() const;
+
+  // True when both handles refer to the same assessed plan.
+  friend bool operator==(const LoadPlan& lhs, const LoadPlan& rhs) {
+    return lhs.data_ == rhs.data_;
+  }
+
+  struct Data;
+
+ private:
+  friend class Reservation;
+  friend class ReservationLedger;
+  friend Assessment assess(const models::ResolvedModel& model,
+                           const DeviceCapabilities& device,
+                           const ExecutionRegistry& registry,
+                           const WorkloadSettings& settings,
+                           const ReservationLedger& ledger);
+  explicit LoadPlan(std::shared_ptr<const Data> data);
+
+  std::shared_ptr<const Data> data_;
 };
 
 struct AssessmentReason {
@@ -53,7 +91,8 @@ struct AssessmentReason {
 };
 
 // Separate results per question: a complete assessment either accepts with
-// a plan or rejects with reasons; an incomplete one names what is missing.
+// an immutable LoadPlan or rejects with reasons; an incomplete one names what
+// is missing.
 struct Assessment {
   enum class Status : std::uint8_t { kEligible, kIneligible, kIncomplete };
   Status status;
@@ -64,10 +103,11 @@ struct Assessment {
 
 // Budget held for a model's preparation and prepared lifetime. Move-only.
 // Starts in Phase::kPreparing holding peak_bytes() (steady_bytes() plus
-// preparation_peak_bytes). complete_preparation() transitions once to
-// Phase::kSteady, releasing the transient preparation bytes and retaining
-// steady_bytes(). Destruction returns the currently held capacity to the
-// originating ledger, even if the ledger handle was destroyed first.
+// preparation_peak_bytes) and bound to the assessed LoadPlan that created it.
+// complete_preparation() transitions once to Phase::kSteady, releasing the
+// transient preparation bytes and retaining steady_bytes(). Destruction returns
+// the currently held capacity to the originating ledger, even if the ledger
+// handle was destroyed first.
 class Reservation {
  public:
   enum class Phase : std::uint8_t {
@@ -89,6 +129,10 @@ class Reservation {
   // Steady capacity retained after preparation completes (0 when kEmpty).
   std::uint64_t steady_bytes() const { return steady_bytes_; }
 
+  // True when this reservation is active and was issued for `plan` (false when
+  // moved-from or issued for a different assessed plan).
+  bool matches_plan(const LoadPlan& plan) const;
+
   // Transitions a kPreparing reservation to kSteady and releases its transient
   // preparation bytes (held_bytes() - steady_bytes()) back to the ledger.
   // Idempotent: calling again or on a kEmpty reservation releases nothing.
@@ -101,12 +145,14 @@ class Reservation {
   struct Charge {
     std::uint64_t steady;
     std::uint64_t peak;
+    std::shared_ptr<const LoadPlan::Data> plan;
   };
   Reservation(std::shared_ptr<LedgerState> ledger, Charge charge);
 
   std::shared_ptr<LedgerState> ledger_;
   std::uint64_t steady_bytes_ = 0;
   std::uint64_t held_bytes_ = 0;
+  std::shared_ptr<const LoadPlan::Data> plan_;
   Phase phase_ = Phase::kEmpty;
 };
 
@@ -120,10 +166,10 @@ class ReservationLedger {
   std::uint64_t capacity() const;
   std::uint64_t reserved() const;
 
-  // Revalidates the plan's peak against the remaining capacity and atomically
-  // charges peak_bytes() (steady_bytes() + preparation_peak_bytes). Returns a
-  // Phase::kPreparing reservation; kResourceExhausted when it no longer fits,
-  // or kLimitExceeded if the plan's byte estimate overflows.
+  // Revalidates the assessed plan's peak against the remaining capacity and
+  // atomically charges peak_bytes() (steady_bytes() + preparation_peak_bytes).
+  // Returns a Phase::kPreparing reservation bound to `plan`, or
+  // kResourceExhausted when it no longer fits.
   Result<Reservation> reserve(const LoadPlan& plan) const;
 
  private:

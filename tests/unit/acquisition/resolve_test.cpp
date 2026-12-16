@@ -17,8 +17,11 @@
 #include <vector>
 
 #include "metallm/models/acquisition.hpp"
+#include "metallm/models/artifact.hpp"
 #include "support/digests.hpp"
 #include "support/fixtures.hpp"
+#include "support/gemma4_fixture.hpp"
+#include "support/qwen4_fixture.hpp"
 #include "support/scripted_transport.hpp"
 
 namespace metallm::models {
@@ -572,6 +575,353 @@ TEST_F(ResolveTest, DependenciesArePinnedSeparately) {
       service().resolve(request({"model.safetensors"}), nullptr, {});
   ASSERT_FALSE(collision);
   EXPECT_EQ(collision.error().code, ErrorCode::kInvalidArgument);
+}
+
+// Contract: model-profile discovery over bounded package metadata discovers
+// profile-required auxiliary assets (Qwen4 tiktoken.model, auto_map tokenizer
+// script, tokenizer-compat/*, processor/video configs; Gemma 4 processor and
+// chat template) alongside container shards before publication.
+TEST_F(ResolveTest, DiscoversModelProfileAuxiliaryAssets) {
+  const auto q4_root = dir_.path() / "qwen4";
+  std::filesystem::create_directories(q4_root / "tokenizer-compat");
+  std::ofstream(q4_root / "model.safetensors", std::ios::binary)
+      << safetensors_file();
+  std::ofstream(q4_root / "config.json")
+      << R"({"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"})";
+  std::ofstream(q4_root / "tokenizer_config.json")
+      << R"({"tokenizer_class":"Qwen4Tokenizer","auto_map":{"AutoTokenizer":["tokenization_qwen4.Qwen4Tokenizer",null]}})";
+  std::ofstream(q4_root / "tiktoken.model") << "tiktoken";
+  std::ofstream(q4_root / "tokenization_qwen4.py") << "# script\n";
+  std::ofstream(q4_root / "encoding_qwen4.py") << "# encoding\n";
+  std::ofstream(q4_root / "tokenizer-compat" / "tokenizer.json") << "{}";
+  std::ofstream(q4_root / "tokenizer-compat" / "tokenizer_config.json") << "{}";
+  std::ofstream(q4_root / "tokenizer-compat" / "chat_template.jinja")
+      << "{{ messages }}";
+  std::ofstream(q4_root / "processor_config.json") << "{}";
+  std::ofstream(q4_root / "video_preprocessor_config.json") << "{}";
+  std::ofstream(q4_root / "README.md") << "ignored";
+
+  auto plan = service().resolve(
+      ArtifactRequest{.source = LocalSource{.root = q4_root, .paths = {}},
+                      .selection = {},
+                      .dependencies = {}},
+      nullptr, {});
+  ASSERT_TRUE(plan) << plan.error().detail;
+  std::set<std::string> paths;
+  for (const auto& f : plan->files) {
+    paths.insert(f.path);
+  }
+  EXPECT_TRUE(paths.contains("model.safetensors"));
+  EXPECT_TRUE(paths.contains("tiktoken.model"));
+  EXPECT_TRUE(paths.contains("tokenization_qwen4.py"));
+  EXPECT_TRUE(paths.contains("encoding_qwen4.py"));
+  EXPECT_TRUE(paths.contains("tokenizer-compat/tokenizer.json"));
+  EXPECT_TRUE(paths.contains("tokenizer-compat/tokenizer_config.json"));
+  EXPECT_TRUE(paths.contains("tokenizer-compat/chat_template.jinja"));
+  EXPECT_TRUE(paths.contains("processor_config.json"));
+  EXPECT_TRUE(paths.contains("video_preprocessor_config.json"));
+  EXPECT_FALSE(paths.contains("README.md"));
+}
+
+// Contract: component-aware acquisition omits shards whose tensors belong
+// exclusively to unselected optional components, acquires shared shards whole,
+// and produces an artifact that inspects and resolves cleanly for the selected
+// entry point.
+TEST_F(ResolveTest, ComponentAwareShardSelectionOmitsOptionalOnlyShards) {
+  const auto q4_root = dir_.path() / "qwen4_sharded";
+  std::filesystem::create_directories(q4_root / "tokenizer-compat");
+
+  testing::Qwen4Shape shape;
+  shape.include_visual = true;
+  shape.include_mtp = true;
+  auto all = testing::qwen4_tensors(shape);
+
+  // Split into 3 shards:
+  //  - shard 1: text-only (required)
+  //  - shard 2: shared (last required text tensor + first visual tensor)
+  //  - shard 3: optional-only (remaining visual + MTP tensors)
+  std::vector<testing::TypedTensorSpec> required_tensors;
+  std::vector<testing::TypedTensorSpec> optional_tensors;
+  for (const auto& t : all) {
+    if (t.name.starts_with("model.visual.") || t.name.starts_with("mtp.")) {
+      optional_tensors.push_back(t);
+    } else {
+      required_tensors.push_back(t);
+    }
+  }
+  ASSERT_GE(required_tensors.size(), 2U);
+  ASSERT_GE(optional_tensors.size(), 2U);
+
+  std::vector<testing::TypedTensorSpec> shard1(required_tensors.begin(),
+                                               required_tensors.end() - 1);
+  std::vector<testing::TypedTensorSpec> shard2 = {required_tensors.back(),
+                                                  optional_tensors.front()};
+  std::vector<testing::TypedTensorSpec> shard3(optional_tensors.begin() + 1,
+                                               optional_tensors.end());
+
+  const auto write_bytes = [](const std::filesystem::path& p,
+                              const std::vector<std::byte>& bytes) {
+    std::ofstream out(p, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+  };
+  write_bytes(q4_root / "model-00001-of-00003.safetensors",
+              testing::build_safetensors_shard(shard1));
+  write_bytes(q4_root / "model-00002-of-00003.safetensors",
+              testing::build_safetensors_shard(shard2));
+  write_bytes(q4_root / "model-00003-of-00003.safetensors",
+              testing::build_safetensors_shard(shard3));
+
+  std::string index = "{\"metadata\":{},\"weight_map\":{";
+  bool first = true;
+  const auto add_map = [&](const std::vector<testing::TypedTensorSpec>& specs,
+                           std::string_view fname) {
+    for (const auto& t : specs) {
+      if (!first) {
+        index.push_back(',');
+      }
+      index.append("\"" + t.name + "\":\"" + std::string(fname) + "\"");
+      first = false;
+    }
+  };
+  add_map(shard1, "model-00001-of-00003.safetensors");
+  add_map(shard2, "model-00002-of-00003.safetensors");
+  add_map(shard3, "model-00003-of-00003.safetensors");
+  index.append("}}");
+
+  std::ofstream(q4_root / "model.safetensors.index.json") << index;
+  std::ofstream(q4_root / "config.json") << testing::qwen4_config_json(shape);
+  std::ofstream(q4_root / "generation_config.json")
+      << R"({"bos_token_id":null,"eos_token_id":[12,10],"pad_token_id":10})";
+  std::ofstream(q4_root / "tokenizer_config.json")
+      << R"({"tokenizer_class":"Qwen4Tokenizer","auto_map":{"AutoTokenizer":["tokenization_qwen4.Qwen4Tokenizer",null]}})";
+  std::ofstream(q4_root / "tiktoken.model") << "dummy-tiktoken";
+  std::ofstream(q4_root / "tokenization_qwen4.py") << "# tok\n";
+  std::ofstream(q4_root / "encoding_qwen4.py") << "# enc\n";
+
+  // 1. Text-generation component selection omits optional-only shard 3 while
+  // keeping required shard 1 and shared shard 2 whole.
+  const ModelSelection text_only{.entry_point = EntryPoint::kTextGeneration,
+                                 .extra_components = {}};
+  auto text_plan = service().resolve(
+      ArtifactRequest{
+          .source = LocalSource{.root = q4_root, .paths = {}},
+          .selection = VariantSelection{.filename = std::nullopt,
+                                        .quantization = std::nullopt,
+                                        .components = text_only},
+          .dependencies = {}},
+      nullptr, {});
+  ASSERT_TRUE(text_plan) << text_plan.error().detail;
+  std::set<std::string> text_paths;
+  for (const auto& f : text_plan->files) {
+    text_paths.insert(f.path);
+  }
+  EXPECT_TRUE(text_paths.contains("model-00001-of-00003.safetensors"));
+  EXPECT_TRUE(text_paths.contains("model-00002-of-00003.safetensors"));
+  EXPECT_FALSE(text_paths.contains("model-00003-of-00003.safetensors"));
+  EXPECT_NE(text_plan->selection.find("#components=text_generation"),
+            std::string::npos);
+
+  // Acquiring, inspecting, and resolving the component-filtered artifact
+  // succeeds cleanly.
+  auto acquired = service().acquire(*text_plan, nullptr, {});
+  ASSERT_TRUE(acquired) << acquired.error().detail;
+  auto inspected = inspect(*acquired, ParseLimits{});
+  ASSERT_TRUE(inspected) << inspected.error().detail;
+  auto resolved = AdapterRegistry::default_adapters().resolve(
+      inspected->description(), text_only);
+  ASSERT_TRUE(resolved) << resolved.error().detail;
+  EXPECT_EQ(resolved->family, "qwen4_moe");
+
+  // 2. Full package acquisition (no component filter) and requesting optional
+  // components both include all 3 shards.
+  auto full_plan = service().resolve(
+      ArtifactRequest{.source = LocalSource{.root = q4_root, .paths = {}},
+                      .selection = {},
+                      .dependencies = {}},
+      nullptr, {});
+  ASSERT_TRUE(full_plan) << full_plan.error().detail;
+  std::set<std::string> full_paths;
+  for (const auto& f : full_plan->files) {
+    full_paths.insert(f.path);
+  }
+  EXPECT_TRUE(full_paths.contains("model-00001-of-00003.safetensors"));
+  EXPECT_TRUE(full_paths.contains("model-00002-of-00003.safetensors"));
+  EXPECT_TRUE(full_paths.contains("model-00003-of-00003.safetensors"));
+}
+
+// Contract: component-filtered shard selection shares the adapters' exact
+// positive classification rules for both Qwen4 and Gemma 4. Only shards whose
+// entire indexed inventory is positively identified as unselected optional
+// tensors may be omitted; unknown tensors under recognized prefixes and
+// out-of-bounds block/layer indices are kept and rejected identically across
+// full and filtered acquisition.
+TEST_F(ResolveTest, ComponentFilteringRetainsUnknownAndOutOfBoundsTensors) {
+  const auto run_case = [&](std::string_view label,
+                            std::vector<testing::InMemoryFile> base_files,
+                            const std::string& extra_tensor_name,
+                            bool expect_omitted) {
+    SCOPED_TRACE(std::string(label));
+    const std::string extra_shard = "model-extra.safetensors";
+    auto idx_it =
+        std::find_if(base_files.begin(), base_files.end(),
+                     [](const testing::InMemoryFile& f) {
+                       return f.path == "model.safetensors.index.json";
+                     });
+    ASSERT_NE(idx_it, base_files.end());
+    std::string index_text(reinterpret_cast<const char*>(idx_it->bytes.data()),
+                           idx_it->bytes.size());
+    ASSERT_EQ(index_text.find("\"" + extra_tensor_name + "\""),
+              std::string::npos);
+    index_text.resize(index_text.size() - 2);
+    index_text += ",\"" + extra_tensor_name + "\":\"" + extra_shard + "\"}}";
+    idx_it->bytes = testing::to_bytes(index_text);
+    base_files.push_back(
+        {extra_shard, testing::build_safetensors_shard(
+                          {{extra_tensor_name, "F32", Encoding::kF32, {8}}})});
+
+    const ModelSelection text_only{.entry_point = EntryPoint::kTextGeneration,
+                                   .extra_components = {}};
+    for (const bool filtered : {false, true}) {
+      SCOPED_TRACE(filtered ? "filtered" : "full");
+      testing::TempDir case_dir;
+      const ModelStore case_store = testing::open_store(case_dir.path());
+      VariantSelection sel;
+      if (filtered) {
+        sel.components = text_only;
+      }
+      auto handle = testing::import_files(case_store, base_files, sel);
+      ASSERT_TRUE(handle) << handle.error().detail;
+      auto inspected = inspect(*handle, ParseLimits{});
+      ASSERT_TRUE(inspected) << inspected.error().detail;
+      const auto& desc = inspected->description();
+      if (!desc.tensors.has_value()) {
+        GTEST_FAIL() << "missing tensors";
+      }
+      const bool included = desc.tensors->find(extra_tensor_name).has_value();
+      auto resolved =
+          AdapterRegistry::default_adapters().resolve(desc, text_only);
+      if (expect_omitted && filtered) {
+        EXPECT_FALSE(included);
+        EXPECT_TRUE(resolved) << resolved.error().detail;
+      } else if (expect_omitted) {
+        EXPECT_TRUE(included);
+        EXPECT_TRUE(resolved) << resolved.error().detail;
+      } else {
+        // Unknown or out-of-bounds tensor MUST be retained and rejected
+        // identically across both full and filtered acquisition.
+        EXPECT_TRUE(included);
+        ASSERT_FALSE(resolved);
+        EXPECT_EQ(resolved.error().code, ErrorCode::kUnsupported);
+        EXPECT_NE(resolved.error().detail.find(extra_tensor_name),
+                  std::string::npos)
+            << resolved.error().detail;
+      }
+    }
+  };
+
+  // Qwen4: known optional tensor in its own shard is omitted; unknown name
+  // under model.visual./mtp. and out-of-bounds block/layer indices are kept
+  // and strictly rejected.
+  {
+    testing::Qwen4Shape known_q4;
+    known_q4.omit.insert("model.visual.merger.linear_fc2.bias");
+    run_case("Qwen4KnownOptional", testing::qwen4_safetensors(known_q4),
+             "model.visual.merger.linear_fc2.bias", /*expect_omitted=*/true);
+  }
+  run_case("Qwen4UnknownVisualPrefix", testing::qwen4_safetensors({}),
+           "model.visual.unrecognized.weight", /*expect_omitted=*/false);
+  run_case("Qwen4OutOfBoundsVisualBlock", testing::qwen4_safetensors({}),
+           "model.visual.blocks.1.norm1.weight", /*expect_omitted=*/false);
+  run_case("Qwen4UnknownMtpPrefix", testing::qwen4_safetensors({}),
+           "mtp.unrecognized.weight", /*expect_omitted=*/false);
+  run_case("Qwen4OutOfBoundsMtpLayer", testing::qwen4_safetensors({}),
+           "mtp.layers.1.self_attn.q_proj.weight", /*expect_omitted=*/false);
+
+  // Gemma 4: known optional projector/vision tensor in its own shard is
+  // omitted; unknown name under model.vision_tower./model.embed_vision. and
+  // out-of-bounds vision layer index are kept and strictly rejected.
+  {
+    testing::Gemma4Shape known_g4;
+    known_g4.omit.insert("model.embed_vision.embedding_projection.weight");
+    run_case("Gemma4KnownOptionalProjector",
+             testing::gemma4_safetensors(known_g4),
+             "model.embed_vision.embedding_projection.weight",
+             /*expect_omitted=*/true);
+  }
+  {
+    testing::Gemma4Shape known_g4_vis;
+    known_g4_vis.omit.insert(
+        "model.vision_tower.encoder.layers.0.input_layernorm.weight");
+    run_case("Gemma4KnownOptionalVisionLayer",
+             testing::gemma4_safetensors(known_g4_vis),
+             "model.vision_tower.encoder.layers.0.input_layernorm.weight",
+             /*expect_omitted=*/true);
+  }
+  run_case("Gemma4UnknownVisionPrefix", testing::gemma4_safetensors({}),
+           "model.vision_tower.unrecognized.weight", /*expect_omitted=*/false);
+  run_case("Gemma4OutOfBoundsVisionLayer", testing::gemma4_safetensors({}),
+           "model.vision_tower.encoder.layers.1.input_layernorm.weight",
+           /*expect_omitted=*/false);
+  run_case("Gemma4UnknownEmbedVisionPrefix", testing::gemma4_safetensors({}),
+           "model.embed_vision.extra.weight", /*expect_omitted=*/false);
+}
+
+// Contract: sharded reconciliation verifies every omitted shard against the
+// recorded `#components=` selection; the marker alone cannot authorize omitting
+// a shard that contains an unrecognized or selected tensor.
+TEST_F(ResolveTest, ComponentReconciliationRejectsUnauthorizedOmittedShard) {
+  auto files = testing::qwen4_safetensors({});
+  const std::string omitted_shard = "model-extra.safetensors";
+  auto idx_it = std::find_if(files.begin(), files.end(),
+                             [](const testing::InMemoryFile& f) {
+                               return f.path == "model.safetensors.index.json";
+                             });
+  ASSERT_NE(idx_it, files.end());
+  std::string index_text(reinterpret_cast<const char*>(idx_it->bytes.data()),
+                         idx_it->bytes.size());
+  index_text.resize(index_text.size() - 2);
+  index_text +=
+      ",\"model.visual.unrecognized.weight\":\"" + omitted_shard + "\"}}";
+  idx_it->bytes = testing::to_bytes(index_text);
+  files.push_back({omitted_shard, testing::build_safetensors_shard(
+                                      {{"model.visual.unrecognized.weight",
+                                        "F32",
+                                        Encoding::kF32,
+                                        {8}}})});
+
+  // Publish an artifact carrying `#components=text_generation` in its manifest
+  // selection while omitting `model-extra.safetensors` (which indexes an
+  // unrecognized tensor). Inspection MUST reject the unauthorized omission.
+  testing::TempDir case_dir;
+  const ModelStore case_store = testing::open_store(case_dir.path());
+  const std::filesystem::path src_dir = case_dir.path() / "src";
+  std::filesystem::create_directories(src_dir / "tokenizer-compat");
+  for (const auto& f : files) {
+    const auto p = src_dir / f.path;
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream out(p, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(f.bytes.data()),
+              static_cast<std::streamsize>(f.bytes.size()));
+  }
+  AcquisitionService acq(case_store, transport_, {}, {});
+  auto plan = acq.resolve(
+      ArtifactRequest{.source = LocalSource{.root = src_dir, .paths = {}},
+                      .selection = {},
+                      .dependencies = {}},
+      nullptr, {});
+  ASSERT_TRUE(plan) << plan.error().detail;
+  std::erase_if(plan->files,
+                [&](const PlannedFile& f) { return f.path == omitted_shard; });
+  plan->selection = "model.safetensors.index.json#components=text_generation";
+  auto acquired = acq.acquire(*plan, nullptr, {});
+  ASSERT_TRUE(acquired) << acquired.error().detail;
+  auto inspected = inspect(*acquired, ParseLimits{});
+  ASSERT_FALSE(inspected);
+  EXPECT_EQ(inspected.error().code, ErrorCode::kInconsistent);
+  EXPECT_NE(inspected.error().detail.find("model.visual.unrecognized.weight"),
+            std::string::npos)
+      << inspected.error().detail;
 }
 
 }  // namespace
