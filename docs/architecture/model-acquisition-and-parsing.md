@@ -82,6 +82,46 @@ operations; existing transfers, artifact handles and prepared models retain
 their original store ownership through completion. Existing files stay in their
 original location.
 
+### Model loading and validation
+
+New downloads and imports start in staging. Loading a published artifact starts
+at the model index. A matching index record lets the loader reuse the inspection
+result without repeating transfer verification or parsing the weights.
+
+```mermaid
+flowchart TD
+    staged["Stage download or import"] --> integrity{"Required files, sizes and<br/>available digests match?"}
+    integrity -->|No| unpublished["Acquisition error<br/>No publication"]
+    integrity -->|Yes| publish["Publish complete artifact"]
+    publish --> index["Read the model index"]
+    local["Load existing artifact"] --> index
+    index -->|Missing or stale| inspect["Check format, ranges<br/>and shard consistency<br/>Record the result"]
+    index -->|Current| valid{"Inspection passed?"}
+    inspect --> valid
+    valid -->|Yes| resolve{"Architecture, tensors and<br/>tokenizer resolve?"}
+    valid -->|No| invalid["Return inspection error"]
+    resolve -->|Yes| execution{"Compatible execution<br/>on this device?"}
+    resolve -->|No| unsupported["Model resolution error"]
+    execution -->|None registered| incomplete["Incomplete assessment"]
+    execution -->|Yes| fit{"Workload and peak<br/>memory fit limits?"}
+    execution -->|Incompatible| incompatible["Ineligible on this device"]
+    fit -->|No| ineligible["Report eligibility reasons"]
+    fit -->|Yes| plan["Create immutable LoadPlan"]
+    plan --> reserve{"Reserve peak against<br/>current capacity?"}
+    reserve -->|Yes| prepare["Check plan, reservation<br/>and live device"]
+    reserve -->|No| busy["Insufficient capacity<br/>No new reservation"]
+    prepare -->|Pass| weights["Lease artifact<br/>Map or transform weights<br/>Create device resources"]
+    prepare -->|Fail| release["Release full reservation"]
+    weights -->|Failure or cancellation| cleanup["Wait for submitted work<br/>Free resources and lease"]
+    cleanup --> release
+    weights -->|Success| steady["Release temporary capacity"]
+    steady --> ready["Ready for inference<br/>PreparedModel holds lease<br/>and steady capacity"]
+
+    classDef stop fill:#fff1e6,stroke:#b45309,color:#78350f
+    class unpublished,invalid,unsupported,incomplete,incompatible,ineligible,busy,release stop
+    style ready fill:#dcfce7,stroke:#15803d,color:#14532d
+```
+
 ### Acquire and inspect
 
 1. **Resolve the selection.** Resolve the source, revision and selected model

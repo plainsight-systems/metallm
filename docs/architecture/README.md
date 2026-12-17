@@ -4,7 +4,9 @@ See [high-level-architecture](high-level-architecture.md) for the logical
 components, application boundaries, execution locations, and data ownership.
 
 See [model-acquisition-and-parsing](model-acquisition-and-parsing.md) for artifact
-downloads, format readers, model resolution, and execution preparation.
+downloads, format readers, model resolution, and execution preparation. The
+[loading and validation flowchart](model-acquisition-and-parsing.md#model-loading-and-validation)
+shows where a load can fail and when the runtime releases resources.
 
 See [model-semantics-and-resources](model-semantics-and-resources.md) for
 heterogeneous layers, component selection, tensor bindings and state capacity
