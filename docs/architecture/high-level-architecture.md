@@ -19,12 +19,13 @@ flowchart TB
             cli["apps/cli — terminal input/output"]
             server["apps/server — HTTP and streaming"]
             subgraph library["Native library — embedded in each consuming app"]
-                entry["Request and model interface"]
+                entry["Model, session and request interfaces"]
+                sessions["Sessions<br/>Messages and token history"]
                 models["Model acquisition, catalog and resolution"]
                 planner["Resource planner<br/>Eligibility, reservations, admission limits"]
                 text["Prompt formatting, tokenization,<br/>incremental text decoding"]
                 inference["Request state and scheduler<br/>Prefill / decode orchestration"]
-                runtime["Execution and resource runtime<br/>Memory, submissions, completion"]
+                runtime["Execution and resource runtime<br/>Sequence cache, submissions, completion"]
                 metal["Metal adapter"]
                 anehost["Optional ANE integration"]
             end
@@ -37,18 +38,20 @@ flowchart TB
     web <-->|"HTTP requests / streamed results"| server
     cli <--> entry
     server <--> entry
+    entry <--> sessions
     entry <--> models
     entry <-->|"Settings / capacity and eligibility"| planner
     models -->|"Model requirements"| planner
     runtime -->|"Capabilities / memory accounting"| planner
     planner -->|"Reservation plan"| runtime
     planner -->|"Admission limits"| inference
-    entry <--> text
+    sessions <--> text
     text <--> inference
-    entry <--> inference
+    entry <-->|"Stateless requests"| inference
+    sessions <-->|"Turns and results"| inference
     files --> models
     models -->|"Resolved model and artifact lease"| runtime
-    models -->|"Tokenizer and prompt metadata"| text
+    models -->|"Tokenizer assets"| text
     inference <-->|"Work and completion"| runtime
     runtime <--> metal
     runtime <-.-> anehost
@@ -72,8 +75,10 @@ and resources. The web UI uses the server. The public site explains the project.
 | Server (`apps/server/`) | Mac CPU, server process | Serve the built web UI, provide loopback HTTP access and streaming, manage connection lifetime, and translate through the shared `api/` contract. |
 | Model acquisition, catalog and resolution (`src/models/`) | CPU | Acquire and inspect model artifacts before loading full weights. Resolve architecture, tensors and tokenizer/configuration; own artifact and model identity and metadata. |
 | Resource planner (`src/runtime/`) | CPU | Combine user settings, model requirements and device capacity into load eligibility, reservation plans and admission limits. The same decisions serve every app. |
-| Text processing (`src/tokenizer/`) | CPU | Own model-compatible prompt formatting and encoding, per-request incremental decoding, and text-stop handling for all apps. |
-| Inference control (`src/inference/`) | CPU | Admit multiple active requests within the plan; schedule prefill/decode, apply sampling policy and handle cancellation. Own each sequence's logical state, including KV or recurrent-state identity. |
+| Sessions (native library) | CPU | Bind a conversation to a loaded model, retain committed messages and token segments, and coordinate turns and their cache references. |
+| Text processing (`src/tokenizer/`) | CPU | Compile tokenizer assets during acquisition, bind shared tables at load and handle prompt formatting, encoding, incremental decoding and text stops for all apps. |
+| Inference control (`src/inference/`) | CPU | Admit turns and stateless requests, select a resume position, schedule prefill and decode, apply sampling policy and handle cancellation. Own active sequence mappings. |
+| Sequence cache (`src/runtime/`) | CPU control, accelerator state | Retain compatible KV and recurrent state, share immutable prefixes within an authorized scope and reclaim idle state under pressure. |
 | Execution and memory (`src/runtime/`) | CPU control; accelerator work for preparation | Prepare execution from resolved models and device capabilities: map or materialize weights, transform layouts and create executable resources. Allocate backing storage, track dependencies, submit work, and retire resources after completion. |
 | Metal adapter (`src/metal/`) | CPU | Own Metal devices, queues, pipelines and resource bindings; report completed work or execution errors. |
 | Kernel operations (`src/metal/`) | GPU | Execute the model's numerical operations, state updates, logit processing, and token selection. |
@@ -91,16 +96,17 @@ through the CLI, or through the web UI's server configuration. It identifies the
 model store on the inference Mac.
 
 The web UI also exposes a sequence-cache budget and an active-worker limit. Here,
-**worker** means an active inference request.
-**Cache** means persistent KV and other sequence state, including retained
-prefixes when enabled. Weights and transient execution scratch have separate
-budgets. The cache budget is shared across requests.
+**worker** means an active inference request. Idle sessions occupy no worker
+slots. **Cache** means persistent KV and other sequence state, including
+retained prefixes and checkpoints. The planner accounts for session messages
+and token history as host memory. Weights and transient execution scratch
+have separate budgets. The cache budget is shared across requests.
 
 The algorithmic decision engine is the CPU-side resource planner in the native
 library. The UI sends preferences and displays its results; the CLI uses the same
 policy. Multiple requests remain active while the scheduler interleaves or
 batches their accelerator work. Requests using the same loaded model share its
-weights and retain independent sequence state.
+weights and can share immutable prefix state. Each continuation owns its writes.
 
 | Planner input | Decision it informs |
 | --- | --- |
@@ -139,7 +145,10 @@ effective limits remain visible.
 
 Model files enter through the
 [acquisition and parsing workflow](model-acquisition-and-parsing.md), which
-provides immutable artifacts and inspected model descriptions.
+provides immutable artifacts and inspected model descriptions. For text
+generation, [tokenization](tokenization.md) compiles the resolved tokenizer
+during download or import. Each loaded model shares one read-only mapping
+across requests.
 
 **Model preparation.** An app asks the library to load a model from local
 storage. Model resolution interprets the architecture, weights, tokenizer and
@@ -150,22 +159,31 @@ required by the accepted plan before admitting inference.
 File parsing and tokenization stay on the CPU; any weight transformation assigned
 to an accelerator is submitted through the same runtime boundary.
 
+**Conversation.** The library exposes [sessions](sessions.md) and stateless
+generation. The CLI holds a session directly. The server binds a web
+conversation to a session. Each session accepts one outstanding turn and
+retains completed exchanges. Different sessions run concurrently.
+
 **Generation.** The app submits input and generation options. Text processing
-produces token IDs; inference control admits the request within the worker cap
-and available sequence/scratch reservations, or leaves it in a bounded queue.
+reuses stable token segments and encodes the affected suffix. Inference
+control admits the request within the worker cap and available sequence and
+scratch reservations, or leaves it in a bounded queue.
 Requests that cannot fit the configured limits are rejected with a reason.
 The scheduler interleaves prefill and decode across active requests; compatible
 work is grouped according to the resource plan. Each request keeps independent
-sequence and sampling state. Prefill establishes sequence state and produces the first
-prediction. Decode then consumes generated tokens and advances that state.
+sequence and sampling state. Prefill resumes at the latest matching position
+with all required state available. Eviction can require replay from retained
+IDs. Prefill produces the first prediction. Decode then consumes generated
+tokens and advances that state.
 The CPU supplies sampling settings; logit processing, filtering, and token
 selection run on the GPU. Logits stay on the GPU through token selection.
 Selected IDs and requested output metadata become
 available to the CPU after completion. Incremental decoding turns IDs into text
 for the app's stream.
 
-**Completion and cancellation.** Normal stopping, a limit, cancellation, or an
-execution error ends the request with an explicit result. Cancellation stops
+**Completion and cancellation.** Normal stopping or a token limit commits a
+session turn. Cancellation or failure preserves the previous conversation.
+Each request ends with an explicit result. Cancellation stops
 scheduling new work; already submitted work retains its resources until it
 finishes. Output buffering is bounded: a slow consumer applies backpressure to
 that request, and a disconnected server client releases its request through

@@ -8,6 +8,12 @@ downloads, format readers, model resolution, and execution preparation. The
 [loading and validation flowchart](model-acquisition-and-parsing.md#model-loading-and-validation)
 shows where a load can fail and when the runtime releases resources.
 
+See [tokenization](tokenization.md) for ahead-of-time compilation, shared
+read-only tables, prompt encoding and streaming text output.
+
+See [sessions](sessions.md) for the conversation interface, turn lifecycle,
+token reuse, sequence checkpoints and cache eviction.
+
 See [model-semantics-and-resources](model-semantics-and-resources.md) for
 heterogeneous layers, component selection, tensor bindings and state capacity
 across dense, recurrent and mixture-of-experts models.

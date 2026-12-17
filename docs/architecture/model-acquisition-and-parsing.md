@@ -2,7 +2,8 @@
 
 metallm acquires model files into an immutable local artifact store, reads them
 through format-specific readers, and exposes a common model description to the
-catalog and resource planner. The original payload encoding is preserved through
+catalog and resource planner. Downloads and imports compile the resolved
+tokenizer ahead of time. The original payload encoding is preserved through
 inspection. Execution preparation produces the representations required by the
 chosen kernels or framework runtime.
 
@@ -18,6 +19,7 @@ flowchart TB
         readers["Format readers<br/>Discover dependencies and inspect"]
         artifact["ArtifactDescription<br/>Identity, files, metadata, representations"]
         adapter["Model adapter<br/>Architecture, tensor roles, tokenizer, state"]
+        compiler["Tokenizer compiler"]
         catalog["Model catalog<br/>Availability, compatibility, load eligibility"]
         planner["Resource planner"]
         prepare["Execution preparation"]
@@ -28,6 +30,7 @@ flowchart TB
     subgraph disk["Local storage"]
         staging["Private staging area"]
         store["Immutable artifact store"]
+        tokenizer["Compiled tokenizer"]
         derived["Derived execution assets"]
         index["Model index<br/>Recorded descriptions"]
     end
@@ -46,6 +49,9 @@ flowchart TB
     artifact -->|"Record once"| index
     index -->|"Lease-free description"| catalog
     index --> adapter
+    adapter -->|"TokenizerSpec"| compiler
+    compiler -->|"Publish once"| tokenizer
+    tokenizer -->|"Map read-only"| prepare
     adapter -->|"Resolved model description"| planner
     planner -->|"Eligibility and memory estimate"| catalog
     cli <--> catalog
@@ -58,8 +64,8 @@ flowchart TB
     runtime <--> accelerators
 ```
 
-Acquisition, parsing, model resolution, and planning run on the CPU. Preparation
-coordinates CPU work and accelerator work through the execution runtime. The CLI
+Acquisition, parsing, model resolution, tokenizer compilation and planning run
+on the CPU. Execution preparation coordinates CPU and accelerator work. The CLI
 and server use the same library operations; the web UI sends selections and
 renders progress, inspection results, and eligibility reasons.
 
@@ -84,9 +90,10 @@ original location.
 
 ### Model loading and validation
 
-New downloads and imports start in staging. Loading a published artifact starts
-at the model index. A matching index record lets the loader reuse the inspection
-result without repeating transfer verification or parsing the weights.
+New downloads and imports start in staging and prepare the tokenizer after
+resolution. Loading a published artifact starts at the model index. A matching
+index record lets the loader reuse the inspection result without repeating
+transfer verification or parsing the weights.
 
 ```mermaid
 flowchart TD
@@ -100,8 +107,11 @@ flowchart TD
     inspect --> valid
     valid -->|Yes| resolve{"Architecture, tensors and<br/>tokenizer resolve?"}
     valid -->|No| invalid["Return inspection error"]
-    resolve -->|Yes| execution{"Compatible execution<br/>on this device?"}
+    resolve -->|Yes| tokenizer["Reuse compiled tokenizer<br/>or build from local assets"]
     resolve -->|No| unsupported["Model resolution error"]
+    tokenizer -->|Failure| unavailable["Report tokenizer error<br/>Keep published artifact"]
+    tokenizer -->|On load| execution{"Compatible execution<br/>on this device?"}
+    tokenizer -->|Download or import| stored["Tokenizer ready on disk"]
     execution -->|None registered| incomplete["Incomplete assessment"]
     execution -->|Yes| fit{"Workload and peak<br/>memory fit limits?"}
     execution -->|Incompatible| incompatible["Ineligible on this device"]
@@ -110,7 +120,7 @@ flowchart TD
     plan --> reserve{"Reserve peak against<br/>current capacity?"}
     reserve -->|Yes| prepare["Check plan, reservation<br/>and live device"]
     reserve -->|No| busy["Insufficient capacity<br/>No new reservation"]
-    prepare -->|Pass| weights["Lease artifact<br/>Map or transform weights<br/>Create device resources"]
+    prepare -->|Pass| weights["Lease artifact<br/>Map compiled tokenizer<br/>Map or transform weights<br/>Create device resources"]
     prepare -->|Fail| release["Release full reservation"]
     weights -->|Failure or cancellation| cleanup["Wait for submitted work<br/>Free resources and lease"]
     cleanup --> release
@@ -118,8 +128,9 @@ flowchart TD
     steady --> ready["Ready for inference<br/>PreparedModel holds lease<br/>and steady capacity"]
 
     classDef stop fill:#fff1e6,stroke:#b45309,color:#78350f
-    class unpublished,invalid,unsupported,incomplete,incompatible,ineligible,busy,release stop
-    style ready fill:#dcfce7,stroke:#15803d,color:#14532d
+    class unpublished,invalid,unsupported,unavailable,incomplete,incompatible,ineligible,busy,release stop
+    classDef success fill:#dcfce7,stroke:#15803d,color:#14532d
+    class stored,ready success
 ```
 
 ### Acquire and inspect
@@ -157,26 +168,40 @@ Metadata discovery establishes acquisition dependencies. Full inspection checks
 the actual files, tensor extents, and cross-file consistency. A completed download
 can therefore have a parsing error or unsupported encoding recorded separately.
 
-### Resolve and prepare for loading
+### Resolve and compile the tokenizer
 
-1. The model adapter interprets the inspected representations: architecture,
-   tensor roles, quantization relationships, tokenizer identity, input/output
-   bindings and persistent sequence state.
-2. The resource planner combines that description with execution capabilities,
-   cache budget, worker limit, context limits and current reservations. It
-   accounts for startup peaks as well as the prepared model and request state.
-3. On load, admission revalidates capacity against the immutable assessed
+After inspection the model adapter resolves the architecture, tensor roles,
+quantization relationships, tokenizer identity, input/output bindings and
+persistent sequence state. For text generation, the acquisition workflow passes
+the resolved `TokenizerSpec` and leased files to the CPU tokenizer compiler.
+It publishes `derived/<derived-id>/tokenizer.bin` independently of accelerator
+availability. The catalog reports tokenizer readiness separately from artifact
+publication and execution eligibility.
+
+The [tokenization architecture](tokenization.md#from-acquisition-to-a-loaded-tokenizer)
+defines the asset identity, binary layout and local rebuild path. A missing or
+incompatible asset is rebuilt from the published files before loading.
+
+### Prepare for loading
+
+1. The resource planner reads host memory requirements from the compiled
+   tokenizer header. It combines these with the resolved model, execution
+   capabilities, cache budget, worker limit, context limits and current
+   reservations. It accounts for startup peaks, resident tokenizer tables,
+   concurrent encoding scratch, prepared weights and per-request state.
+2. On load, admission revalidates capacity against the immutable assessed
    `LoadPlan` and acquires a reservation bound to that plan covering steady and
    transient preparation capacity. Preparation verifies model, selection,
-   implementation and device compatibility, leases the artifact, maps weights
-   from the described storage ranges without re-parsing, performs required
-   transformations, and establishes executable resources and bindings.
-4. Once preparation finishes its temporary work, the reservation releases
+   implementation and device compatibility, leases the artifact and maps the
+   compiled tokenizer read-only. It maps weights from the described storage
+   ranges, performs required transformations and establishes device resources.
+3. Once preparation finishes its temporary work, the reservation releases
    transient preparation capacity and retains steady capacity for the
    `PreparedModel`'s lifetime. A `PreparedModel` then becomes available for
-   admission; its owners retain source mappings and derived assets for as long
-   as execution needs them. Failure or cancellation unwinds partial resources
-   before releasing the entire reservation.
+   admission. Its requests share one immutable `PreparedTokenizer`. The model
+   retains source mappings and derived assets through their last use. Failure
+   or cancellation unwinds partial resources before releasing the entire
+   reservation.
 
 ## Common model artifact
 
@@ -260,10 +285,11 @@ These operations define the logical library interfaces and their results.
 | Artifact store | `ModelStoreConfig`, artifact ID → `ArtifactHandle` | Own the configured root, immutable files, manifests and leases. Deletion waits for readers and prepared models to release their leases. |
 | Format reader | `ArtifactHandle`, parsing limits → `ModelArtifact` | Own format validation and metadata/index construction. `ModelArtifact` is the lease-free `ArtifactDescription` bound to the lease and mappings that back storage views. |
 | Model index | Store, artifact ID, parsing limits → manifest and `ArtifactDescription` or inspection error | Record each artifact's inspection outcome under `index/` and serve it without a lease. Rebuild records that are missing, damaged, foreign, or from another inspector version or limits. Failures of the attempt, such as an unreadable file, are returned but not recorded. |
-| Model adapter | `ArtifactDescription`, model selection → `ResolvedModel` | Own model semantics and compatibility with available execution implementations. |
-| Resource planner | `ResolvedModel`, capabilities, user settings, current usage → eligibility and immutable `LoadPlan` | Own memory estimates, reservations and admission limits. Plans are constructed only by assessment and expose read-only access to their artifact, selection, settings, requirements and estimates. |
-| Execution preparation | Artifact lease, immutable `LoadPlan` and bound reservation → `PreparedModel` | Own mapping, materialization, transformation, framework compilation and device resource setup. |
-| Model catalog | Source/artifact IDs → availability, inspection, compatibility, eligibility and operation progress | Own the application-facing view from the model index; entries hold no lease. Return reasons alongside each decision. |
+| Model adapter | `ArtifactDescription`, model selection → `ResolvedModel` | Own model semantics and select tokenizer assets through `TokenizerSpec`. |
+| Tokenizer compiler | `TokenizerSpec` and leased inputs → compiled tokenizer asset | Build and publish reusable tables and formatting instructions during download or import. |
+| Resource planner | `ResolvedModel`, tokenizer requirements, capabilities, user settings, current usage → eligibility and immutable `LoadPlan` | Own memory estimates, reservations and admission limits. Plans are constructed only by assessment and expose read-only access to their artifact, selection, settings, requirements and estimates. |
+| Execution preparation | Artifact lease, compiled tokenizer, immutable `LoadPlan` and bound reservation → `PreparedModel` | Bind the shared tokenizer, map or transform weights, compile framework programs and create device resources. |
+| Model catalog | Source/artifact IDs → availability, inspection, tokenizer readiness, compatibility, eligibility and operation progress | Combine indexed inspection results with derived asset status and assessment. Entries hold no lease. Return reasons alongside each decision. |
 
 ### Identity, locks and leases
 
@@ -277,7 +303,9 @@ These operations define the logical library interfaces and their results.
 | Retry | Library operations do not retry internally. Errors state their retryability and the caller decides. |
 
 The configured model directory separates staging, original artifacts and derived
-execution assets. Original artifacts are immutable. Derived assets are keyed by
+assets. Original artifacts are immutable. Compiled tokenizers use recorded
+input digests, effective configuration and compiler and format versions.
+Execution assets are keyed by
 all input content and transform dependencies, effective semantic parameters,
 component selection, transformation version/options, encoding, and relevant
 device/OS/compiler compatibility. The runtime retains each mapping or resource
@@ -304,12 +332,14 @@ planner reservations are tracked separately.
   Tensor address calculations use checked arithmetic and the size of the same
   owned backing used for access.
 - **Compatibility is explicit.** Acquisition completeness, structural validity,
-  model support, device compatibility and memory eligibility are separate results.
+  model support, tokenizer readiness, device compatibility and memory eligibility
+  are separate results.
   Insufficient metadata produces an incomplete assessment with named missing
   requirements. A load requires a complete, accepted resource plan.
 - **Cancellation has one terminal result.** Before publication, cancellation
   ends acquisition with resumable staging retained according to disk policy.
-  Publication is the success boundary; cancellation after it observes completion.
+  Publication completes acquisition. Cancelling tokenizer compilation removes
+  temporary output and preserves the published artifact.
   During preparation, submitted accelerator work retains its resources until
   completion, then releases reservations. Errors identify stage, artifact/file,
   cause and retryability.
