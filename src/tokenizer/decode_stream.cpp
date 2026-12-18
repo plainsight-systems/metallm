@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -7,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/alloc_diag.hpp"
 #include "core/errors.hpp"
 #include "metallm/tokenizer/tokenizer.hpp"
 #include "tokenizer/binary_format.hpp"
@@ -104,11 +106,13 @@ Result<void> consume_utf8(std::string& raw, std::string& out_text,
 }
 
 // Computes the longest suffix length of `text` that is a strict prefix of any
-// non-empty string in `stops`.
-std::size_t longest_stop_prefix_holdback(
-    std::string_view text, const std::vector<std::string>& stops) noexcept {
+// non-empty string in `stops[0..active_count)`.
+std::size_t longest_stop_prefix_holdback(std::string_view text,
+                                         const std::vector<std::string>& stops,
+                                         std::size_t active_count) noexcept {
   std::size_t hold = 0;
-  for (const std::string& stop : stops) {
+  for (std::size_t i = 0; i < active_count; ++i) {
+    const std::string& stop = stops[i];
     if (stop.size() <= 1) {
       continue;
     }
@@ -124,19 +128,232 @@ std::size_t longest_stop_prefix_holdback(
   return hold;
 }
 
+// Stack-only UTF-8 decoder sink for zero-allocation `decode_all()`.
+// Buffers at most 3 incomplete trailing bytes and writes valid UTF-8 (or
+// U+FFFD on invalid bytes) directly into the caller's span.
+struct BatchUtf8Sink {
+  std::span<char> out;
+  std::size_t written = 0;
+  bool overflow = false;
+  std::array<char, 4> pending{};
+  std::size_t pending_len = 0;
+
+  void emit_out(std::string_view s) noexcept {
+    if (overflow) return;
+    if (s.size() > out.size() - written) {
+      overflow = true;
+      return;
+    }
+    if (!s.empty()) {
+      std::memcpy(out.data() + written, s.data(), s.size());
+      written += s.size();
+    }
+  }
+
+  void flush_pending() noexcept {
+    std::size_t pos = 0;
+    while (pos < pending_len) {
+      const std::string_view view(pending.data() + pos, pending_len - pos);
+      const std::size_t len = detail::utf8_char_len(view, 0);
+      if (len > 0) {
+        emit_out(std::string_view(pending.data() + pos, len));
+        pos += len;
+        continue;
+      }
+      if (is_valid_utf8_prefix(view)) {
+        break;
+      }
+      emit_out(kReplacementChar);
+      ++pos;
+    }
+    if (pos > 0) {
+      const std::size_t rem = pending_len - pos;
+      for (std::size_t i = 0; i < rem; ++i) {
+        pending[i] = pending[pos + i];
+      }
+      pending_len = rem;
+    }
+  }
+
+  void push_back(char ch) noexcept {
+    if (overflow) return;
+    pending[pending_len++] = ch;
+    flush_pending();
+  }
+
+  void append(std::string_view s) noexcept {
+    for (const char ch : s) {
+      push_back(ch);
+      if (overflow) return;
+    }
+  }
+
+  void append(const char* data, std::size_t len) noexcept {
+    append(std::string_view(data, len));
+  }
+
+  void finalize() noexcept {
+    if (pending_len > 0) {
+      emit_out(kReplacementChar);
+      pending_len = 0;
+    }
+  }
+};
+
 }  // namespace
 
 struct DecodeStream::State {
   std::shared_ptr<const PreparedTokenizer> owner;
   const PreparedTokenizer::State* tok = nullptr;
-  DecodeStreamOptions options;
+  bool skip_special_tokens = false;
+  InvalidUtf8Policy incomplete_tail_policy = InvalidUtf8Policy::kReplace;
   std::vector<std::string> non_empty_stops;
+  std::size_t active_stop_count = 0;
+  std::size_t max_stop_strings = 0;
+  std::size_t max_stop_string_bytes = 0;
   std::string pending_raw_bytes;
   std::string pending_stop_text;
-  std::string output_queue;
   bool emitted_any_non_special = false;
   bool stopped = false;
   bool finalized = false;
+
+  struct CoreStep {
+    std::size_t emit_len = 0;
+    bool stopped_by_text = false;
+    std::optional<std::size_t> matched_stop_index;
+    bool skipped_special = false;
+    bool already_stopped = false;
+  };
+
+  Result<CoreStep> decode_token_core(std::uint32_t token_id) {
+    if (tok == nullptr) {
+      return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                            "decode stream is empty");
+    }
+    if (finalized) {
+      return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                            "cannot advance a finalized decode stream");
+    }
+    if (stopped) {
+      CoreStep s;
+      s.stopped_by_text = true;
+      s.already_stopped = true;
+      return s;
+    }
+    if (token_id >= tok->tokens.size()) {
+      return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                            "token ID " + std::to_string(token_id) +
+                                " exceeds defined vocabulary size " +
+                                std::to_string(tok->tokens.size()));
+    }
+    const auto& entry = tok->tokens[token_id];
+    if ((entry.flags & detail::token_flags::kUnused) != 0) {
+      return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                            "token ID " + std::to_string(token_id) +
+                                " is undefined in vocabulary");
+    }
+    const bool is_special = (entry.flags & detail::token_flags::kSpecial) != 0;
+    if (skip_special_tokens && is_special) {
+      CoreStep s;
+      s.skipped_special = true;
+      return s;
+    }
+
+    const std::string_view piece = tok->token_string(token_id);
+    const std::uint32_t dflags = tok->header.decode_flags;
+
+    const bool raw_append = is_special ||
+                            (entry.flags & detail::token_flags::kAdded) != 0 ||
+                            (dflags & detail::decode_flags::kRawBytes) != 0;
+    if (!raw_append && (dflags & detail::decode_flags::kByteLevel) != 0) {
+      detail::byte_level_decode(piece, pending_raw_bytes);
+    } else if (!raw_append &&
+               (dflags & detail::decode_flags::kByteFallback) != 0 &&
+               (entry.flags & detail::token_flags::kByteFallback) != 0) {
+      if (const auto b = detail::parse_byte_fallback_token(piece)) {
+        pending_raw_bytes.push_back(static_cast<char>(*b));
+      } else {
+        pending_raw_bytes.append(piece.data(), piece.size());
+      }
+    } else if (!raw_append &&
+               (dflags & detail::decode_flags::kReplaceMetaspace) != 0) {
+      std::size_t pos = 0;
+      const std::size_t start_size = pending_raw_bytes.size();
+      while (pos < piece.size()) {
+        const std::size_t found = piece.find(detail::kMetaspace, pos);
+        if (found == std::string_view::npos) {
+          const auto rem = piece.substr(pos);
+          pending_raw_bytes.append(rem.data(), rem.size());
+          break;
+        }
+        pending_raw_bytes.append(piece.data() + pos, found - pos);
+        pending_raw_bytes.push_back(' ');
+        pos = found + detail::kMetaspace.size();
+      }
+      if (!emitted_any_non_special &&
+          (dflags & detail::decode_flags::kStripLeadingSpace) != 0 &&
+          pending_raw_bytes.size() > start_size &&
+          pending_raw_bytes[start_size] == ' ') {
+        pending_raw_bytes.erase(start_size, 1);
+      }
+    } else {
+      pending_raw_bytes.append(piece.data(), piece.size());
+    }
+    if (!is_special) {
+      emitted_any_non_special = true;
+    }
+
+    if (auto ok = consume_utf8(pending_raw_bytes, pending_stop_text,
+                               incomplete_tail_policy);
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+
+    CoreStep core;
+    if (active_stop_count > 0 && !pending_stop_text.empty()) {
+      std::size_t best_pos = std::string::npos;
+      std::size_t best_len = 0;
+      std::optional<std::size_t> matched_idx;
+      for (std::size_t i = 0; i < active_stop_count; ++i) {
+        const std::string& stop = non_empty_stops[i];
+        const std::size_t found = pending_stop_text.find(stop);
+        if (found != std::string::npos) {
+          if (found < best_pos ||
+              (found == best_pos && stop.size() > best_len)) {
+            best_pos = found;
+            best_len = stop.size();
+            matched_idx = i;
+          }
+        }
+      }
+      if (matched_idx.has_value()) {
+        core.emit_len = best_pos;
+        core.stopped_by_text = true;
+        core.matched_stop_index = matched_idx;
+      } else {
+        const std::size_t hold = longest_stop_prefix_holdback(
+            pending_stop_text, non_empty_stops, active_stop_count);
+        core.emit_len = pending_stop_text.size() - hold;
+      }
+    } else if (!pending_stop_text.empty()) {
+      core.emit_len = pending_stop_text.size();
+    }
+    return core;
+  }
+
+  void commit_core_step(const CoreStep& core) {
+    if (core.stopped_by_text) {
+      pending_stop_text.clear();
+      pending_raw_bytes.clear();
+      stopped = true;
+    } else if (core.emit_len > 0) {
+      if (core.emit_len == pending_stop_text.size()) {
+        pending_stop_text.clear();
+      } else {
+        pending_stop_text.erase(0, core.emit_len);
+      }
+    }
+  }
 };
 
 DecodeStream::DecodeStream(std::unique_ptr<State> state)
@@ -146,195 +363,153 @@ DecodeStream::DecodeStream(DecodeStream&&) noexcept = default;
 DecodeStream& DecodeStream::operator=(DecodeStream&&) noexcept = default;
 DecodeStream::~DecodeStream() = default;
 
-Result<DecodeStep> DecodeStream::advance(std::uint32_t token_id) {
+Result<void> DecodeStream::reset(DecodeStreamOptions options) {
   if (state_ == nullptr || state_->tok == nullptr) {
-    return internal::fail(kStage, ErrorCode::kInvalidArgument,
-                          "decode stream is empty");
+    return internal::fail_static(kStage, ErrorCode::kInvalidArgument,
+                                 "decode stream is empty");
   }
-  if (state_->finalized) {
-    return internal::fail(kStage, ErrorCode::kInvalidArgument,
-                          "cannot advance a finalized decode stream");
+  std::size_t non_empty_count = 0;
+  for (const std::string_view s : options.stop_strings) {
+    if (s.empty()) continue;
+    if (s.size() > state_->max_stop_string_bytes) {
+      return internal::fail_static(
+          kStage, ErrorCode::kLimitExceeded,
+          "stop string length exceeds preallocated decode stream bound");
+    }
+    ++non_empty_count;
   }
-  if (state_->stopped) {
+  if (non_empty_count > state_->max_stop_strings) {
+    return internal::fail_static(
+        kStage, ErrorCode::kLimitExceeded,
+        "stop string count exceeds preallocated decode stream bound");
+  }
+  std::size_t idx = 0;
+  for (const std::string_view s : options.stop_strings) {
+    if (s.empty()) continue;
+    state_->non_empty_stops[idx++].assign(s.data(), s.size());
+  }
+  state_->active_stop_count = idx;
+  state_->skip_special_tokens = options.skip_special_tokens;
+  state_->incomplete_tail_policy = options.incomplete_tail_policy;
+  state_->pending_raw_bytes.clear();
+  state_->pending_stop_text.clear();
+  state_->emitted_any_non_special = false;
+  state_->stopped = false;
+  state_->finalized = false;
+  return {};
+}
+
+Result<DecodeStep> DecodeStream::advance(std::uint32_t token_id,
+                                         std::span<char> out_buf) {
+  METALLM_DIAG_PHASE(kDecode);
+  if (state_ == nullptr) {
+    return internal::fail_static(kStage, ErrorCode::kInvalidArgument,
+                                 "decode stream is empty");
+  }
+  // O(1) rollback snapshot before decoding: `pending_raw_bytes` holds at most
+  // 3 incomplete trailing UTF-8 bytes, and `decode_token_core` only appends to
+  // `pending_stop_text` without erasing.
+  std::array<char, 4> saved_raw{};
+  const std::size_t saved_raw_len =
+      std::min(state_->pending_raw_bytes.size(), saved_raw.size());
+  if (saved_raw_len > 0) {
+    std::memcpy(saved_raw.data(), state_->pending_raw_bytes.data(),
+                saved_raw_len);
+  }
+  const std::size_t saved_stop_len = state_->pending_stop_text.size();
+  const bool saved_emitted = state_->emitted_any_non_special;
+  auto restore_state = [&]() {
+    state_->pending_raw_bytes.assign(saved_raw.data(), saved_raw_len);
+    state_->pending_stop_text.resize(saved_stop_len);
+    state_->emitted_any_non_special = saved_emitted;
+  };
+
+  auto core = state_->decode_token_core(token_id);
+  if (!core) {
+    restore_state();
+    return std::unexpected(core.error());
+  }
+  if (core->already_stopped) {
     return DecodeStep{.emitted_text = {},
                       .stopped_by_text = true,
-                      .matched_stop_string = std::nullopt};
+                      .matched_stop_index = std::nullopt,
+                      .matched_stop_string = {}};
   }
-  const auto& tok = *state_->tok;
-  if (token_id >= tok.tokens.size()) {
-    return internal::fail(kStage, ErrorCode::kInvalidArgument,
-                          "token ID " + std::to_string(token_id) +
-                              " exceeds defined vocabulary size " +
-                              std::to_string(tok.tokens.size()));
-  }
-  const auto& entry = tok.tokens[token_id];
-  if ((entry.flags & detail::token_flags::kUnused) != 0) {
-    return internal::fail(
-        kStage, ErrorCode::kInvalidArgument,
-        "token ID " + std::to_string(token_id) + " is undefined in vocabulary");
-  }
-  const bool is_special = (entry.flags & detail::token_flags::kSpecial) != 0;
-  if (state_->options.skip_special_tokens && is_special) {
+  if (core->skipped_special) {
     return DecodeStep{};
   }
-
-  const std::string_view piece = tok.token_string(token_id);
-  const std::uint32_t dflags = tok.header.decode_flags;
-
-  // Append token's decoded raw bytes into pending_raw_bytes.
-  if (is_special || (entry.flags & detail::token_flags::kAdded) != 0 ||
-      (dflags & detail::decode_flags::kRawBytes) != 0) {
-    state_->pending_raw_bytes.append(piece);
-  } else if ((dflags & detail::decode_flags::kByteLevel) != 0) {
-    detail::byte_level_decode(piece, state_->pending_raw_bytes);
-  } else if ((dflags & detail::decode_flags::kByteFallback) != 0 &&
-             (entry.flags & detail::token_flags::kByteFallback) != 0) {
-    if (const auto b = detail::parse_byte_fallback_token(piece)) {
-      state_->pending_raw_bytes.push_back(static_cast<char>(*b));
-    } else {
-      state_->pending_raw_bytes.append(piece);
-    }
-  } else if ((dflags & detail::decode_flags::kReplaceMetaspace) != 0) {
-    std::size_t pos = 0;
-    const std::size_t start_size = state_->pending_raw_bytes.size();
-    while (pos < piece.size()) {
-      const std::size_t found = piece.find(detail::kMetaspace, pos);
-      if (found == std::string_view::npos) {
-        state_->pending_raw_bytes.append(piece.substr(pos));
-        break;
-      }
-      state_->pending_raw_bytes.append(piece.substr(pos, found - pos));
-      state_->pending_raw_bytes.push_back(' ');
-      pos = found + detail::kMetaspace.size();
-    }
-    if (!state_->emitted_any_non_special &&
-        (dflags & detail::decode_flags::kStripLeadingSpace) != 0 &&
-        state_->pending_raw_bytes.size() > start_size &&
-        state_->pending_raw_bytes[start_size] == ' ') {
-      state_->pending_raw_bytes.erase(start_size, 1);
-    }
-  } else {
-    state_->pending_raw_bytes.append(piece.data(), piece.size());
+  if (core->emit_len > out_buf.size()) {
+    restore_state();
+    return internal::fail_static(
+        kStage, ErrorCode::kLimitExceeded,
+        "decoded output delta exceeds caller buffer capacity");
   }
-  if (!is_special) {
-    state_->emitted_any_non_special = true;
+  if (core->emit_len > 0) {
+    std::memcpy(out_buf.data(), state_->pending_stop_text.data(),
+                core->emit_len);
   }
-
-  // Resolve complete UTF-8 sequences into pending_stop_text.
-  if (auto ok =
-          consume_utf8(state_->pending_raw_bytes, state_->pending_stop_text,
-                       state_->options.incomplete_tail_policy);
-      !ok) {
-    return std::unexpected(ok.error());
-  }
-
   DecodeStep step;
-  if (!state_->non_empty_stops.empty() && !state_->pending_stop_text.empty()) {
-    // Search for earliest matching stop string (longest on tie).
-    std::size_t best_pos = std::string::npos;
-    std::size_t best_len = 0;
-    const std::string* matched = nullptr;
-    for (const std::string& stop : state_->non_empty_stops) {
-      const std::size_t found = state_->pending_stop_text.find(stop);
-      if (found != std::string::npos) {
-        if (found < best_pos || (found == best_pos && stop.size() > best_len)) {
-          best_pos = found;
-          best_len = stop.size();
-          matched = &stop;
-        }
-      }
-    }
-    if (matched != nullptr) {
-      step.emitted_text = state_->pending_stop_text.substr(0, best_pos);
-      step.stopped_by_text = true;
-      step.matched_stop_string = *matched;
-      state_->pending_stop_text.clear();
-      state_->pending_raw_bytes.clear();
-      state_->stopped = true;
-    } else {
-      const std::size_t hold = longest_stop_prefix_holdback(
-          state_->pending_stop_text, state_->non_empty_stops);
-      const std::size_t emit_len = state_->pending_stop_text.size() - hold;
-      if (emit_len > 0) {
-        step.emitted_text = state_->pending_stop_text.substr(0, emit_len);
-        state_->pending_stop_text.erase(0, emit_len);
-      }
-    }
-  } else if (!state_->pending_stop_text.empty()) {
-    step.emitted_text = std::move(state_->pending_stop_text);
-    state_->pending_stop_text.clear();
+  step.emitted_text = std::string_view(out_buf.data(), core->emit_len);
+  step.stopped_by_text = core->stopped_by_text;
+  step.matched_stop_index = core->matched_stop_index;
+  if (core->matched_stop_index.has_value()) {
+    step.matched_stop_string =
+        state_->non_empty_stops[*core->matched_stop_index];
   }
-
-  if (!step.emitted_text.empty()) {
-    if (state_->options.max_buffered_output_bytes > 0 &&
-        state_->output_queue.size() + step.emitted_text.size() >
-            state_->options.max_buffered_output_bytes) {
-      return internal::fail(
-          kStage, ErrorCode::kLimitExceeded,
-          "decode stream output buffer limit (" +
-              std::to_string(state_->options.max_buffered_output_bytes) +
-              " bytes) exceeded");
-    }
-    state_->output_queue.append(step.emitted_text);
-  }
+  state_->commit_core_step(*core);
   return step;
 }
 
-Result<std::string> DecodeStream::finalize(TerminationReason reason) {
+Result<std::size_t> DecodeStream::finalize(TerminationReason reason,
+                                           std::span<char> out_buf) {
+  METALLM_DIAG_PHASE(kDecode);
   if (state_ == nullptr) {
-    return internal::fail(kStage, ErrorCode::kInvalidArgument,
-                          "decode stream is empty");
+    return internal::fail_static(kStage, ErrorCode::kInvalidArgument,
+                                 "decode stream is empty");
   }
   if (state_->finalized) {
-    return std::string{};
+    return std::size_t{0};
   }
-  state_->finalized = true;
 
   if (reason == TerminationReason::kCancelled ||
       reason == TerminationReason::kError) {
     state_->pending_raw_bytes.clear();
     state_->pending_stop_text.clear();
-    return std::string{};
+    state_->finalized = true;
+    return std::size_t{0};
   }
 
-  std::string flushed;
-  if (!state_->pending_raw_bytes.empty()) {
-    if (state_->options.incomplete_tail_policy == InvalidUtf8Policy::kError) {
-      state_->pending_raw_bytes.clear();
-      return internal::fail(kStage, ErrorCode::kMalformed,
-                            "incomplete trailing UTF-8 sequence at stream end");
-    }
-    // Emit one U+FFFD replacement per incomplete trailing UTF-8 sequence.
-    state_->pending_stop_text.append(kReplacementChar);
+  const bool has_incomplete_utf8 = !state_->pending_raw_bytes.empty();
+  if (has_incomplete_utf8 &&
+      state_->incomplete_tail_policy == InvalidUtf8Policy::kError) {
     state_->pending_raw_bytes.clear();
+    state_->finalized = true;
+    return internal::fail_static(
+        kStage, ErrorCode::kMalformed,
+        "incomplete trailing UTF-8 sequence at stream end");
   }
-  if (!state_->pending_stop_text.empty()) {
-    flushed = std::move(state_->pending_stop_text);
-    state_->pending_stop_text.clear();
-  }
-  if (!flushed.empty()) {
-    if (state_->options.max_buffered_output_bytes > 0 &&
-        state_->output_queue.size() + flushed.size() >
-            state_->options.max_buffered_output_bytes) {
-      return internal::fail(kStage, ErrorCode::kLimitExceeded,
-                            "decode stream output buffer limit exceeded");
-    }
-    state_->output_queue.append(flushed);
-  }
-  return flushed;
-}
 
-std::string DecodeStream::drain_output() {
-  if (state_ == nullptr) {
-    return {};
+  const std::size_t stop_len = state_->pending_stop_text.size();
+  const std::size_t tail_len =
+      stop_len + (has_incomplete_utf8 ? kReplacementChar.size() : 0);
+  // Check capacity before mutating stream state or setting `finalized` so a
+  // kLimitExceeded flush remains retryable with a larger buffer.
+  if (tail_len > out_buf.size()) {
+    return internal::fail_static(
+        kStage, ErrorCode::kLimitExceeded,
+        "finalized decode tail exceeds caller buffer capacity");
   }
-  std::string out = std::move(state_->output_queue);
-  state_->output_queue.clear();
-  return out;
-}
-
-std::size_t DecodeStream::buffered_output_bytes() const {
-  return state_ == nullptr ? 0 : state_->output_queue.size();
+  if (stop_len > 0) {
+    std::memcpy(out_buf.data(), state_->pending_stop_text.data(), stop_len);
+  }
+  if (has_incomplete_utf8) {
+    std::memcpy(out_buf.data() + stop_len, kReplacementChar.data(),
+                kReplacementChar.size());
+  }
+  state_->pending_raw_bytes.clear();
+  state_->pending_stop_text.clear();
+  state_->finalized = true;
+  return tail_len;
 }
 
 bool DecodeStream::finalized() const {
@@ -342,40 +517,111 @@ bool DecodeStream::finalized() const {
 }
 
 std::unique_ptr<DecodeStream> PreparedTokenizer::create_decode_stream(
-    DecodeStreamOptions options) const {
+    DecodeStreamConfig config) const {
   auto st = std::make_unique<DecodeStream::State>();
   st->owner = shared_from_this();
   st->tok = state_.get();
-  for (const std::string& s : options.stop_strings) {
-    if (!s.empty()) {
-      st->non_empty_stops.push_back(s);
-    }
+  st->max_stop_strings = config.max_stop_strings;
+  st->max_stop_string_bytes = config.max_stop_string_bytes;
+  st->non_empty_stops.resize(config.max_stop_strings);
+  for (std::string& s : st->non_empty_stops) {
+    s.reserve(config.max_stop_string_bytes);
   }
-  st->options = std::move(options);
+  st->active_stop_count = 0;
+  st->pending_raw_bytes.reserve(1024);
+  st->pending_stop_text.reserve(config.max_stop_string_bytes + 1024);
   return std::make_unique<DecodeStream>(std::move(st));
 }
 
-Result<std::string> PreparedTokenizer::decode_all(
-    std::span<const std::uint32_t> token_ids, bool skip_special_tokens) const {
-  DecodeStreamOptions opts;
-  opts.skip_special_tokens = skip_special_tokens;
-  opts.max_buffered_output_bytes = 0;  // Batch decode drains incrementally.
-  auto stream = create_decode_stream(std::move(opts));
-  std::string out;
-  out.reserve(token_ids.size() * 4);
-  for (const std::uint32_t id : token_ids) {
-    auto step = stream->advance(id);
-    if (!step) {
-      return std::unexpected(step.error());
+Result<std::size_t> PreparedTokenizer::decode_all(
+    std::span<const std::uint32_t> token_ids, std::span<char> out_text,
+    bool skip_special_tokens) const {
+  METALLM_DIAG_PHASE(kDecode);
+  const auto& tok = *state_;
+  const std::uint32_t dflags = tok.header.decode_flags;
+  BatchUtf8Sink sink{.out = out_text};
+  bool emitted_any_non_special = false;
+
+  for (const std::uint32_t token_id : token_ids) {
+    if (token_id >= tok.tokens.size()) {
+      return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                            "token ID " + std::to_string(token_id) +
+                                " exceeds defined vocabulary size " +
+                                std::to_string(tok.tokens.size()));
     }
-    out.append(step->emitted_text);
+    const auto& entry = tok.tokens[token_id];
+    if ((entry.flags & detail::token_flags::kUnused) != 0) {
+      return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                            "token ID " + std::to_string(token_id) +
+                                " is undefined in vocabulary");
+    }
+    const bool is_special = (entry.flags & detail::token_flags::kSpecial) != 0;
+    if (skip_special_tokens && is_special) {
+      continue;
+    }
+
+    const std::string_view piece = tok.token_string(token_id);
+    const bool raw_append = is_special ||
+                            (entry.flags & detail::token_flags::kAdded) != 0 ||
+                            (dflags & detail::decode_flags::kRawBytes) != 0;
+    if (!raw_append && (dflags & detail::decode_flags::kByteLevel) != 0) {
+      detail::byte_level_decode(piece, sink);
+    } else if (!raw_append &&
+               (dflags & detail::decode_flags::kByteFallback) != 0 &&
+               (entry.flags & detail::token_flags::kByteFallback) != 0) {
+      if (const auto b = detail::parse_byte_fallback_token(piece)) {
+        sink.push_back(static_cast<char>(*b));
+      } else {
+        sink.append(piece);
+      }
+    } else if (!raw_append &&
+               (dflags & detail::decode_flags::kReplaceMetaspace) != 0) {
+      bool strip_first_space =
+          !emitted_any_non_special &&
+          (dflags & detail::decode_flags::kStripLeadingSpace) != 0;
+      std::size_t pos = 0;
+      while (pos < piece.size()) {
+        const std::size_t found = piece.find(detail::kMetaspace, pos);
+        if (found == std::string_view::npos) {
+          std::string_view rem = piece.substr(pos);
+          if (strip_first_space && !rem.empty() && rem.front() == ' ') {
+            rem.remove_prefix(1);
+          }
+          sink.append(rem);
+          break;
+        }
+        std::string_view seg = piece.substr(pos, found - pos);
+        if (strip_first_space && !seg.empty()) {
+          if (seg.front() == ' ') seg.remove_prefix(1);
+          strip_first_space = false;
+        }
+        sink.append(seg);
+        if (strip_first_space) {
+          strip_first_space = false;  // Leading metaspace becomes stripped ' '.
+        } else {
+          sink.push_back(' ');
+        }
+        pos = found + detail::kMetaspace.size();
+      }
+    } else {
+      sink.append(piece);
+    }
+    if (!is_special) {
+      emitted_any_non_special = true;
+    }
+    if (sink.overflow) {
+      return internal::fail_static(
+          kStage, ErrorCode::kLimitExceeded,
+          "decoded text exceeds caller buffer capacity");
+    }
   }
-  auto tail = stream->finalize(TerminationReason::kEosToken);
-  if (!tail) {
-    return std::unexpected(tail.error());
+
+  sink.finalize();
+  if (sink.overflow) {
+    return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                                 "decoded text exceeds caller buffer capacity");
   }
-  out.append(*tail);
-  return out;
+  return sink.written;
 }
 
 }  // namespace metallm::tokenizer

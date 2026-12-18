@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "core/alloc_diag.hpp"
 #include "core/errors.hpp"
 #include "tokenizer/byte_level.hpp"
 #include "tokenizer/unicode_regex.hpp"
@@ -42,6 +43,7 @@ Result<void> normalize_nfc(std::string_view input, std::pmr::string& output) {
                           "input text is not valid UTF-8");
   }
   @autoreleasepool {
+    METALLM_DIAG_OWNER(kFramework);
     CFStringRef cf_in =
         CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(input.data()),
                                 static_cast<CFIndex>(input.size()), kCFStringEncodingUTF8, false);
@@ -67,7 +69,10 @@ Result<void> normalize_nfc(std::string_view input, std::pmr::string& output) {
       return internal::fail(Stage::kTokenization, ErrorCode::kLimitExceeded,
                             "NFC output size exceeds bounds");
     }
-    output.resize(static_cast<std::size_t>(max_bytes));
+    {
+      METALLM_DIAG_OWNER(kMetallm);
+      output.resize(static_cast<std::size_t>(max_bytes));
+    }
     CFIndex used_bytes = 0;
     const CFIndex converted =
         CFStringGetBytes(cf_mut, CFRangeMake(0, len), kCFStringEncodingUTF8, 0, false,
@@ -125,10 +130,10 @@ Result<std::shared_ptr<const CompiledRegex>> CompiledRegex::compile(std::string_
   }
 }
 
-Result<void> CompiledRegex::for_each_piece(
-    std::string_view text, const std::function<Result<void>(std::string_view)>& visit) const {
+Result<void> CompiledRegex::for_each_piece(std::string_view text, PieceFn visit, void* ctx) const {
   if (text.empty()) return {};
   @autoreleasepool {
+    METALLM_DIAG_OWNER(kFramework);
     NSString* ns_text = [[NSString alloc] initWithBytesNoCopy:const_cast<char*>(text.data())
                                                        length:text.size()
                                                      encoding:NSUTF8StringEncoding
@@ -161,7 +166,8 @@ Result<void> CompiledRegex::for_each_piece(
         }
       }
       if (start == bytes) return true;
-      if (auto ok = visit(text.substr(start, bytes - start)); !ok) {
+      METALLM_DIAG_OWNER(kMetallm);
+      if (auto ok = visit(ctx, text.substr(start, bytes - start)); !ok) {
         error = std::move(ok.error());
         return false;
       }

@@ -21,4 +21,4 @@ cmake --version
 ninja --version
 clang-tidy --version
 python3 -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11+ required"'
-echo 'Development tools available. Run scripts/check.sh debug, then ctest --preset gpu-debug.'
+echo 'Development tools available. Run scripts/check.sh edit for Debug host tests.'

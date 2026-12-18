@@ -1,10 +1,14 @@
 #ifndef METALLM_CORE_ERROR_HPP_
 #define METALLM_CORE_ERROR_HPP_
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <ostream>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <variant>
 
 namespace metallm {
 
@@ -53,16 +57,109 @@ enum class Retryability : std::uint8_t {
   kTransient,  // A later attempt may succeed (network, contention).
 };
 
+// Human-readable error detail backed either by a static NUL-terminated string
+// literal (zero heap allocation on construction, copy, and move — used for
+// steady-state bounded-resource refusals) or by an owned `std::string` (used
+// for dynamically formatted initialization/acquisition diagnostics).
+class ErrorDetail {
+ public:
+  constexpr ErrorDetail() noexcept = default;
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  ErrorDetail(std::string owned) noexcept : storage_(std::move(owned)) {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  ErrorDetail(const char* s)
+      : storage_(s != nullptr ? std::string(s) : std::string{}) {}
+  explicit ErrorDetail(std::string_view s) : storage_(std::string(s)) {}
+
+  // Constructs a non-allocating detail referencing a static string literal.
+  // The literal must have static storage duration and remain valid forever.
+  template <std::size_t N>
+  static constexpr ErrorDetail from_static_literal(
+      const char (&lit)[N]) noexcept {
+    ErrorDetail out;
+    out.storage_ = std::string_view(lit, N > 0 ? N - 1 : 0);
+    return out;
+  }
+
+  constexpr std::string_view view() const noexcept {
+    if (const auto* sv = std::get_if<std::string_view>(&storage_)) {
+      return *sv;
+    }
+    if (const auto* s = std::get_if<std::string>(&storage_)) {
+      return *s;
+    }
+    return {};
+  }
+
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  constexpr operator std::string_view() const noexcept { return view(); }
+  constexpr const char* data() const noexcept { return view().data(); }
+  constexpr const char* c_str() const noexcept {
+    if (const auto* sv = std::get_if<std::string_view>(&storage_)) {
+      return sv->data() != nullptr ? sv->data() : "";
+    }
+    if (const auto* s = std::get_if<std::string>(&storage_)) {
+      return s->c_str();
+    }
+    return "";
+  }
+  constexpr std::size_t size() const noexcept { return view().size(); }
+  constexpr bool empty() const noexcept { return view().empty(); }
+
+  std::size_t find(std::string_view needle,
+                   std::size_t pos = 0) const noexcept {
+    return view().find(needle, pos);
+  }
+
+  std::string str() const { return std::string(view()); }
+
+  friend bool operator==(const ErrorDetail& a, const ErrorDetail& b) noexcept {
+    return a.view() == b.view();
+  }
+  friend bool operator==(const ErrorDetail& a, std::string_view b) noexcept {
+    return a.view() == b;
+  }
+  friend bool operator==(std::string_view a, const ErrorDetail& b) noexcept {
+    return a == b.view();
+  }
+
+  friend std::ostream& operator<<(std::ostream& os, const ErrorDetail& d) {
+    return os << d.view();
+  }
+
+  friend std::string operator+(const char* lhs, const ErrorDetail& rhs) {
+    std::string out(lhs != nullptr ? lhs : "");
+    out.append(rhs.view());
+    return out;
+  }
+  friend std::string operator+(const std::string& lhs, const ErrorDetail& rhs) {
+    std::string out = lhs;
+    out.append(rhs.view());
+    return out;
+  }
+  friend std::string operator+(const ErrorDetail& lhs, const char* rhs) {
+    std::string out(lhs.view());
+    if (rhs != nullptr) {
+      out.append(rhs);
+    }
+    return out;
+  }
+
+ private:
+  std::variant<std::string_view, std::string> storage_{std::string_view{}};
+};
+
 // A failure with enough context to diagnose it. `artifact` and `file` are
 // empty when the failure is not tied to one. `detail` is human-readable and
-// never contains credentials.
+// never contains credentials. Steady-state bounded-resource refusals use
+// static `ErrorDetail` storage and perform zero heap allocations.
 struct Error {
   Stage stage;
   ErrorCode code;
   Retryability retryability = Retryability::kPermanent;
   std::string artifact;  // Artifact ID, when one is known.
   std::string file;      // Artifact-relative path or source URL path.
-  std::string detail;
+  ErrorDetail detail;
 };
 
 // Every fallible library operation returns Result. Exceptions do not cross

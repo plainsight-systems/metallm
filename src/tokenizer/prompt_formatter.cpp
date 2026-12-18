@@ -1,16 +1,23 @@
+#include <xlocale.h>
+
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
-#include <map>
+#include <cstdlib>
+#include <cstring>
+#include <memory_resource>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "core/errors.hpp"
-#include "core/json.hpp"
 #include "metallm/tokenizer/tokenizer.hpp"
 #include "tokenizer/binary_format.hpp"
 #include "tokenizer/prompt_append.hpp"
@@ -23,15 +30,19 @@ namespace {
 constexpr Stage kStage = Stage::kTokenization;
 
 struct TextPiece {
-  std::string text;
+  explicit TextPiece(std::pmr::memory_resource* mr) : text(mr) {}
+  TextPiece(std::pmr::string t, bool special)
+      : text(std::move(t)), allow_special(special) {}
+  std::pmr::string text;
   bool allow_special = false;
 };
 
 struct PlannedSegment {
+  explicit PlannedSegment(std::pmr::memory_resource* mr) : pieces(mr) {}
   std::size_t message_start = PromptSegment::kSyntheticIndex;
   std::size_t message_end = PromptSegment::kSyntheticIndex;
   std::uint64_t fingerprint = 0;
-  std::vector<TextPiece> pieces;
+  std::pmr::vector<TextPiece> pieces;
 };
 
 // Zero-copy logical concatenation of committed + appended messages.
@@ -70,8 +81,9 @@ std::string_view trim_ws(std::string_view s) noexcept {
   return s;
 }
 
-std::string to_upper_ascii(std::string_view s) {
-  std::string out(s);
+std::pmr::string to_upper_ascii(std::string_view s,
+                                std::pmr::memory_resource* mr) {
+  std::pmr::string out(s.data(), s.size(), mr);
   for (char& c : out) {
     c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
   }
@@ -94,32 +106,33 @@ std::string_view role_name(MessageRole role) noexcept {
   return "user";
 }
 
-void add_piece(std::vector<TextPiece>& pieces, std::string text,
+void add_piece(std::pmr::vector<TextPiece>& pieces, std::string_view text,
                bool allow_special) {
   if (text.empty()) {
     return;
   }
   if (!pieces.empty() && pieces.back().allow_special == allow_special) {
-    pieces.back().text.append(text);
+    pieces.back().text.append(text.data(), text.size());
   } else {
-    pieces.push_back(
-        TextPiece{.text = std::move(text), .allow_special = allow_special});
+    auto* mr = pieces.get_allocator().resource();
+    std::pmr::string copy(text.data(), text.size(), mr);
+    pieces.emplace_back(std::move(copy), allow_special);
   }
 }
 
-void add_control(std::vector<TextPiece>& pieces, std::string_view token) {
-  add_piece(pieces, std::string(token), true);
+void add_control(std::pmr::vector<TextPiece>& pieces, std::string_view token) {
+  add_piece(pieces, token, true);
 }
 
-void add_ordinary(std::vector<TextPiece>& pieces, std::string_view text) {
-  add_piece(pieces, std::string(text), false);
+void add_ordinary(std::pmr::vector<TextPiece>& pieces, std::string_view text) {
+  add_piece(pieces, text, false);
 }
 
 // Emits a static template literal by isolating registered special tokens with
 // allow_special=true while keeping all adjacent ordinary text coalesced under
 // allow_special=false.
 void add_template_literal(const PreparedTokenizer::State& state,
-                          std::vector<TextPiece>& pieces,
+                          std::pmr::vector<TextPiece>& pieces,
                           std::string_view text) {
   if (text.empty()) {
     return;
@@ -157,7 +170,7 @@ void add_template_literal(const PreparedTokenizer::State& state,
 }
 
 std::uint64_t fingerprint_pieces(
-    std::uint64_t seed, const std::vector<TextPiece>& pieces) noexcept {
+    std::uint64_t seed, const std::pmr::vector<TextPiece>& pieces) noexcept {
   std::uint64_t h = seed;
   for (const auto& p : pieces) {
     hash_mix(h, p.allow_special ? 1ULL : 0ULL);
@@ -166,28 +179,611 @@ std::uint64_t fingerprint_pieces(
   return h;
 }
 
-std::string tool_to_json_string(const ToolDefinition& tool) {
-  if (!tool.raw_json.empty()) {
-    return tool.raw_json;
+// --- Scratch-backed (PMR) RFC 8259 JSON parser & compact serializer --------
+// Allocates exclusively from the caller's ScratchBudget memory_resource (zero
+// general-purpose heap allocations during tool schema and argument formatting).
+
+struct PmrJsonValue {
+  enum class Kind : std::uint8_t {
+    kNull,
+    kBool,
+    kInteger,
+    kUnsigned,
+    kDouble,
+    kString,
+    kArray,
+    kObject,
+  };
+  using Member = std::pair<std::pmr::string, PmrJsonValue>;
+
+  explicit PmrJsonValue(std::pmr::memory_resource* mr)
+      : string(mr), items(mr), members(mr) {}
+
+  Kind kind = Kind::kNull;
+  bool boolean = false;
+  std::int64_t integer = 0;
+  std::uint64_t unsigned_integer = 0;
+  double number = 0.0;
+  std::pmr::string string;
+  std::pmr::vector<PmrJsonValue> items;
+  std::pmr::vector<Member> members;
+
+  bool is_object() const noexcept { return kind == Kind::kObject; }
+  bool is_array() const noexcept { return kind == Kind::kArray; }
+  bool is_string() const noexcept { return kind == Kind::kString; }
+
+  const PmrJsonValue* find(std::string_view key) const noexcept {
+    if (kind != Kind::kObject) {
+      return nullptr;
+    }
+    for (const auto& [name, value] : members) {
+      if (name == key) {
+        return &value;
+      }
+    }
+    return nullptr;
   }
-  using internal::JsonValue;
-  std::vector<JsonValue::Member> fn_members;
-  fn_members.emplace_back("name", JsonValue::make_string(tool.name));
-  if (!tool.description.empty()) {
-    fn_members.emplace_back("description",
-                            JsonValue::make_string(tool.description));
-  }
-  if (!tool.parameters_json.empty()) {
-    auto parsed = internal::parse_json(
-        tool.parameters_json, internal::JsonLimits{}, kStage, "tool_schema");
-    if (parsed) {
-      fn_members.emplace_back("parameters", std::move(*parsed));
+
+  std::string_view as_string_view() const noexcept { return string; }
+};
+
+class PmrJsonParser {
+ public:
+  PmrJsonParser(std::string_view text, std::pmr::memory_resource* mr,
+                std::string_view file)
+      : text_(text), mr_(mr), file_(file) {}
+
+  Result<PmrJsonValue> parse() {
+    constexpr std::uint32_t kMaxDepth = 64;
+    constexpr std::uint64_t kMaxValues = 1U << 20U;
+    PmrJsonValue root(mr_);
+    std::pmr::vector<PmrJsonValue*> frames(mr_);
+    PmrJsonValue* target = &root;
+    std::uint64_t values = 0;
+
+    while (true) {
+      skip_ws();
+      if (at_end()) {
+        return error("unexpected end of input");
+      }
+      if (++values > kMaxValues) {
+        return limit("value count exceeds limit");
+      }
+      const char c = peek();
+      bool opened = false;
+      if (c == '{' || c == '[') {
+        if (frames.size() >= kMaxDepth) {
+          return limit("nesting exceeds depth limit");
+        }
+        ++pos_;
+        target->kind =
+            c == '{' ? PmrJsonValue::Kind::kObject : PmrJsonValue::Kind::kArray;
+        frames.push_back(target);
+        skip_ws();
+        const char close = c == '{' ? '}' : ']';
+        if (!at_end() && peek() == close) {
+          ++pos_;
+          frames.pop_back();
+        } else if (c == '{') {
+          auto member = open_member(*frames.back());
+          if (!member) {
+            return std::unexpected(member.error());
+          }
+          target = *member;
+          opened = true;
+        } else {
+          target = &target->items.emplace_back(mr_);
+          opened = true;
+        }
+      } else if (c == '"') {
+        if (auto ok = parse_string_into(target->string); !ok) {
+          return std::unexpected(ok.error());
+        }
+        target->kind = PmrJsonValue::Kind::kString;
+      } else if (c == 't' || c == 'f') {
+        const bool flag = (c == 't');
+        if (auto ok = parse_literal(flag ? "true" : "false"); !ok) {
+          return std::unexpected(ok.error());
+        }
+        target->kind = PmrJsonValue::Kind::kBool;
+        target->boolean = flag;
+      } else if (c == 'n') {
+        if (auto ok = parse_literal("null"); !ok) {
+          return std::unexpected(ok.error());
+        }
+        target->kind = PmrJsonValue::Kind::kNull;
+      } else {
+        if (auto ok = parse_number(*target); !ok) {
+          return std::unexpected(ok.error());
+        }
+      }
+      if (opened) {
+        continue;
+      }
+
+      bool next_value = false;
+      while (!next_value) {
+        skip_ws();
+        if (frames.empty()) {
+          if (!at_end()) {
+            return error("trailing characters");
+          }
+          return root;
+        }
+        if (at_end()) {
+          return error("unexpected end of input");
+        }
+        PmrJsonValue* container = frames.back();
+        const bool object = container->is_object();
+        const char d = peek();
+        if (d == ',') {
+          ++pos_;
+          if (object) {
+            auto member = open_member(*container);
+            if (!member) {
+              return std::unexpected(member.error());
+            }
+            target = *member;
+          } else {
+            target = &container->items.emplace_back(mr_);
+          }
+          next_value = true;
+        } else if (d == (object ? '}' : ']')) {
+          ++pos_;
+          frames.pop_back();
+        } else {
+          return error(object ? "expected ',' or '}'" : "expected ',' or ']'");
+        }
+      }
     }
   }
-  JsonValue obj = JsonValue::make_object(
-      {{"type", JsonValue::make_string("function")},
-       {"function", JsonValue::make_object(std::move(fn_members))}});
-  return internal::write_json(obj);
+
+ private:
+  std::unexpected<Error> error(std::string detail) const {
+    return internal::fail(
+        kStage, ErrorCode::kMalformed,
+        "JSON " + std::move(detail) + " at byte " + std::to_string(pos_),
+        std::string(file_));
+  }
+  std::unexpected<Error> limit(std::string detail) const {
+    return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                          "JSON " + std::move(detail), std::string(file_));
+  }
+
+  void skip_ws() noexcept {
+    while (pos_ < text_.size()) {
+      const char c = text_[pos_];
+      if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+        return;
+      }
+      ++pos_;
+    }
+  }
+  bool at_end() const noexcept { return pos_ >= text_.size(); }
+  char peek() const noexcept { return text_[pos_]; }
+
+  Result<void> parse_literal(std::string_view word) {
+    if (text_.substr(pos_, word.size()) != word) {
+      return error("invalid literal");
+    }
+    pos_ += word.size();
+    return {};
+  }
+
+  Result<std::uint32_t> parse_hex4() {
+    if (text_.size() - pos_ < 4) {
+      return error("truncated \\u escape");
+    }
+    std::uint32_t value = 0;
+    for (int i = 0; i < 4; ++i) {
+      const char c = text_[pos_++];
+      value <<= 4U;
+      if (c >= '0' && c <= '9') {
+        value |= static_cast<std::uint32_t>(c - '0');
+      } else if (c >= 'a' && c <= 'f') {
+        value |= static_cast<std::uint32_t>(c - 'a' + 10);
+      } else if (c >= 'A' && c <= 'F') {
+        value |= static_cast<std::uint32_t>(c - 'A' + 10);
+      } else {
+        return error("invalid \\u escape");
+      }
+    }
+    return value;
+  }
+
+  Result<void> append_utf8(std::pmr::string& out, std::uint32_t cp) {
+    if (cp < 0x80) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+      out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+      out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+      out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+      return error("code point out of range");
+    }
+    return {};
+  }
+
+  static std::size_t utf8_sequence(std::string_view text,
+                                   std::size_t p) noexcept {
+    const auto byte = [&](std::size_t i) {
+      return static_cast<unsigned char>(text[i]);
+    };
+    const unsigned char lead = byte(p);
+    std::size_t length = 0;
+    std::uint32_t min = 0;
+    std::uint32_t cp = 0;
+    if (lead >= 0xC2 && lead <= 0xDF) {
+      length = 2;
+      min = 0x80;
+      cp = lead & 0x1FU;
+    } else if (lead >= 0xE0 && lead <= 0xEF) {
+      length = 3;
+      min = 0x800;
+      cp = lead & 0x0FU;
+    } else if (lead >= 0xF0 && lead <= 0xF4) {
+      length = 4;
+      min = 0x10000;
+      cp = lead & 0x07U;
+    } else {
+      return 0;
+    }
+    if (text.size() - p < length) {
+      return 0;
+    }
+    for (std::size_t i = 1; i < length; ++i) {
+      const unsigned char next = byte(p + i);
+      if ((next & 0xC0U) != 0x80U) {
+        return 0;
+      }
+      cp = (cp << 6U) | (next & 0x3FU);
+    }
+    if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+      return 0;
+    }
+    return length;
+  }
+
+  Result<void> parse_string_into(std::pmr::string& out) {
+    if (at_end() || peek() != '"') {
+      return error("expected string");
+    }
+    ++pos_;
+    out.clear();
+    while (true) {
+      if (at_end()) {
+        return error("unterminated string");
+      }
+      const auto c = static_cast<unsigned char>(text_[pos_]);
+      if (c == '"') {
+        ++pos_;
+        return {};
+      }
+      if (c < 0x20) {
+        return error("control character in string");
+      }
+      if (c == '\\') {
+        ++pos_;
+        if (at_end()) {
+          return error("unterminated escape");
+        }
+        const char e = text_[pos_++];
+        switch (e) {
+          case '"':
+            out.push_back('"');
+            break;
+          case '\\':
+            out.push_back('\\');
+            break;
+          case '/':
+            out.push_back('/');
+            break;
+          case 'b':
+            out.push_back('\b');
+            break;
+          case 'f':
+            out.push_back('\f');
+            break;
+          case 'n':
+            out.push_back('\n');
+            break;
+          case 'r':
+            out.push_back('\r');
+            break;
+          case 't':
+            out.push_back('\t');
+            break;
+          case 'u': {
+            auto high = parse_hex4();
+            if (!high) {
+              return std::unexpected(high.error());
+            }
+            std::uint32_t cp = *high;
+            if (cp >= 0xDC00 && cp <= 0xDFFF) {
+              return error("unpaired low surrogate");
+            }
+            if (cp >= 0xD800 && cp <= 0xDBFF) {
+              if (text_.substr(pos_, 2) != "\\u") {
+                return error("unpaired high surrogate");
+              }
+              pos_ += 2;
+              auto low = parse_hex4();
+              if (!low) {
+                return std::unexpected(low.error());
+              }
+              if (*low < 0xDC00 || *low > 0xDFFF) {
+                return error("invalid low surrogate");
+              }
+              cp = 0x10000 + ((cp - 0xD800) << 10U) + (*low - 0xDC00);
+            }
+            if (auto appended = append_utf8(out, cp); !appended) {
+              return std::unexpected(appended.error());
+            }
+            break;
+          }
+          default:
+            return error("invalid escape");
+        }
+        continue;
+      }
+      if (c < 0x80) {
+        out.push_back(static_cast<char>(c));
+        ++pos_;
+        continue;
+      }
+      const std::size_t length = utf8_sequence(text_, pos_);
+      if (length == 0) {
+        return error("invalid UTF-8");
+      }
+      out.append(text_.data() + pos_, length);
+      pos_ += length;
+    }
+  }
+
+  Result<void> parse_number(PmrJsonValue& target) {
+    const std::size_t start = pos_;
+    const auto digit = [&] {
+      return !at_end() && peek() >= '0' && peek() <= '9';
+    };
+    bool negative = false;
+    if (!at_end() && peek() == '-') {
+      negative = true;
+      ++pos_;
+    }
+    if (!digit()) {
+      return error("invalid number");
+    }
+    if (peek() == '0') {
+      ++pos_;
+      if (digit()) {
+        return error("leading zero in number");
+      }
+    } else {
+      while (digit()) {
+        ++pos_;
+      }
+    }
+    bool integral = true;
+    if (!at_end() && peek() == '.') {
+      integral = false;
+      ++pos_;
+      if (!digit()) {
+        return error("invalid fraction");
+      }
+      while (digit()) {
+        ++pos_;
+      }
+    }
+    if (!at_end() && (peek() == 'e' || peek() == 'E')) {
+      integral = false;
+      ++pos_;
+      if (!at_end() && (peek() == '+' || peek() == '-')) {
+        ++pos_;
+      }
+      if (!digit()) {
+        return error("invalid exponent");
+      }
+      while (digit()) {
+        ++pos_;
+      }
+    }
+    const char* first = text_.data() + start;
+    const char* last = text_.data() + pos_;
+    if (integral) {
+      if (negative) {
+        std::int64_t value = 0;
+        const auto [ptr, ec] = std::from_chars(first, last, value);
+        if (ec == std::errc() && ptr == last) {
+          target.kind = PmrJsonValue::Kind::kInteger;
+          target.integer = value;
+          return {};
+        }
+      } else {
+        std::uint64_t value = 0;
+        const auto [ptr, ec] = std::from_chars(first, last, value);
+        if (ec == std::errc() && ptr == last) {
+          target.kind = PmrJsonValue::Kind::kUnsigned;
+          target.unsigned_integer = value;
+          return {};
+        }
+      }
+    }
+    // macOS xlocale(3): passing nullptr to strtod_l uses the built-in static
+    // C locale with zero heap allocation.
+    const std::size_t len = static_cast<std::size_t>(last - first);
+    char stack_buf[128];
+    std::pmr::string scratch_buf(mr_);
+    const char* cstr = nullptr;
+    if (len < sizeof(stack_buf)) {
+      std::memcpy(stack_buf, first, len);
+      stack_buf[len] = '\0';
+      cstr = stack_buf;
+    } else {
+      scratch_buf.assign(first, len);
+      cstr = scratch_buf.c_str();
+    }
+    char* end = nullptr;
+    const double value = strtod_l(cstr, &end, nullptr);
+    if (end != cstr + len || !std::isfinite(value)) {
+      return error("number out of range");
+    }
+    target.kind = PmrJsonValue::Kind::kDouble;
+    target.number = value;
+    return {};
+  }
+
+  Result<PmrJsonValue*> open_member(PmrJsonValue& obj) {
+    skip_ws();
+    std::pmr::string key(mr_);
+    if (auto ok = parse_string_into(key); !ok) {
+      return std::unexpected(ok.error());
+    }
+    for (const auto& [existing, _] : obj.members) {
+      if (existing == key) {
+        return error("duplicate object key");
+      }
+    }
+    skip_ws();
+    if (at_end() || peek() != ':') {
+      return error("expected ':'");
+    }
+    ++pos_;
+    auto& member = obj.members.emplace_back(std::move(key), PmrJsonValue(mr_));
+    return &member.second;
+  }
+
+  std::string_view text_;
+  std::pmr::memory_resource* mr_;
+  std::string_view file_;
+  std::size_t pos_ = 0;
+};
+
+Result<PmrJsonValue> parse_pmr_json(std::string_view text,
+                                    std::pmr::memory_resource* mr,
+                                    std::string_view file) {
+  return PmrJsonParser(text, mr, file).parse();
+}
+
+void write_pmr_json_string(std::pmr::string& out, std::string_view text) {
+  out.push_back('"');
+  for (const char c : text) {
+    const auto u = static_cast<unsigned char>(c);
+    if (c == '"' || c == '\\') {
+      out.push_back('\\');
+      out.push_back(c);
+    } else if (u < 0x20) {
+      static constexpr char kDigits[] = "0123456789abcdef";
+      out.append("\\u00", 4);
+      out.push_back(kDigits[u >> 4U]);
+      out.push_back(kDigits[u & 0x0FU]);
+    } else {
+      out.push_back(c);
+    }
+  }
+  out.push_back('"');
+}
+
+void write_pmr_json_value(std::pmr::string& out, const PmrJsonValue& value) {
+  switch (value.kind) {
+    case PmrJsonValue::Kind::kNull:
+      out.append("null", 4);
+      break;
+    case PmrJsonValue::Kind::kBool:
+      if (value.boolean) {
+        out.append("true", 4);
+      } else {
+        out.append("false", 5);
+      }
+      break;
+    case PmrJsonValue::Kind::kInteger: {
+      char buf[32];
+      const auto [ptr, ec] =
+          std::to_chars(buf, buf + sizeof(buf), value.integer);
+      if (ec == std::errc()) {
+        out.append(buf, static_cast<std::size_t>(ptr - buf));
+      }
+      break;
+    }
+    case PmrJsonValue::Kind::kUnsigned: {
+      char buf[32];
+      const auto [ptr, ec] =
+          std::to_chars(buf, buf + sizeof(buf), value.unsigned_integer);
+      if (ec == std::errc()) {
+        out.append(buf, static_cast<std::size_t>(ptr - buf));
+      }
+      break;
+    }
+    case PmrJsonValue::Kind::kDouble: {
+      char buf[64];
+      const auto [ptr, ec] =
+          std::to_chars(buf, buf + sizeof(buf), value.number);
+      if (ec == std::errc()) {
+        out.append(buf, static_cast<std::size_t>(ptr - buf));
+      }
+      break;
+    }
+    case PmrJsonValue::Kind::kString:
+      write_pmr_json_string(out, value.string);
+      break;
+    case PmrJsonValue::Kind::kArray: {
+      out.push_back('[');
+      for (std::size_t k = 0; k < value.items.size(); ++k) {
+        if (k > 0) {
+          out.push_back(',');
+        }
+        write_pmr_json_value(out, value.items[k]);
+      }
+      out.push_back(']');
+      break;
+    }
+    case PmrJsonValue::Kind::kObject: {
+      out.push_back('{');
+      for (std::size_t k = 0; k < value.members.size(); ++k) {
+        if (k > 0) {
+          out.push_back(',');
+        }
+        write_pmr_json_string(out, value.members[k].first);
+        out.push_back(':');
+        write_pmr_json_value(out, value.members[k].second);
+      }
+      out.push_back('}');
+      break;
+    }
+  }
+}
+
+void append_tool_json(std::pmr::vector<TextPiece>& pieces,
+                      const ToolDefinition& tool,
+                      std::pmr::memory_resource* mr) {
+  if (!tool.raw_json.empty()) {
+    add_ordinary(pieces, tool.raw_json);
+    return;
+  }
+  std::pmr::string out(mr);
+  out.reserve(tool.name.size() + tool.description.size() +
+              tool.parameters_json.size() + 64);
+  out.append("{\"type\":\"function\",\"function\":{\"name\":");
+  write_pmr_json_string(out, tool.name);
+  if (!tool.description.empty()) {
+    out.append(",\"description\":");
+    write_pmr_json_string(out, tool.description);
+  }
+  if (!tool.parameters_json.empty()) {
+    if (auto parsed = parse_pmr_json(tool.parameters_json, mr, "tool_schema")) {
+      out.append(",\"parameters\":");
+      write_pmr_json_value(out, *parsed);
+    }
+  }
+  out.append("}}");
+  add_ordinary(pieces, out);
 }
 
 bool is_qwen3_tool_response_user(const PromptMessage& msg) noexcept {
@@ -198,12 +794,13 @@ bool is_qwen3_tool_response_user(const PromptMessage& msg) noexcept {
 
 // --- Qwen3 ChatML Formatter ------------------------------------------------
 
-Result<std::vector<PlannedSegment>> plan_qwen3_range(
-    const MessageView& messages, std::size_t from_msg, bool emit_head,
-    const PromptOptions& options, bool default_thinking) {
+Result<void> plan_qwen3_range(const MessageView& messages, std::size_t from_msg,
+                              bool emit_head, const PromptOptions& options,
+                              bool default_thinking,
+                              std::pmr::memory_resource* mr,
+                              std::pmr::vector<PlannedSegment>& segs) {
   const bool enable_thinking =
       options.enable_thinking.value_or(default_thinking);
-  std::vector<PlannedSegment> segs;
 
   const bool first_is_system =
       !messages.empty() && (messages[0].role == MessageRole::kSystem ||
@@ -211,7 +808,7 @@ Result<std::vector<PlannedSegment>> plan_qwen3_range(
   std::size_t start_idx = from_msg;
 
   if (emit_head && (!options.tools.empty() || first_is_system)) {
-    PlannedSegment sys;
+    PlannedSegment sys(mr);
     sys.message_start = first_is_system ? 0 : PromptSegment::kSyntheticIndex;
     sys.message_end = first_is_system ? 1 : PromptSegment::kSyntheticIndex;
     add_control(sys.pieces, "<|im_start|>");
@@ -231,7 +828,7 @@ Result<std::vector<PlannedSegment>> plan_qwen3_range(
           "<tools></tools> XML tags:\n<tools>");
       for (const auto& t : options.tools) {
         add_ordinary(sys.pieces, "\n");
-        add_ordinary(sys.pieces, tool_to_json_string(t));
+        append_tool_json(sys.pieces, t, mr);
       }
       add_ordinary(
           sys.pieces,
@@ -277,7 +874,7 @@ Result<std::vector<PlannedSegment>> plan_qwen3_range(
     const auto& msg = messages[i];
     if (msg.role == MessageRole::kTool) {
       const std::size_t group_start = i;
-      PlannedSegment seg;
+      PlannedSegment seg(mr);
       add_control(seg.pieces, "<|im_start|>");
       add_ordinary(seg.pieces, "user");
       while (i < messages.size() && messages[i].role == MessageRole::kTool) {
@@ -298,7 +895,7 @@ Result<std::vector<PlannedSegment>> plan_qwen3_range(
       continue;
     }
 
-    PlannedSegment seg;
+    PlannedSegment seg(mr);
     seg.message_start = i;
     seg.message_end = i + 1;
     if (msg.role == MessageRole::kUser || msg.role == MessageRole::kSystem ||
@@ -313,19 +910,18 @@ Result<std::vector<PlannedSegment>> plan_qwen3_range(
       add_control(seg.pieces, "<|im_end|>");
       add_ordinary(seg.pieces, "\n");
     } else if (msg.role == MessageRole::kAssistant) {
-      std::string reasoning;
-      std::string content = msg.content;
+      std::string_view reasoning;
+      std::string_view content = msg.content;
       if (msg.reasoning_content && !msg.reasoning_content->empty()) {
-        reasoning = std::string(trim_ws(*msg.reasoning_content));
+        reasoning = trim_ws(*msg.reasoning_content);
       } else if (const std::size_t close = content.find("</think>");
-                 close != std::string::npos) {
-        std::string_view before(content.data(), close);
+                 close != std::string_view::npos) {
+        const std::string_view before = content.substr(0, close);
         if (const std::size_t open = before.find("<think>");
             open != std::string_view::npos) {
-          reasoning = std::string(trim_ws(before.substr(open + 7)));
+          reasoning = trim_ws(before.substr(open + 7));
         }
-        content =
-            std::string(trim_ws(std::string_view(content).substr(close + 8)));
+        content = trim_ws(content.substr(close + 8));
       }
       const bool keep_thinking =
           static_cast<std::int64_t>(i) > last_query_index ||
@@ -339,7 +935,7 @@ Result<std::vector<PlannedSegment>> plan_qwen3_range(
         add_ordinary(seg.pieces, "\n");
         add_control(seg.pieces, "</think>");
         add_ordinary(seg.pieces, "\n\n");
-        content = std::string(trim_ws(content));
+        content = trim_ws(content);
       }
       add_ordinary(seg.pieces, content);
       for (std::size_t tc_i = 0; tc_i < msg.tool_calls.size(); ++tc_i) {
@@ -349,14 +945,14 @@ Result<std::vector<PlannedSegment>> plan_qwen3_range(
         }
         add_control(seg.pieces, "<tool_call>");
         add_ordinary(seg.pieces, "\n");
-        std::string json_call = "{\"name\": ";
-        json_call.append(
-            internal::write_json(internal::JsonValue::make_string(tc.name)));
-        json_call.append(", \"arguments\": ");
-        json_call.append(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
-        json_call.push_back('}');
-        add_ordinary(seg.pieces, json_call);
-        add_ordinary(seg.pieces, "\n");
+        add_ordinary(seg.pieces, "{\"name\": ");
+        std::pmr::string escaped_name(mr);
+        write_pmr_json_string(escaped_name, tc.name);
+        add_ordinary(seg.pieces, escaped_name);
+        add_ordinary(seg.pieces, ", \"arguments\": ");
+        add_ordinary(seg.pieces,
+                     tc.arguments_json.empty() ? "{}" : tc.arguments_json);
+        add_ordinary(seg.pieces, "}\n");
         add_control(seg.pieces, "</tool_call>");
       }
       add_control(seg.pieces, "<|im_end|>");
@@ -368,7 +964,7 @@ Result<std::vector<PlannedSegment>> plan_qwen3_range(
   }
 
   if (options.add_generation_prompt) {
-    PlannedSegment gen;
+    PlannedSegment gen(mr);
     gen.message_start = PromptSegment::kSyntheticIndex;
     gen.message_end = PromptSegment::kSyntheticIndex;
     add_control(gen.pieces, "<|im_start|>");
@@ -382,7 +978,7 @@ Result<std::vector<PlannedSegment>> plan_qwen3_range(
     gen.fingerprint = fingerprint_pieces(0x51330004ULL, gen.pieces);
     segs.push_back(std::move(gen));
   }
-  return segs;
+  return {};
 }
 
 // --- Qwen4 Protocol Formatter (native encoding_qwen4.py + compat Jinja) ----
@@ -427,7 +1023,7 @@ std::string_view qwen4_effort_label(ReasoningEffort effort) noexcept {
   return "high";
 }
 
-Result<void> append_qwen4_message_pieces(std::vector<TextPiece>& pieces,
+Result<void> append_qwen4_message_pieces(std::pmr::vector<TextPiece>& pieces,
                                          const PromptMessage& m,
                                          bool strip_reasoning,
                                          ReasoningEffort effort,
@@ -440,7 +1036,9 @@ Result<void> append_qwen4_message_pieces(std::vector<TextPiece>& pieces,
       add_ordinary(pieces, rname);
       add_ordinary(pieces, "\n");
     } else {
-      add_piece(pieces, "<|im_start|>" + std::string(rname) + "\n", true);
+      add_piece(pieces, "<|im_start|>", true);
+      add_piece(pieces, rname, true);
+      add_piece(pieces, "\n", true);
     }
   };
   auto emit_end = [&]() {
@@ -493,30 +1091,34 @@ Result<void> append_qwen4_message_pieces(std::vector<TextPiece>& pieces,
       } else {
         add_piece(pieces, "<tool_call>\n", true);
       }
-      std::string body = "<function=" + tc.name + ">\n";
+      add_ordinary(pieces, "<function=");
+      add_ordinary(pieces, tc.name);
+      add_ordinary(pieces, ">\n");
       if (!tc.arguments_json.empty()) {
+        auto* mr = pieces.get_allocator().resource();
         auto parsed =
-            internal::parse_json(tc.arguments_json, internal::JsonLimits{},
-                                 kStage, "tool_call.arguments");
+            parse_pmr_json(tc.arguments_json, mr, "tool_call.arguments");
         if (!parsed || !parsed->is_object()) {
           return internal::fail(
               kStage, ErrorCode::kInvalidArgument,
               "Qwen4 tool_call arguments must be a valid JSON object");
         }
+        std::pmr::string serialized(mr);
         for (const auto& [k, v] : parsed->members) {
-          body.append("<parameter=");
-          body.append(k);
-          body.append(">\n");
+          add_ordinary(pieces, "<parameter=");
+          add_ordinary(pieces, k);
+          add_ordinary(pieces, ">\n");
           if (v.is_string()) {
-            body.append(*v.as_string());
+            add_ordinary(pieces, v.as_string_view());
           } else {
-            body.append(internal::write_json(v));
+            serialized.clear();
+            write_pmr_json_value(serialized, v);
+            add_ordinary(pieces, serialized);
           }
-          body.append("\n</parameter>\n");
+          add_ordinary(pieces, "\n</parameter>\n");
         }
       }
-      body.append("</function>\n");
-      add_ordinary(pieces, body);
+      add_ordinary(pieces, "</function>\n");
       add_control(pieces, "</tool_call>");
     }
     emit_end();
@@ -525,9 +1127,10 @@ Result<void> append_qwen4_message_pieces(std::vector<TextPiece>& pieces,
   return {};
 }
 
-Result<std::vector<PlannedSegment>> plan_qwen4_range(
-    const MessageView& messages, std::size_t from_msg, bool emit_head,
-    const PromptOptions& options, bool flat_boundary) {
+Result<void> plan_qwen4_range(const MessageView& messages, std::size_t from_msg,
+                              bool emit_head, const PromptOptions& options,
+                              bool flat_boundary, std::pmr::memory_resource* mr,
+                              std::pmr::vector<PlannedSegment>& segs) {
   auto effort =
       normalize_qwen4_effort(options.enable_thinking, options.reasoning_effort);
   if (!effort) {
@@ -535,22 +1138,19 @@ Result<std::vector<PlannedSegment>> plan_qwen4_range(
   }
   const bool preserve_thinking = options.preserve_thinking.value_or(true);
 
-  std::vector<PlannedSegment> segs;
   segs.reserve((messages.size() - from_msg) + 2);
 
   if (emit_head) {
-    PlannedSegment sys;
-    const std::string effort_line = "Reasoning effort is set to " +
-                                    std::string(qwen4_effort_label(*effort)) +
-                                    ".";
+    PlannedSegment sys(mr);
     if (flat_boundary) {
       add_control(sys.pieces, "<|im_start|>");
       add_ordinary(sys.pieces, "system\n");
-      add_ordinary(sys.pieces, effort_line);
     } else {
       add_piece(sys.pieces, "<|im_start|>system\n", true);
-      add_ordinary(sys.pieces, effort_line);
     }
+    add_ordinary(sys.pieces, "Reasoning effort is set to ");
+    add_ordinary(sys.pieces, qwen4_effort_label(*effort));
+    add_ordinary(sys.pieces, ".");
     if (!options.tools.empty()) {
       if (flat_boundary) {
         add_ordinary(
@@ -559,7 +1159,7 @@ Result<std::vector<PlannedSegment>> plan_qwen4_range(
             "the user query.\n\nYou are provided with function signatures "
             "within <tools></tools> XML tags:\n<tools>\n");
         for (const auto& t : options.tools) {
-          add_ordinary(sys.pieces, tool_to_json_string(t));
+          append_tool_json(sys.pieces, t, mr);
           add_ordinary(sys.pieces, "\n");
         }
         add_ordinary(
@@ -581,7 +1181,7 @@ Result<std::vector<PlannedSegment>> plan_qwen4_range(
             "<tools></tools> XML tags:\n<tools>\n",
             true);
         for (const auto& t : options.tools) {
-          add_ordinary(sys.pieces, tool_to_json_string(t));
+          append_tool_json(sys.pieces, t, mr);
           add_piece(sys.pieces, "\n", true);
         }
         add_piece(
@@ -618,10 +1218,22 @@ Result<std::vector<PlannedSegment>> plan_qwen4_range(
     }
   }
 
-  // If the suffix begins with a tool message, inspect the nearest preceding
-  // assistant message's tool_call IDs (without touching any earlier content)
-  // so tool-result runs can be ordered identically to a full encode.
-  std::map<std::string, std::size_t> call_pos;
+  // Flat scratch-backed lookup for the nearest preceding assistant message's
+  // tool_call IDs (zero map node or string allocations).
+  std::pmr::vector<std::pair<std::string_view, std::size_t>> call_pos(mr);
+  auto find_call_pos = [&](std::string_view id) -> std::optional<std::size_t> {
+    for (const auto& [k, v] : call_pos) {
+      if (k == id) return v;
+    }
+    return std::nullopt;
+  };
+  auto put_call_pos = [&](std::string_view id, std::size_t pos) {
+    for (const auto& [k, v] : call_pos) {
+      if (k == id) return;
+    }
+    call_pos.emplace_back(id, pos);
+  };
+
   if (from_msg < messages.size() &&
       messages[from_msg].role == MessageRole::kTool) {
     for (std::size_t r = from_msg; r > 0; --r) {
@@ -629,7 +1241,7 @@ Result<std::vector<PlannedSegment>> plan_qwen4_range(
         const auto& tcs = messages[r - 1].tool_calls;
         for (std::size_t k = 0; k < tcs.size(); ++k) {
           if (!tcs[k].id.empty()) {
-            call_pos.emplace(tcs[k].id, k);
+            put_call_pos(tcs[k].id, k);
           }
         }
         break;
@@ -644,10 +1256,10 @@ Result<std::vector<PlannedSegment>> plan_qwen4_range(
       call_pos.clear();
       for (std::size_t k = 0; k < m.tool_calls.size(); ++k) {
         if (!m.tool_calls[k].id.empty()) {
-          call_pos.emplace(m.tool_calls[k].id, k);
+          put_call_pos(m.tool_calls[k].id, k);
         }
       }
-      PlannedSegment seg;
+      PlannedSegment seg(mr);
       seg.message_start = i;
       seg.message_end = i + 1;
       const bool strip_reasoning = !preserve_thinking && last_user_idx >= 0 &&
@@ -666,11 +1278,11 @@ Result<std::vector<PlannedSegment>> plan_qwen4_range(
     if (m.role == MessageRole::kTool) {
       const std::size_t run_start = i;
       bool all_resolved = true;
-      std::vector<std::size_t> order;
+      std::pmr::vector<std::size_t> order(mr);
       while (i < messages.size() && messages[i].role == MessageRole::kTool) {
         order.push_back(i);
         const auto& tid = messages[i].tool_call_id;
-        if (!tid.has_value() || !call_pos.contains(*tid)) {
+        if (!tid.has_value() || !find_call_pos(*tid).has_value()) {
           all_resolved = false;
         }
         ++i;
@@ -678,13 +1290,13 @@ Result<std::vector<PlannedSegment>> plan_qwen4_range(
       if (all_resolved && order.size() > 1) {
         std::stable_sort(order.begin(), order.end(),
                          [&](std::size_t a, std::size_t b) {
-                           return call_pos[*messages[a].tool_call_id] <
-                                  call_pos[*messages[b].tool_call_id];
+                           return *find_call_pos(*messages[a].tool_call_id) <
+                                  *find_call_pos(*messages[b].tool_call_id);
                          });
       }
       // Emit the tool run as one segment [run_start, i) so segment boundaries
       // remain strictly monotonic with respect to input message indices.
-      PlannedSegment seg;
+      PlannedSegment seg(mr);
       seg.message_start = run_start;
       seg.message_end = i;
       for (const std::size_t idx : order) {
@@ -700,7 +1312,7 @@ Result<std::vector<PlannedSegment>> plan_qwen4_range(
       continue;
     }
 
-    PlannedSegment seg;
+    PlannedSegment seg(mr);
     seg.message_start = i;
     seg.message_end = i + 1;
     if (auto ok = append_qwen4_message_pieces(
@@ -714,7 +1326,7 @@ Result<std::vector<PlannedSegment>> plan_qwen4_range(
   }
 
   if (options.add_generation_prompt) {
-    PlannedSegment gen;
+    PlannedSegment gen(mr);
     if (flat_boundary) {
       add_control(gen.pieces, "<|im_start|>");
       add_ordinary(gen.pieces, "assistant\n");
@@ -728,13 +1340,18 @@ Result<std::vector<PlannedSegment>> plan_qwen4_range(
     gen.fingerprint = fingerprint_pieces(0x51340002ULL, gen.pieces);
     segs.push_back(std::move(gen));
   }
-  return segs;
+  return {};
 }
 
 // --- Gemma 4 Turn Formatter (chat_template.jinja) --------------------------
 
-std::string gemma4_strip_thinking(std::string_view text) {
-  std::string out;
+std::string_view gemma4_strip_thinking_into(std::string_view text,
+                                            std::pmr::string& scratch_out) {
+  if (text.find("<|channel>") == std::string_view::npos &&
+      text.find("<channel|>") == std::string_view::npos) {
+    return trim_ws(text);
+  }
+  scratch_out.clear();
   std::size_t pos = 0;
   while (pos < text.size()) {
     const std::size_t close = text.find("<channel|>", pos);
@@ -743,27 +1360,28 @@ std::string gemma4_strip_thinking(std::string_view text) {
                                       : text.substr(pos, close - pos);
     if (const std::size_t open = part.find("<|channel>");
         open != std::string_view::npos) {
-      out.append(part.substr(0, open));
+      scratch_out.append(part.substr(0, open));
     } else {
-      out.append(part);
+      scratch_out.append(part);
     }
     if (close == std::string_view::npos) {
       break;
     }
     pos = close + 10;
   }
-  return std::string(trim_ws(out));
+  return trim_ws(scratch_out);
 }
 
-void gemma4_emit_quoted_string(std::vector<TextPiece>& pieces,
+void gemma4_emit_quoted_string(std::pmr::vector<TextPiece>& pieces,
                                std::string_view s) {
   add_control(pieces, "<|\"|>");
   add_ordinary(pieces, s);
   add_control(pieces, "<|\"|>");
 }
 
-std::vector<std::size_t> sorted_member_indices(const internal::JsonValue& obj) {
-  std::vector<std::size_t> indices(obj.members.size());
+std::pmr::vector<std::size_t> sorted_member_indices(
+    const PmrJsonValue& obj, std::pmr::memory_resource* mr) {
+  std::pmr::vector<std::size_t> indices(obj.members.size(), mr);
   for (std::size_t k = 0; k < indices.size(); ++k) {
     indices[k] = k;
   }
@@ -773,22 +1391,22 @@ std::vector<std::size_t> sorted_member_indices(const internal::JsonValue& obj) {
   return indices;
 }
 
-void gemma4_format_argument(std::vector<TextPiece>& pieces,
-                            const internal::JsonValue& val, bool escape_keys) {
-  using internal::JsonValue;
+void gemma4_format_argument(std::pmr::vector<TextPiece>& pieces,
+                            const PmrJsonValue& val, bool escape_keys) {
+  auto* mr = pieces.get_allocator().resource();
   switch (val.kind) {
-    case JsonValue::Kind::kNull:
+    case PmrJsonValue::Kind::kNull:
       add_ordinary(pieces, "null");
       return;
-    case JsonValue::Kind::kBool:
+    case PmrJsonValue::Kind::kBool:
       add_ordinary(pieces, val.boolean ? "true" : "false");
       return;
-    case JsonValue::Kind::kString:
+    case PmrJsonValue::Kind::kString:
       gemma4_emit_quoted_string(pieces, val.string);
       return;
-    case JsonValue::Kind::kObject: {
+    case PmrJsonValue::Kind::kObject: {
       add_ordinary(pieces, "{");
-      const auto sorted = sorted_member_indices(val);
+      const auto sorted = sorted_member_indices(val, mr);
       for (std::size_t k = 0; k < sorted.size(); ++k) {
         const auto& m = val.members[sorted[k]];
         if (k > 0) {
@@ -805,7 +1423,7 @@ void gemma4_format_argument(std::vector<TextPiece>& pieces,
       add_ordinary(pieces, "}");
       return;
     }
-    case JsonValue::Kind::kArray: {
+    case PmrJsonValue::Kind::kArray: {
       add_ordinary(pieces, "[");
       for (std::size_t k = 0; k < val.items.size(); ++k) {
         if (k > 0) {
@@ -816,46 +1434,50 @@ void gemma4_format_argument(std::vector<TextPiece>& pieces,
       add_ordinary(pieces, "]");
       return;
     }
-    case JsonValue::Kind::kInteger:
-    case JsonValue::Kind::kUnsigned:
-    case JsonValue::Kind::kDouble:
-      add_ordinary(pieces, internal::write_json(val));
+    case PmrJsonValue::Kind::kInteger:
+    case PmrJsonValue::Kind::kUnsigned:
+    case PmrJsonValue::Kind::kDouble: {
+      std::pmr::string num(mr);
+      write_pmr_json_value(num, val);
+      add_ordinary(pieces, num);
       return;
+    }
   }
 }
 
-bool json_is_truthy(const internal::JsonValue* v) noexcept {
+bool json_is_truthy(const PmrJsonValue* v) noexcept {
   if (v == nullptr) {
     return false;
   }
   switch (v->kind) {
-    case internal::JsonValue::Kind::kNull:
+    case PmrJsonValue::Kind::kNull:
       return false;
-    case internal::JsonValue::Kind::kBool:
+    case PmrJsonValue::Kind::kBool:
       return v->boolean;
-    case internal::JsonValue::Kind::kString:
+    case PmrJsonValue::Kind::kString:
       return !v->string.empty();
-    case internal::JsonValue::Kind::kArray:
+    case PmrJsonValue::Kind::kArray:
       return !v->items.empty();
-    case internal::JsonValue::Kind::kObject:
+    case PmrJsonValue::Kind::kObject:
       return !v->members.empty();
-    case internal::JsonValue::Kind::kInteger:
+    case PmrJsonValue::Kind::kInteger:
       return v->integer != 0;
-    case internal::JsonValue::Kind::kUnsigned:
+    case PmrJsonValue::Kind::kUnsigned:
       return v->unsigned_integer != 0;
-    case internal::JsonValue::Kind::kDouble:
+    case PmrJsonValue::Kind::kDouble:
       return v->number != 0.0;
   }
   return false;
 }
 
-void gemma4_format_parameters(std::vector<TextPiece>& pieces,
-                              const internal::JsonValue& properties,
+void gemma4_format_parameters(std::pmr::vector<TextPiece>& pieces,
+                              const PmrJsonValue& properties,
                               bool filter_keys) {
   if (!properties.is_object()) {
     return;
   }
-  const auto sorted = sorted_member_indices(properties);
+  auto* mr = pieces.get_allocator().resource();
+  const auto sorted = sorted_member_indices(properties, mr);
   auto is_standard_key = [](std::string_view k) noexcept {
     return k == "description" || k == "type" || k == "properties" ||
            k == "required" || k == "nullable";
@@ -863,8 +1485,8 @@ void gemma4_format_parameters(std::vector<TextPiece>& pieces,
 
   bool found_first = false;
   for (const std::size_t idx : sorted) {
-    const std::string& key = properties.members[idx].first;
-    const internal::JsonValue& val = properties.members[idx].second;
+    const std::string_view key = properties.members[idx].first;
+    const PmrJsonValue& val = properties.members[idx].second;
     if (filter_keys && is_standard_key(key)) {
       continue;
     }
@@ -886,13 +1508,14 @@ void gemma4_format_parameters(std::vector<TextPiece>& pieces,
     const auto* desc = val.is_object() ? val.find("description") : nullptr;
     if (json_is_truthy(desc) && desc->is_string()) {
       add_ordinary(pieces, "description:");
-      gemma4_emit_quoted_string(pieces, *desc->as_string());
+      gemma4_emit_quoted_string(pieces, desc->as_string_view());
       add_comma = true;
     }
     const auto* type_v = val.is_object() ? val.find("type") : nullptr;
-    const std::string type_upper = (type_v != nullptr && type_v->is_string())
-                                       ? to_upper_ascii(*type_v->as_string())
-                                       : std::string{};
+    const std::pmr::string type_upper =
+        (type_v != nullptr && type_v->is_string())
+            ? to_upper_ascii(type_v->as_string_view(), mr)
+            : std::pmr::string(mr);
 
     if (type_upper == "STRING") {
       if (const auto* en = val.find("enum"); json_is_truthy(en)) {
@@ -905,11 +1528,11 @@ void gemma4_format_parameters(std::vector<TextPiece>& pieces,
       if (items != nullptr && items->is_object() && !items->members.empty()) {
         maybe_comma();
         add_ordinary(pieces, "items:{");
-        const auto isorted = sorted_member_indices(*items);
+        const auto isorted = sorted_member_indices(*items, mr);
         bool items_first = false;
         for (const std::size_t idx : isorted) {
           const auto& im = items->members[idx];
-          if (im.second.kind == internal::JsonValue::Kind::kNull) {
+          if (im.second.kind == PmrJsonValue::Kind::kNull) {
             continue;
           }
           if (items_first) {
@@ -930,15 +1553,15 @@ void gemma4_format_parameters(std::vector<TextPiece>& pieces,
               }
               if (im.second.items[r].is_string()) {
                 gemma4_emit_quoted_string(pieces,
-                                          *im.second.items[r].as_string());
+                                          im.second.items[r].as_string_view());
               }
             }
             add_ordinary(pieces, "]");
           } else if (im.first == "type") {
             add_ordinary(pieces, "type:");
             if (im.second.is_string()) {
-              gemma4_emit_quoted_string(pieces,
-                                        to_upper_ascii(*im.second.as_string()));
+              gemma4_emit_quoted_string(
+                  pieces, to_upper_ascii(im.second.as_string_view(), mr));
             } else if (im.second.is_array()) {
               add_ordinary(pieces, "[");
               for (std::size_t r = 0; r < im.second.items.size(); ++r) {
@@ -947,7 +1570,8 @@ void gemma4_format_parameters(std::vector<TextPiece>& pieces,
                 }
                 if (im.second.items[r].is_string()) {
                   gemma4_emit_quoted_string(
-                      pieces, to_upper_ascii(*im.second.items[r].as_string()));
+                      pieces,
+                      to_upper_ascii(im.second.items[r].as_string_view(), mr));
                 }
               }
               add_ordinary(pieces, "]");
@@ -990,7 +1614,7 @@ void gemma4_format_parameters(std::vector<TextPiece>& pieces,
             add_ordinary(pieces, ",");
           }
           if (req->items[r].is_string()) {
-            gemma4_emit_quoted_string(pieces, *req->items[r].as_string());
+            gemma4_emit_quoted_string(pieces, req->items[r].as_string_view());
           }
         }
         add_ordinary(pieces, "]");
@@ -1004,48 +1628,51 @@ void gemma4_format_parameters(std::vector<TextPiece>& pieces,
   }
 }
 
-Result<void> gemma4_emit_tool_declaration(std::vector<TextPiece>& pieces,
+Result<void> gemma4_emit_tool_declaration(std::pmr::vector<TextPiece>& pieces,
                                           const ToolDefinition& tool) {
-  std::string name = tool.name;
-  std::string desc = tool.description;
-  std::optional<internal::JsonValue> params_obj;
-  std::optional<internal::JsonValue> response_obj;
+  auto* mr = pieces.get_allocator().resource();
+  std::string_view name = tool.name;
+  std::string_view desc = tool.description;
+  std::optional<PmrJsonValue> parsed_raw;
+  std::optional<PmrJsonValue> params_obj;
+  const PmrJsonValue* params_ptr = nullptr;
+  const PmrJsonValue* response_ptr = nullptr;
 
   if (!tool.raw_json.empty()) {
-    auto parsed = internal::parse_json(tool.raw_json, internal::JsonLimits{},
-                                       kStage, "tool.raw_json");
+    auto parsed = parse_pmr_json(tool.raw_json, mr, "tool.raw_json");
     if (!parsed || !parsed->is_object()) {
       return internal::fail(kStage, ErrorCode::kInvalidArgument,
                             "Gemma 4 tool raw_json must be a JSON object");
     }
-    const internal::JsonValue* fn = parsed->find("function");
+    parsed_raw.emplace(std::move(*parsed));
+    const PmrJsonValue* fn = parsed_raw->find("function");
     if (fn == nullptr || !fn->is_object()) {
-      fn = &*parsed;
+      fn = &*parsed_raw;
     }
     if (const auto* n = fn->find("name"); n != nullptr && n->is_string()) {
-      name = *n->as_string();
+      name = n->as_string_view();
     }
     if (const auto* d = fn->find("description");
         d != nullptr && d->is_string()) {
-      desc = *d->as_string();
+      desc = d->as_string_view();
     }
     if (const auto* p = fn->find("parameters");
         p != nullptr && p->is_object()) {
-      params_obj = *p;
+      params_ptr = p;
     }
     if (const auto* r = fn->find("response"); r != nullptr && r->is_object()) {
-      response_obj = *r;
+      response_ptr = r;
     }
   } else if (!tool.parameters_json.empty()) {
     auto parsed =
-        internal::parse_json(tool.parameters_json, internal::JsonLimits{},
-                             kStage, "tool.parameters_json");
+        parse_pmr_json(tool.parameters_json, mr, "tool.parameters_json");
     if (!parsed || !parsed->is_object()) {
       return internal::fail(
           kStage, ErrorCode::kInvalidArgument,
           "Gemma 4 tool parameters_json must be a JSON object");
     }
-    params_obj = std::move(*parsed);
+    params_obj.emplace(std::move(*parsed));
+    params_ptr = &*params_obj;
   }
 
   add_control(pieces, "<|tool>");
@@ -1053,15 +1680,15 @@ Result<void> gemma4_emit_tool_declaration(std::vector<TextPiece>& pieces,
   add_ordinary(pieces, name);
   add_ordinary(pieces, "{description:");
   gemma4_emit_quoted_string(pieces, desc);
-  if (params_obj && !params_obj->members.empty()) {
+  if (params_ptr != nullptr && !params_ptr->members.empty()) {
     add_ordinary(pieces, ",parameters:{");
-    if (const auto* props = params_obj->find("properties");
+    if (const auto* props = params_ptr->find("properties");
         json_is_truthy(props) && props->is_object()) {
       add_ordinary(pieces, "properties:{");
       gemma4_format_parameters(pieces, *props, false);
       add_ordinary(pieces, "},");
     }
-    if (const auto* req = params_obj->find("required");
+    if (const auto* req = params_ptr->find("required");
         json_is_truthy(req) && req->is_array()) {
       add_ordinary(pieces, "required:[");
       for (std::size_t r = 0; r < req->items.size(); ++r) {
@@ -1069,29 +1696,30 @@ Result<void> gemma4_emit_tool_declaration(std::vector<TextPiece>& pieces,
           add_ordinary(pieces, ",");
         }
         if (req->items[r].is_string()) {
-          gemma4_emit_quoted_string(pieces, *req->items[r].as_string());
+          gemma4_emit_quoted_string(pieces, req->items[r].as_string_view());
         }
       }
       add_ordinary(pieces, "],");
     }
-    if (const auto* tp = params_obj->find("type");
+    if (const auto* tp = params_ptr->find("type");
         json_is_truthy(tp) && tp->is_string()) {
       add_ordinary(pieces, "type:");
-      gemma4_emit_quoted_string(pieces, to_upper_ascii(*tp->as_string()));
+      gemma4_emit_quoted_string(pieces,
+                                to_upper_ascii(tp->as_string_view(), mr));
       add_ordinary(pieces, "}");
     }
   }
-  if (response_obj) {
+  if (response_ptr != nullptr) {
     add_ordinary(pieces, ",response:{");
-    if (const auto* rdesc = response_obj->find("description");
+    if (const auto* rdesc = response_ptr->find("description");
         json_is_truthy(rdesc) && rdesc->is_string()) {
       add_ordinary(pieces, "description:");
-      gemma4_emit_quoted_string(pieces, *rdesc->as_string());
+      gemma4_emit_quoted_string(pieces, rdesc->as_string_view());
       add_ordinary(pieces, ",");
     }
-    if (const auto* rtp = response_obj->find("type");
+    if (const auto* rtp = response_ptr->find("type");
         rtp != nullptr && rtp->is_string() &&
-        to_upper_ascii(*rtp->as_string()) == "OBJECT") {
+        to_upper_ascii(rtp->as_string_view(), mr) == "OBJECT") {
       add_ordinary(pieces, "type:");
       gemma4_emit_quoted_string(pieces, "OBJECT");
       add_ordinary(pieces, "}");
@@ -1102,24 +1730,26 @@ Result<void> gemma4_emit_tool_declaration(std::vector<TextPiece>& pieces,
   return {};
 }
 
-Result<std::vector<PlannedSegment>> plan_gemma4_range(
-    const PreparedTokenizer::State& state, const MessageView& messages,
-    std::size_t from_msg, bool emit_head, const PromptOptions& options) {
+Result<void> plan_gemma4_range(const PreparedTokenizer::State& state,
+                               const MessageView& messages,
+                               std::size_t from_msg, bool emit_head,
+                               const PromptOptions& options,
+                               std::pmr::memory_resource* mr,
+                               std::pmr::vector<PlannedSegment>& segs) {
   const bool enable_thinking = options.enable_thinking.value_or(false);
   const bool preserve_thinking = options.preserve_thinking.value_or(false);
-  const std::string bos_str =
+  const std::string_view bos_str =
       (state.header.bos_token != detail::kNoToken)
-          ? std::string(state.token_string(state.header.bos_token))
-          : "<bos>";
+          ? state.token_string(state.header.bos_token)
+          : std::string_view("<bos>");
 
-  std::vector<PlannedSegment> segs;
   const bool first_is_system =
       !messages.empty() && (messages[0].role == MessageRole::kSystem ||
                             messages[0].role == MessageRole::kDeveloper);
   std::size_t start_idx = from_msg;
 
   if (emit_head) {
-    PlannedSegment head;
+    PlannedSegment head(mr);
     add_control(head.pieces, bos_str);
     if (enable_thinking || !options.tools.empty() || first_is_system) {
       head.message_start = first_is_system ? 0 : PromptSegment::kSyntheticIndex;
@@ -1170,6 +1800,7 @@ Result<std::vector<PlannedSegment>> plan_gemma4_range(
 
   enum class PrevMsgType : std::uint8_t { kNone, kToolCall, kToolResponse };
   PrevMsgType prev_message_type = PrevMsgType::kNone;
+  std::pmr::string stripped_buf(mr);
 
   std::size_t i = start_idx;
   while (i < messages.size()) {
@@ -1181,7 +1812,7 @@ Result<std::vector<PlannedSegment>> plan_gemma4_range(
           "message with tool_calls");
     }
 
-    PlannedSegment seg;
+    PlannedSegment seg(mr);
     seg.message_start = i;
     const bool is_model = (msg.role == MessageRole::kAssistant);
     const std::string_view role = is_model ? "model" : role_name(msg.role);
@@ -1214,14 +1845,13 @@ Result<std::vector<PlannedSegment>> plan_gemma4_range(
           add_ordinary(seg.pieces, "{");
           if (!tc.arguments_json.empty()) {
             auto parsed =
-                internal::parse_json(tc.arguments_json, internal::JsonLimits{},
-                                     kStage, "tool_call.arguments");
+                parse_pmr_json(tc.arguments_json, mr, "tool_call.arguments");
             if (!parsed || !parsed->is_object()) {
               return internal::fail(
                   kStage, ErrorCode::kInvalidArgument,
                   "Gemma 4 tool_calls[].arguments must be a valid JSON object");
             }
-            const auto sorted = sorted_member_indices(*parsed);
+            const auto sorted = sorted_member_indices(*parsed, mr);
             for (std::size_t k = 0; k < sorted.size(); ++k) {
               const auto& m = parsed->members[sorted[k]];
               if (k > 0) {
@@ -1247,7 +1877,7 @@ Result<std::vector<PlannedSegment>> plan_gemma4_range(
         while (next_i < messages.size() &&
                messages[next_i].role == MessageRole::kTool) {
           const auto& follow = messages[next_i];
-          std::string tname = follow.name.value_or("unknown");
+          std::string_view tname = follow.name.value_or("unknown");
           if (follow.tool_call_id) {
             for (const auto& tc : msg.tool_calls) {
               if (!tc.id.empty() && tc.id == *follow.tool_call_id) {
@@ -1268,7 +1898,8 @@ Result<std::vector<PlannedSegment>> plan_gemma4_range(
         }
       }
 
-      const std::string stripped = gemma4_strip_thinking(msg.content);
+      const std::string_view stripped =
+          gemma4_strip_thinking_into(msg.content, stripped_buf);
       const bool has_content = !trim_ws(stripped).empty();
       if (!stripped.empty()) {
         add_ordinary(seg.pieces, stripped);
@@ -1318,7 +1949,7 @@ Result<std::vector<PlannedSegment>> plan_gemma4_range(
   if (options.add_generation_prompt) {
     if (prev_message_type != PrevMsgType::kToolResponse &&
         prev_message_type != PrevMsgType::kToolCall) {
-      PlannedSegment gen;
+      PlannedSegment gen(mr);
       add_control(gen.pieces, "<|turn>");
       add_ordinary(gen.pieces, "model\n");
       if (!enable_thinking) {
@@ -1330,65 +1961,36 @@ Result<std::vector<PlannedSegment>> plan_gemma4_range(
       segs.push_back(std::move(gen));
     } else if (prev_message_type == PrevMsgType::kToolResponse &&
                enable_thinking) {
-      PlannedSegment gen;
+      PlannedSegment gen(mr);
       add_control(gen.pieces, "<|channel>");
       add_ordinary(gen.pieces, "thought\n");
       gen.fingerprint = fingerprint_pieces(0x47340003ULL, gen.pieces);
       segs.push_back(std::move(gen));
     }
   }
-  return segs;
+  return {};
 }
 
 // --- Custom Compiled ChatML Formatter --------------------------------------
 
-struct CompiledChatMLMeta {
-  std::string prefix;
-  std::string role_prefix = "<|im_start|>";
-  std::string mid = "\n";
-  std::string suffix = "<|im_end|>\n";
-  std::string gen_prompt = "<|im_start|>assistant\n";
-};
-
-CompiledChatMLMeta parse_chatml_meta(std::string_view prompt_meta) {
-  CompiledChatMLMeta meta;
-  if (prompt_meta.empty()) {
-    return meta;
-  }
-  auto parsed = internal::parse_json(prompt_meta, internal::JsonLimits{},
-                                     kStage, "prompt_meta");
-  if (!parsed || !parsed->is_object()) {
-    return meta;
-  }
-  auto read_field = [&](std::string_view key, std::string& dst) {
-    if (const auto* v = parsed->find(key); v != nullptr && v->is_string()) {
-      dst = *v->as_string();
-    }
-  };
-  read_field("prefix", meta.prefix);
-  read_field("role_prefix", meta.role_prefix);
-  read_field("mid", meta.mid);
-  read_field("suffix", meta.suffix);
-  read_field("gen_prompt", meta.gen_prompt);
-  return meta;
-}
-
-Result<std::vector<PlannedSegment>> plan_generic_chatml_range(
-    const PreparedTokenizer::State& state, const MessageView& messages,
-    std::size_t from_msg, bool emit_head, const PromptOptions& options) {
-  const CompiledChatMLMeta meta = parse_chatml_meta(state.prompt_meta);
-  std::vector<PlannedSegment> segs;
+Result<void> plan_generic_chatml_range(const PreparedTokenizer::State& state,
+                                       const MessageView& messages,
+                                       std::size_t from_msg, bool emit_head,
+                                       const PromptOptions& options,
+                                       std::pmr::memory_resource* mr,
+                                       std::pmr::vector<PlannedSegment>& segs) {
+  const CompiledChatMLMeta& meta = state.chatml_meta;
   segs.reserve((messages.size() - from_msg) + 2);
 
   if (emit_head && !meta.prefix.empty()) {
-    PlannedSegment head;
+    PlannedSegment head(mr);
     add_template_literal(state, head.pieces, meta.prefix);
     head.fingerprint = fingerprint_pieces(0x434D0000ULL, head.pieces);
     segs.push_back(std::move(head));
   }
 
   for (std::size_t i = from_msg; i < messages.size(); ++i) {
-    PlannedSegment seg;
+    PlannedSegment seg(mr);
     seg.message_start = i;
     seg.message_end = i + 1;
     const std::string_view r = messages[i].role == MessageRole::kDeveloper
@@ -1403,19 +2005,16 @@ Result<std::vector<PlannedSegment>> plan_generic_chatml_range(
     segs.push_back(std::move(seg));
   }
   if (options.add_generation_prompt && !meta.gen_prompt.empty()) {
-    PlannedSegment gen;
+    PlannedSegment gen(mr);
     add_template_literal(state, gen.pieces, meta.gen_prompt);
     gen.fingerprint = fingerprint_pieces(0x434D0002ULL, gen.pieces);
     segs.push_back(std::move(gen));
   }
-  return segs;
+  return {};
 }
 
 // --- Incremental Suffix Boundary Computation -------------------------------
 
-// Computes the highest message index `B <= committed.size()` guaranteed to be
-// unaffected by appending `appended` under `protocol` and `options`, performing
-// only an O(suffix) backward scan from `committed.size() - 1`.
 std::size_t compute_stable_message_boundary(
     detail::PromptProtocol protocol, const PreparedTokenizer::State& state,
     std::span<const PromptMessage> committed,
@@ -1438,13 +2037,11 @@ std::size_t compute_stable_message_boundary(
       }
       std::size_t bound = c;
       if (appended_has_query) {
-        // Only assistant messages after the previous user query can flip
-        // `keep_thinking` from true to false.
         bool found = false;
         for (std::size_t r = c; r > 0; --r) {
           if (committed[r - 1].role == MessageRole::kUser &&
               !is_qwen3_tool_response_user(committed[r - 1])) {
-            bound = r;  // Exclusive end covering committed[r - 1].
+            bound = r;
             found = true;
             break;
           }
@@ -1454,11 +2051,8 @@ std::size_t compute_stable_message_boundary(
         }
       } else if (!options.add_generation_prompt && bound > 0 &&
                  committed[bound - 1].role == MessageRole::kAssistant) {
-        // Without add_generation_prompt, the previously-last assistant message
-        // may lose its `i + 1 == messages.size()` keep_thinking condition.
         --bound;
       }
-      // Do not split a trailing consecutive kTool group when appending kTool.
       if (!appended.empty() && appended[0].role == MessageRole::kTool) {
         while (bound > 0 && committed[bound - 1].role == MessageRole::kTool) {
           --bound;
@@ -1522,10 +2116,6 @@ std::size_t compute_stable_message_boundary(
           bound = 0;
         }
       }
-      // If the tail of committed is an assistant message (possibly followed by
-      // tool messages), appending kTool or kAssistant or closing a pending
-      // tool_response turn can affect that assistant segment's closure/tool
-      // responses. Back up over that single trailing assistant+tool unit.
       if (bound > 0) {
         std::size_t p = bound;
         while (p > 0 && committed[p - 1].role == MessageRole::kTool) {
@@ -1567,37 +2157,42 @@ bool protocol_has_leading_synthetic_head(detail::PromptProtocol protocol,
     case detail::PromptProtocol::kQwen3ChatML:
       return !options.tools.empty() && !first_is_system;
     case detail::PromptProtocol::kGenericChatML:
-      return !parse_chatml_meta(state.prompt_meta).prefix.empty();
+      return !state.chatml_meta.prefix.empty();
     case detail::PromptProtocol::kNone:
       return false;
   }
   return false;
 }
 
-Result<std::vector<PlannedSegment>> plan_range(
-    detail::PromptProtocol protocol, const PreparedTokenizer::State& state,
-    const MessageView& messages, std::size_t from_msg, bool emit_head,
-    const PromptOptions& options) {
+Result<void> plan_range(detail::PromptProtocol protocol,
+                        const PreparedTokenizer::State& state,
+                        const MessageView& messages, std::size_t from_msg,
+                        bool emit_head, const PromptOptions& options,
+                        std::pmr::memory_resource* mr,
+                        std::pmr::vector<PlannedSegment>& segs) {
   switch (protocol) {
     case detail::PromptProtocol::kQwen3ChatML:
       return plan_qwen3_range(
           messages, from_msg, emit_head, options,
           (state.header.model_flags &
-           detail::model_flags::kPromptDefaultThinking) != 0);
+           detail::model_flags::kPromptDefaultThinking) != 0,
+          mr, segs);
     case detail::PromptProtocol::kQwen4Protocol:
       return plan_qwen4_range(
           messages, from_msg, emit_head, options,
           (state.header.model_flags &
-           detail::model_flags::kPromptFlatTemplateBoundary) != 0);
+           detail::model_flags::kPromptFlatTemplateBoundary) != 0,
+          mr, segs);
     case detail::PromptProtocol::kGemma4Turn:
-      return plan_gemma4_range(state, messages, from_msg, emit_head, options);
+      return plan_gemma4_range(state, messages, from_msg, emit_head, options,
+                               mr, segs);
     case detail::PromptProtocol::kGenericChatML:
       return plan_generic_chatml_range(state, messages, from_msg, emit_head,
-                                       options);
+                                       options, mr, segs);
     case detail::PromptProtocol::kNone:
       break;
   }
-  return internal::fail(
+  return internal::fail_static(
       kStage, ErrorCode::kUnsupported,
       "tokenizer has no compiled chat template or prompt protocol");
 }
@@ -1615,214 +2210,453 @@ std::size_t common_prefix_length(std::span<const std::uint32_t> a,
 
 }  // namespace
 
-Result<detail::PromptAppend> detail::PromptAppend::prepare(
-    const PreparedTokenizer& tokenizer, const EncodedPrompt& previous,
+Result<void> detail::PromptAppend::prepare_and_exchange_in_place(
+    const PreparedTokenizer& tokenizer, PromptBuffer& target,
     std::span<const PromptMessage> committed_messages,
     std::span<const PromptMessage> appended_messages,
-    const PromptOptions& options, EncodingScratch& scratch) {
+    const PromptOptions& options, EncodingScratch& scratch,
+    PromptCapacityBounds bounds, PromptUndoBuffer& undo,
+    std::mutex* exchange_mutex, bool* has_active_undo_out) {
   const auto& state_ = tokenizer.state_;
   const auto protocol =
       static_cast<detail::PromptProtocol>(state_->header.prompt_protocol);
   if (protocol == detail::PromptProtocol::kNone) {
-    return internal::fail(
+    return internal::fail_static(
         kStage, ErrorCode::kUnsupported,
         "tokenizer has no compiled chat template or prompt protocol");
   }
 
-  const MessageView view{.head = committed_messages, .tail = appended_messages};
-  const std::size_t stable_bound = compute_stable_message_boundary(
-      protocol, *state_, committed_messages, appended_messages, options);
+  auto* mr = &scratch.state().budget;
+  try {
+    const MessageView view{.head = committed_messages,
+                           .tail = appended_messages};
+    const std::size_t stable_bound = compute_stable_message_boundary(
+        protocol, *state_, committed_messages, appended_messages, options);
 
-  // Identify the maximal immutable prefix of `previous.segments` covering
-  // messages strictly before `stable_bound`, without touching any text in
-  // `committed_messages[0..stable_bound)`.
-  std::size_t reused_seg_count = 0;
-  std::size_t reused_msg_end = 0;
-  std::size_t reused_tok_end = 0;
-  bool reused_head = false;
-  const bool leading_synthetic_head =
-      protocol_has_leading_synthetic_head(protocol, *state_, view, options);
+    std::size_t reused_seg_count = 0;
+    std::size_t reused_msg_end = 0;
+    std::size_t reused_tok_end = 0;
+    bool reused_head = false;
+    const bool leading_synthetic_head =
+        protocol_has_leading_synthetic_head(protocol, *state_, view, options);
 
-  // Segments are ordered and contiguous. Walk back over the generation
-  // marker and the changed suffix only.
-  if (stable_bound > 0) {
-    for (std::size_t k = previous.segments.size(); k > 0; --k) {
-      const auto& seg = previous.segments[k - 1];
-      if (seg.message_start == PromptSegment::kSyntheticIndex) {
-        if (k != 1 || !leading_synthetic_head) continue;
-      } else {
-        if (seg.message_end > stable_bound) continue;
-        reused_msg_end = seg.message_end;
-      }
-      reused_seg_count = k;
-      reused_tok_end = seg.token_offset + seg.token_count;
-      reused_head = true;
-      break;
-    }
-  }
-
-  auto suffix = plan_range(protocol, *state_, view, reused_msg_end,
-                           !reused_head, options);
-  if (!suffix) {
-    return std::unexpected(suffix.error());
-  }
-
-  EncodedPrompt out;
-  out.segments.reserve(suffix->size());
-  out.reused_segments = reused_seg_count > 0;
-
-  for (const auto& seg : *suffix) {
-    const std::size_t tok_start = out.token_ids.size();
-    for (const auto& piece : seg.pieces) {
-      if (auto ok = detail::encode_segment_into(*state_, piece.text,
-                                                piece.allow_special,
-                                                scratch.state(), out.token_ids);
-          !ok) {
-        return std::unexpected(ok.error());
+    if (stable_bound > 0) {
+      for (std::size_t k = target.segments.size(); k > 0; --k) {
+        const auto& seg = target.segments[k - 1];
+        if (seg.message_start == PromptSegment::kSyntheticIndex) {
+          if (k != 1 || !leading_synthetic_head) continue;
+        } else {
+          if (seg.message_end > stable_bound) continue;
+          reused_msg_end = seg.message_end;
+        }
+        reused_seg_count = k;
+        reused_tok_end = seg.token_offset + seg.token_count;
+        reused_head = true;
+        break;
       }
     }
-    out.segments.push_back(
-        PromptSegment{.message_start = seg.message_start,
-                      .message_end = seg.message_end,
-                      .dependency_fingerprint = seg.fingerprint,
-                      .token_offset = reused_tok_end + tok_start,
-                      .token_count = out.token_ids.size() - tok_start});
-  }
 
-  out.reused_prefix_tokens =
-      reused_tok_end +
-      common_prefix_length(
-          std::span(previous.token_ids).subspan(reused_tok_end), out.token_ids);
-  return PromptAppend{reused_tok_end, reused_seg_count, std::move(out)};
-}
-
-void detail::PromptAppend::apply(EncodedPrompt& target) && {
-  const auto replace = [](auto& dest, std::size_t keep, auto& suffix) {
-    if (keep == 0 && dest.empty()) {
-      dest = std::move(suffix);
-      return;
+    std::pmr::vector<PlannedSegment> suffix(mr);
+    if (auto ok = plan_range(protocol, *state_, view, reused_msg_end,
+                             !reused_head, options, mr, suffix);
+        !ok) {
+      return ok;
     }
-    dest.resize(keep);
-    dest.insert(dest.end(), suffix.begin(), suffix.end());
-  };
-  replace(target.token_ids, keep_tokens, tail.token_ids);
-  replace(target.segments, keep_segments, tail.segments);
-  target.reused_prefix_tokens = tail.reused_prefix_tokens;
-  target.reused_segments = tail.reused_segments;
-}
 
-detail::PromptAppend detail::PromptAppend::exchange(EncodedPrompt& target) && {
-  PromptAppend undo{keep_tokens, keep_segments, {}};
-  auto& old = undo.tail;
-  const auto ids = std::span(target.token_ids).subspan(keep_tokens);
-  const auto segments = std::span(target.segments).subspan(keep_segments);
-  old.token_ids.assign(ids.begin(), ids.end());
-  old.segments.assign(segments.begin(), segments.end());
-  old.reused_prefix_tokens = target.reused_prefix_tokens;
-  old.reused_segments = target.reused_segments;
-  std::move(*this).apply(target);
-  return undo;
+    if (reused_seg_count + suffix.size() > bounds.max_segments) {
+      return internal::fail_static(
+          kStage, ErrorCode::kLimitExceeded,
+          "prompt segment count exceeds session bound");
+    }
+
+    std::pmr::vector<std::uint32_t> tail_tokens(mr);
+    std::pmr::vector<PromptSegment> tail_segments(mr);
+    tail_segments.reserve(suffix.size());
+    auto sink = detail::TokenSink::from_pmr_vector(tail_tokens);
+
+    for (const auto& seg : suffix) {
+      const std::size_t tok_start = tail_tokens.size();
+      for (const auto& piece : seg.pieces) {
+        if (auto ok = detail::encode_segment_into(*state_, piece.text,
+                                                  piece.allow_special,
+                                                  scratch.state(), sink);
+            !ok) {
+          return ok;
+        }
+        if (reused_tok_end + tail_tokens.size() > bounds.max_tokens) {
+          return internal::fail_static(
+              kStage, ErrorCode::kLimitExceeded,
+              "encoded prompt exceeds context token limit");
+        }
+      }
+      tail_segments.push_back(
+          PromptSegment{.message_start = seg.message_start,
+                        .message_end = seg.message_end,
+                        .dependency_fingerprint = seg.fingerprint,
+                        .token_offset = reused_tok_end + tok_start,
+                        .token_count = tail_tokens.size() - tok_start});
+    }
+
+    const std::size_t displaced_tok_count =
+        target.token_ids.size() - reused_tok_end;
+    const std::size_t displaced_seg_count =
+        target.segments.size() - reused_seg_count;
+    if (reused_tok_end + tail_tokens.size() > target.token_ids.capacity() ||
+        reused_seg_count + tail_segments.size() > target.segments.capacity() ||
+        displaced_tok_count > undo.displaced_tokens.capacity() ||
+        displaced_seg_count > undo.displaced_segments.capacity()) {
+      return internal::fail_static(
+          kStage, ErrorCode::kLimitExceeded,
+          "prompt exceeds preallocated session capacity");
+    }
+
+    const std::size_t reused_prefix_tokens =
+        reused_tok_end +
+        common_prefix_length(
+            std::span(target.token_ids).subspan(reused_tok_end), tail_tokens);
+
+    // Lock around the in-memory undo save + tail exchange + flag update so
+    // concurrent Session::committed_tokens() readers never observe a torn
+    // prompt or unsynchronized undo state.
+    std::unique_lock<std::mutex> exchange_lock;
+    if (exchange_mutex != nullptr) {
+      exchange_lock = std::unique_lock<std::mutex>(*exchange_mutex);
+    }
+
+    // Save displaced tail into pre-reserved undo buffer (zero allocation).
+    undo.keep_tokens = reused_tok_end;
+    undo.keep_segments = reused_seg_count;
+    undo.prev_reused_prefix_tokens = target.reused_prefix_tokens;
+    undo.prev_reused_segments = target.reused_segments;
+    undo.displaced_tokens.assign(
+        target.token_ids.begin() + static_cast<std::ptrdiff_t>(reused_tok_end),
+        target.token_ids.end());
+    undo.displaced_segments.assign(
+        target.segments.begin() + static_cast<std::ptrdiff_t>(reused_seg_count),
+        target.segments.end());
+
+    // Exchange tail in place within pre-reserved capacity (zero allocation).
+    target.token_ids.resize(reused_tok_end);
+    target.token_ids.insert(target.token_ids.end(), tail_tokens.begin(),
+                            tail_tokens.end());
+    target.segments.resize(reused_seg_count);
+    target.segments.insert(target.segments.end(), tail_segments.begin(),
+                           tail_segments.end());
+    target.reused_prefix_tokens = reused_prefix_tokens;
+    target.reused_segments = reused_seg_count > 0;
+    if (has_active_undo_out != nullptr) {
+      *has_active_undo_out = true;
+    }
+    return {};
+  } catch (const ScratchBudget::Exhausted&) {
+    return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                                 "encoding scratch budget exceeded");
+  }
 }
 
 Result<EncodedPrompt> PreparedTokenizer::encode_prompt_append(
     const EncodedPrompt& previous,
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
     std::span<const PromptMessage> committed_messages,
     std::span<const PromptMessage> appended_messages,
-    const PromptOptions& options, EncodingScratch& scratch) const {
-  auto edit = detail::PromptAppend::prepare(
-      *this, previous, committed_messages, appended_messages, options, scratch);
-  if (!edit) return std::unexpected(edit.error());
-  // Standalone callers own both snapshots. Sessions instead exchange the
-  // suffix in their exclusive buffer and retain just the rollback tail.
-  EncodedPrompt result;
-  const auto prefix = std::span(previous.token_ids).first(edit->keep_tokens);
-  const auto segments = std::span(previous.segments).first(edit->keep_segments);
-  result.token_ids.reserve(prefix.size() + edit->tail.token_ids.size());
-  result.segments.reserve(segments.size() + edit->tail.segments.size());
-  result.token_ids.assign(prefix.begin(), prefix.end());
-  result.segments.assign(segments.begin(), segments.end());
-  std::move(*edit).apply(result);
-  return result;
+    const PromptOptions& options, EncodingScratch& scratch,
+    std::span<std::uint32_t> out_tokens,
+    std::span<PromptSegment> out_segments) const {
+  const auto protocol =
+      static_cast<detail::PromptProtocol>(state_->header.prompt_protocol);
+  if (protocol == detail::PromptProtocol::kNone) {
+    return internal::fail_static(
+        kStage, ErrorCode::kUnsupported,
+        "tokenizer has no compiled chat template or prompt protocol");
+  }
+
+  auto* mr = &scratch.state().budget;
+  try {
+    const MessageView view{.head = committed_messages,
+                           .tail = appended_messages};
+    const std::size_t stable_bound = compute_stable_message_boundary(
+        protocol, *state_, committed_messages, appended_messages, options);
+
+    std::size_t reused_seg_count = 0;
+    std::size_t reused_msg_end = 0;
+    std::size_t reused_tok_end = 0;
+    bool reused_head = false;
+    const bool leading_synthetic_head =
+        protocol_has_leading_synthetic_head(protocol, *state_, view, options);
+
+    if (stable_bound > 0) {
+      for (std::size_t k = previous.segments.size(); k > 0; --k) {
+        const auto& seg = previous.segments[k - 1];
+        if (seg.message_start == PromptSegment::kSyntheticIndex) {
+          if (k != 1 || !leading_synthetic_head) continue;
+        } else {
+          if (seg.message_end > stable_bound) continue;
+          reused_msg_end = seg.message_end;
+        }
+        if (seg.token_offset + seg.token_count > previous.token_ids.size()) {
+          continue;
+        }
+        reused_seg_count = k;
+        reused_tok_end = seg.token_offset + seg.token_count;
+        reused_head = true;
+        break;
+      }
+    }
+
+    std::pmr::vector<PlannedSegment> suffix(mr);
+    if (auto ok = plan_range(protocol, *state_, view, reused_msg_end,
+                             !reused_head, options, mr, suffix);
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+
+    const std::size_t total_segments = reused_seg_count + suffix.size();
+    if (!out_segments.empty() && total_segments > out_segments.size()) {
+      return internal::fail_static(
+          kStage, ErrorCode::kLimitExceeded,
+          "encoded prompt segments exceed caller buffer capacity");
+    }
+
+    std::pmr::vector<std::uint32_t> tail_tokens(mr);
+    std::pmr::vector<PromptSegment> tail_segments(mr);
+    tail_segments.reserve(suffix.size());
+    auto sink = detail::TokenSink::from_pmr_vector(tail_tokens);
+
+    for (const auto& seg : suffix) {
+      const std::size_t tok_start = tail_tokens.size();
+      for (const auto& piece : seg.pieces) {
+        if (auto ok = detail::encode_segment_into(*state_, piece.text,
+                                                  piece.allow_special,
+                                                  scratch.state(), sink);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+        if (reused_tok_end + tail_tokens.size() > out_tokens.size()) {
+          return internal::fail_static(
+              kStage, ErrorCode::kLimitExceeded,
+              "encoded prompt tokens exceed caller buffer capacity");
+        }
+      }
+      tail_segments.push_back(
+          PromptSegment{.message_start = seg.message_start,
+                        .message_end = seg.message_end,
+                        .dependency_fingerprint = seg.fingerprint,
+                        .token_offset = reused_tok_end + tok_start,
+                        .token_count = tail_tokens.size() - tok_start});
+    }
+
+    const std::size_t total_tokens = reused_tok_end + tail_tokens.size();
+    if (total_tokens > out_tokens.size()) {
+      return internal::fail_static(
+          kStage, ErrorCode::kLimitExceeded,
+          "encoded prompt tokens exceed caller buffer capacity");
+    }
+
+    // Compute exact common prefix before overwriting `out_tokens` (which may
+    // alias `previous.token_ids` in place).
+    const std::size_t reused_prefix_tokens =
+        reused_tok_end +
+        common_prefix_length(previous.token_ids.subspan(reused_tok_end),
+                             tail_tokens);
+
+    if (reused_tok_end > 0 && out_tokens.data() != previous.token_ids.data()) {
+      std::memmove(out_tokens.data(), previous.token_ids.data(),
+                   reused_tok_end * sizeof(std::uint32_t));
+    }
+    if (!tail_tokens.empty()) {
+      std::memcpy(out_tokens.data() + reused_tok_end, tail_tokens.data(),
+                  tail_tokens.size() * sizeof(std::uint32_t));
+    }
+
+    std::span<const PromptSegment> out_seg_view;
+    if (!out_segments.empty()) {
+      if (reused_seg_count > 0 &&
+          out_segments.data() != previous.segments.data()) {
+        std::memmove(out_segments.data(), previous.segments.data(),
+                     reused_seg_count * sizeof(PromptSegment));
+      }
+      if (!tail_segments.empty()) {
+        std::memcpy(out_segments.data() + reused_seg_count,
+                    tail_segments.data(),
+                    tail_segments.size() * sizeof(PromptSegment));
+      }
+      out_seg_view = out_segments.first(total_segments);
+    }
+
+    return EncodedPrompt{.token_ids = out_tokens.first(total_tokens),
+                         .segments = out_seg_view,
+                         .reused_prefix_tokens = reused_prefix_tokens,
+                         .reused_segments = reused_seg_count > 0};
+  } catch (const ScratchBudget::Exhausted&) {
+    return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                                 "encoding scratch budget exceeded");
+  }
 }
 
 Result<EncodedPrompt> PreparedTokenizer::encode_prompt(
     std::span<const PromptMessage> messages, const PromptOptions& options,
-    EncodingScratch& scratch, const EncodedPrompt* previous,
+    EncodingScratch& scratch, std::span<std::uint32_t> out_tokens,
+    std::span<PromptSegment> out_segments, const EncodedPrompt* previous,
     std::span<const PromptMessage> previous_messages,
     const PromptOptions* previous_options) const {
-  // Fast incremental suffix path when caller proves an immutable prefix
-  // (matching options and shared backing prefix storage).
   if (previous != nullptr && previous_options != nullptr &&
       *previous_options == options && !previous_messages.empty() &&
       previous_messages.size() <= messages.size() &&
       previous_messages.data() == messages.data()) {
-    return encode_prompt_append(
-        *previous, messages.subspan(0, previous_messages.size()),
-        messages.subspan(previous_messages.size()), options, scratch);
+    return encode_prompt_append(*previous,
+                                messages.subspan(0, previous_messages.size()),
+                                messages.subspan(previous_messages.size()),
+                                options, scratch, out_tokens, out_segments);
   }
 
   const auto protocol =
       static_cast<detail::PromptProtocol>(state_->header.prompt_protocol);
-  const MessageView view{.head = messages, .tail = {}};
-  auto planned = plan_range(protocol, *state_, view, /*from_msg=*/0,
-                            /*emit_head=*/true, options);
-  if (!planned) {
-    return std::unexpected(planned.error());
+  if (protocol == detail::PromptProtocol::kNone) {
+    return internal::fail_static(
+        kStage, ErrorCode::kUnsupported,
+        "tokenizer has no compiled chat template or prompt protocol");
   }
 
-  EncodedPrompt out;
-  out.segments.reserve(planned->size());
-
-  bool reusing = (previous != nullptr);
-  for (std::size_t k = 0; k < planned->size(); ++k) {
-    const auto& seg = (*planned)[k];
-    const std::size_t tok_start = out.token_ids.size();
-    if (reusing && k < previous->segments.size()) {
-      const auto& prev_seg = previous->segments[k];
-      if (prev_seg.message_start == seg.message_start &&
-          prev_seg.message_end == seg.message_end &&
-          prev_seg.dependency_fingerprint == seg.fingerprint &&
-          prev_seg.token_offset + prev_seg.token_count <=
-              previous->token_ids.size()) {
-        out.token_ids.insert(
-            out.token_ids.end(),
-            previous->token_ids.begin() +
-                static_cast<std::ptrdiff_t>(prev_seg.token_offset),
-            previous->token_ids.begin() +
-                static_cast<std::ptrdiff_t>(prev_seg.token_offset +
-                                            prev_seg.token_count));
-        out.segments.push_back(
-            PromptSegment{.message_start = seg.message_start,
-                          .message_end = seg.message_end,
-                          .dependency_fingerprint = seg.fingerprint,
-                          .token_offset = tok_start,
-                          .token_count = prev_seg.token_count});
-        out.reused_segments = true;
-        continue;
-      }
-      reusing = false;
+  auto* mr = &scratch.state().budget;
+  try {
+    const MessageView view{.head = messages, .tail = {}};
+    std::pmr::vector<PlannedSegment> planned(mr);
+    if (auto ok = plan_range(protocol, *state_, view, /*from_msg=*/0,
+                             /*emit_head=*/true, options, mr, planned);
+        !ok) {
+      return std::unexpected(ok.error());
     }
-    for (const auto& piece : seg.pieces) {
-      if (auto ok = detail::encode_segment_into(*state_, piece.text,
-                                                piece.allow_special,
-                                                scratch.state(), out.token_ids);
-          !ok) {
-        return std::unexpected(ok.error());
-      }
-    }
-    out.segments.push_back(
-        PromptSegment{.message_start = seg.message_start,
-                      .message_end = seg.message_end,
-                      .dependency_fingerprint = seg.fingerprint,
-                      .token_offset = tok_start,
-                      .token_count = out.token_ids.size() - tok_start});
-  }
 
-  if (previous != nullptr) {
-    out.reused_prefix_tokens =
-        common_prefix_length(previous->token_ids, out.token_ids);
+    if (!out_segments.empty() && planned.size() > out_segments.size()) {
+      return internal::fail_static(
+          kStage, ErrorCode::kLimitExceeded,
+          "encoded prompt segments exceed caller buffer capacity");
+    }
+
+    // Fast path when no prior prompt is provided: encode directly into
+    // `out_tokens` without staging in scratch.
+    if (previous == nullptr) {
+      auto sink = detail::TokenSink::from_span(out_tokens);
+      for (std::size_t k = 0; k < planned.size(); ++k) {
+        const auto& seg = planned[k];
+        const std::size_t tok_start = sink.count;
+        for (const auto& piece : seg.pieces) {
+          if (auto ok = detail::encode_segment_into(*state_, piece.text,
+                                                    piece.allow_special,
+                                                    scratch.state(), sink);
+              !ok) {
+            return std::unexpected(ok.error());
+          }
+        }
+        if (!out_segments.empty()) {
+          out_segments[k] =
+              PromptSegment{.message_start = seg.message_start,
+                            .message_end = seg.message_end,
+                            .dependency_fingerprint = seg.fingerprint,
+                            .token_offset = tok_start,
+                            .token_count = sink.count - tok_start};
+        }
+      }
+      return EncodedPrompt{.token_ids = out_tokens.first(sink.count),
+                           .segments = out_segments.empty()
+                                           ? std::span<const PromptSegment>{}
+                                           : out_segments.first(planned.size()),
+                           .reused_prefix_tokens = 0,
+                           .reused_segments = false};
+    }
+
+    // Prior prompt supplied: match reusable prefix segments and stage newly
+    // encoded tail in scratch so aliasing `out_tokens` with `previous` is safe.
+    std::size_t reused_tok_count = 0;
+    std::size_t reused_seg_count = 0;
+    std::pmr::vector<PromptSegment> built_segments(mr);
+    built_segments.reserve(planned.size());
+
+    bool reusing = true;
+    std::pmr::vector<std::uint32_t> tail_tokens(mr);
+    auto tail_sink = detail::TokenSink::from_pmr_vector(tail_tokens);
+
+    for (std::size_t k = 0; k < planned.size(); ++k) {
+      const auto& seg = planned[k];
+      if (reusing && k < previous->segments.size()) {
+        const auto& prev_seg = previous->segments[k];
+        if (prev_seg.message_start == seg.message_start &&
+            prev_seg.message_end == seg.message_end &&
+            prev_seg.dependency_fingerprint == seg.fingerprint &&
+            prev_seg.token_offset == reused_tok_count &&
+            prev_seg.token_offset + prev_seg.token_count <=
+                previous->token_ids.size()) {
+          built_segments.push_back(
+              PromptSegment{.message_start = seg.message_start,
+                            .message_end = seg.message_end,
+                            .dependency_fingerprint = seg.fingerprint,
+                            .token_offset = reused_tok_count,
+                            .token_count = prev_seg.token_count});
+          reused_tok_count += prev_seg.token_count;
+          ++reused_seg_count;
+          continue;
+        }
+        reusing = false;
+      }
+      const std::size_t tok_start = reused_tok_count + tail_tokens.size();
+      for (const auto& piece : seg.pieces) {
+        if (auto ok = detail::encode_segment_into(*state_, piece.text,
+                                                  piece.allow_special,
+                                                  scratch.state(), tail_sink);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+        if (reused_tok_count + tail_tokens.size() > out_tokens.size()) {
+          return internal::fail_static(
+              kStage, ErrorCode::kLimitExceeded,
+              "encoded prompt tokens exceed caller buffer capacity");
+        }
+      }
+      built_segments.push_back(PromptSegment{
+          .message_start = seg.message_start,
+          .message_end = seg.message_end,
+          .dependency_fingerprint = seg.fingerprint,
+          .token_offset = tok_start,
+          .token_count = (reused_tok_count + tail_tokens.size()) - tok_start});
+    }
+
+    const std::size_t total_tokens = reused_tok_count + tail_tokens.size();
+    if (total_tokens > out_tokens.size()) {
+      return internal::fail_static(
+          kStage, ErrorCode::kLimitExceeded,
+          "encoded prompt tokens exceed caller buffer capacity");
+    }
+
+    const std::size_t reused_prefix_tokens =
+        reused_tok_count +
+        common_prefix_length(previous->token_ids.subspan(reused_tok_count),
+                             tail_tokens);
+
+    if (reused_tok_count > 0 &&
+        out_tokens.data() != previous->token_ids.data()) {
+      std::memmove(out_tokens.data(), previous->token_ids.data(),
+                   reused_tok_count * sizeof(std::uint32_t));
+    }
+    if (!tail_tokens.empty()) {
+      std::memcpy(out_tokens.data() + reused_tok_count, tail_tokens.data(),
+                  tail_tokens.size() * sizeof(std::uint32_t));
+    }
+    if (!out_segments.empty() && !built_segments.empty()) {
+      std::memcpy(out_segments.data(), built_segments.data(),
+                  built_segments.size() * sizeof(PromptSegment));
+    }
+
+    return EncodedPrompt{
+        .token_ids = out_tokens.first(total_tokens),
+        .segments = out_segments.empty()
+                        ? std::span<const PromptSegment>{}
+                        : out_segments.first(built_segments.size()),
+        .reused_prefix_tokens = reused_prefix_tokens,
+        .reused_segments = reused_seg_count > 0};
+  } catch (const ScratchBudget::Exhausted&) {
+    return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                                 "encoding scratch budget exceeded");
   }
-  return out;
 }
 
 }  // namespace metallm::tokenizer

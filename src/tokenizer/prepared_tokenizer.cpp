@@ -17,6 +17,7 @@
 #include "core/checked.hpp"
 #include "core/errors.hpp"
 #include "core/files.hpp"
+#include "core/json.hpp"
 #include "metallm/tokenizer/tokenizer.hpp"
 #include "tokenizer/binary_format.hpp"
 #include "tokenizer/byte_level.hpp"
@@ -107,11 +108,17 @@ Result<void> apply_normalizer(const PreparedTokenizer::State& state,
   return {};
 }
 
+Result<void> output_limit_error() {
+  return internal::fail_static(
+      kStage, ErrorCode::kLimitExceeded,
+      "encoded token count exceeds output buffer capacity");
+}
+
 // Encodes one pre-tokenized piece using HF/GGUF/SentencePiece merge-table BPE.
 Result<void> encode_bpe_merges_piece(const PreparedTokenizer::State& state,
                                      std::string_view piece,
                                      EncodingScratch::State& scratch,
-                                     std::vector<std::uint32_t>& out_ids) {
+                                     detail::TokenSink& out_ids) {
   if (piece.empty()) {
     return {};
   }
@@ -189,7 +196,9 @@ Result<void> encode_bpe_merges_piece(const PreparedTokenizer::State& state,
   }
   nodes.back().next = -1;
   if (nodes.size() == 1) {
-    out_ids.push_back(nodes[0].token_id);
+    if (!out_ids.push(nodes[0].token_id)) {
+      return output_limit_error();
+    }
     return {};
   }
 
@@ -259,7 +268,9 @@ Result<void> encode_bpe_merges_piece(const PreparedTokenizer::State& state,
 
   for (std::int32_t idx = 0; idx >= 0;
        idx = nodes[static_cast<std::size_t>(idx)].next) {
-    out_ids.push_back(nodes[static_cast<std::size_t>(idx)].token_id);
+    if (!out_ids.push(nodes[static_cast<std::size_t>(idx)].token_id)) {
+      return output_limit_error();
+    }
   }
   return {};
 }
@@ -269,14 +280,16 @@ Result<void> encode_bpe_merges_piece(const PreparedTokenizer::State& state,
 Result<void> encode_tiktoken_piece(const PreparedTokenizer::State& state,
                                    std::string_view piece,
                                    EncodingScratch::State& scratch,
-                                   std::vector<std::uint32_t>& out_ids) {
+                                   detail::TokenSink& out_ids) {
   if (piece.empty()) {
     return {};
   }
   // Exact tiktoken fast path: whole piece lookup in mergeable ranks.
   if (const auto direct = state.lookup_vocab(piece)) {
     if ((state.tokens[*direct].flags & detail::token_flags::kSpecial) == 0) {
-      out_ids.push_back(*direct);
+      if (!out_ids.push(*direct)) {
+        return output_limit_error();
+      }
       return {};
     }
   }
@@ -287,7 +300,9 @@ Result<void> encode_tiktoken_piece(const PreparedTokenizer::State& state,
       return internal::fail(kStage, ErrorCode::kInconsistent,
                             "tiktoken byte token missing");
     }
-    out_ids.push_back(bid);
+    if (!out_ids.push(bid)) {
+      return output_limit_error();
+    }
     return {};
   }
 
@@ -383,7 +398,9 @@ Result<void> encode_tiktoken_piece(const PreparedTokenizer::State& state,
 
   for (std::int32_t idx = 0; idx >= 0;
        idx = nodes[static_cast<std::size_t>(idx)].next) {
-    out_ids.push_back(nodes[static_cast<std::size_t>(idx)].token_id);
+    if (!out_ids.push(nodes[static_cast<std::size_t>(idx)].token_id)) {
+      return output_limit_error();
+    }
   }
   return {};
 }
@@ -392,7 +409,7 @@ Result<void> encode_tiktoken_piece(const PreparedTokenizer::State& state,
 Result<void> encode_unigram_piece(const PreparedTokenizer::State& state,
                                   std::string_view piece,
                                   EncodingScratch::State& scratch,
-                                  std::vector<std::uint32_t>& out_ids) {
+                                  detail::TokenSink& out_ids) {
   if (piece.empty()) {
     return {};
   }
@@ -474,7 +491,9 @@ Result<void> encode_unigram_piece(const PreparedTokenizer::State& state,
   for (std::size_t k = chosen.size(); k > 0; --k) {
     const std::uint32_t tid = chosen[k - 1];
     if (tid != detail::kNoToken) {
-      out_ids.push_back(tid);
+      if (!out_ids.push(tid)) {
+        return output_limit_error();
+      }
       continue;
     }
     const auto [s, e] = spans[k - 1];
@@ -486,10 +505,14 @@ Result<void> encode_unigram_piece(const PreparedTokenizer::State& state,
           return internal::fail(kStage, ErrorCode::kInconsistent,
                                 "Unigram byte fallback token missing");
         }
-        out_ids.push_back(bid);
+        if (!out_ids.push(bid)) {
+          return output_limit_error();
+        }
       }
     } else if (state.header.unk_token != detail::kNoToken) {
-      out_ids.push_back(state.header.unk_token);
+      if (!out_ids.push(state.header.unk_token)) {
+        return output_limit_error();
+      }
     } else {
       return internal::fail(kStage, ErrorCode::kMalformed,
                             "Unigram unknown piece without unk_token");
@@ -499,14 +522,14 @@ Result<void> encode_unigram_piece(const PreparedTokenizer::State& state,
 }
 
 Result<void> scratch_limit_error() {
-  return internal::fail(kStage, ErrorCode::kLimitExceeded,
-                        "encoding scratch budget exceeded");
+  return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                               "encoding scratch budget exceeded");
 }
 
 Result<void> encode_piece_core(const PreparedTokenizer::State& state,
                                std::string_view piece,
                                EncodingScratch::State& scratch,
-                               std::vector<std::uint32_t>& out_ids) {
+                               detail::TokenSink& out_ids) {
   try {
     std::string_view input = piece;
     if ((state.header.pretok_flags & detail::pretok_flags::kByteLevel) != 0) {
@@ -535,7 +558,7 @@ Result<void> encode_piece_core(const PreparedTokenizer::State& state,
 Result<void> encode_non_regex_piece(const PreparedTokenizer::State& state,
                                     std::string_view piece,
                                     EncodingScratch::State& scratch,
-                                    std::vector<std::uint32_t>& out_ids) {
+                                    detail::TokenSink& out_ids) {
   if ((state.header.model_flags & detail::model_flags::kNewlineBoundarySafe) ==
           0 ||
       piece.empty()) {
@@ -561,16 +584,14 @@ Result<void> encode_non_regex_piece(const PreparedTokenizer::State& state,
 Result<void> encode_ordinary_span(const PreparedTokenizer::State& state,
                                   std::string_view text,
                                   EncodingScratch::State& scratch,
-                                  std::vector<std::uint32_t>& out_ids) {
+                                  detail::TokenSink& out_ids) {
   if (text.empty()) {
     return {};
   }
   if (text.size() > scratch.max_input_bytes) {
-    return internal::fail(kStage, ErrorCode::kLimitExceeded,
-                          "input text length (" + std::to_string(text.size()) +
-                              " bytes) exceeds encoding scratch limit (" +
-                              std::to_string(scratch.max_input_bytes) +
-                              " bytes)");
+    return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                                 "input text length exceeds encoding scratch "
+                                 "limit");
   }
   try {
     if (auto ok = apply_normalizer(state, text, scratch.norm_buf); !ok) {
@@ -822,13 +843,86 @@ Result<std::unique_ptr<PreparedTokenizer::State>> bind_mapped_tokenizer(
     st->regex = std::move(*re);
   }
 
+  // Pre-parse GenericChatML metadata once on load (avoids per-turn JSON parse).
+  if (!st->prompt_meta.empty()) {
+    if (auto parsed = internal::parse_json(
+            st->prompt_meta, internal::JsonLimits{}, kStage, "prompt_meta");
+        parsed && parsed->is_object()) {
+      auto read_field = [&](std::string_view key, std::string& dst) {
+        if (const auto* v = parsed->find(key); v != nullptr && v->is_string()) {
+          dst = *v->as_string();
+        }
+      };
+      read_field("prefix", st->chatml_meta.prefix);
+      read_field("role_prefix", st->chatml_meta.role_prefix);
+      read_field("mid", st->chatml_meta.mid);
+      read_field("suffix", st->chatml_meta.suffix);
+      read_field("gen_prompt", st->chatml_meta.gen_prompt);
+    }
+  }
+
+  // Pre-compute worst-case decoded UTF-8 bytes per token (including potential
+  // 3-byte U+FFFD replacement for raw/invalid bytes) for admission-time commit
+  // capacity reservation.
+  {
+    const std::uint32_t dflags = h.decode_flags;
+    std::string raw_buf;
+    std::size_t max_skip = 1;
+    std::size_t max_with = 1;
+    for (std::uint32_t id = 0; id < h.defined_vocab_size; ++id) {
+      const auto& tok = st->tokens[id];
+      if ((tok.flags & token_flags::kUnused) != 0) {
+        continue;
+      }
+      const bool is_special = (tok.flags & token_flags::kSpecial) != 0;
+      const std::string_view piece = st->token_string(id);
+      const bool raw_append = is_special ||
+                              (tok.flags & token_flags::kAdded) != 0 ||
+                              (dflags & decode_flags::kRawBytes) != 0;
+      raw_buf.clear();
+      if (!raw_append && (dflags & decode_flags::kByteLevel) != 0) {
+        byte_level_decode(piece, raw_buf);
+      } else if (!raw_append && (dflags & decode_flags::kByteFallback) != 0 &&
+                 (tok.flags & token_flags::kByteFallback) != 0) {
+        if (const auto b = parse_byte_fallback_token(piece)) {
+          raw_buf.push_back(static_cast<char>(*b));
+        } else {
+          raw_buf.assign(piece.data(), piece.size());
+        }
+      } else {
+        raw_buf.assign(piece.data(), piece.size());
+      }
+      // Upper bound on valid UTF-8 emitted bytes: valid scalar keeps its byte
+      // length; any invalid or incomplete byte can emit at most 3 bytes
+      // (U+FFFD).
+      std::size_t emitted_bound = 0;
+      std::size_t pos = 0;
+      while (pos < raw_buf.size()) {
+        const std::size_t len = utf8_char_len(raw_buf, pos);
+        if (len > 0) {
+          emitted_bound += len;
+          pos += len;
+        } else {
+          emitted_bound += 3;
+          ++pos;
+        }
+      }
+      max_with = std::max(max_with, emitted_bound);
+      if (!is_special) {
+        max_skip = std::max(max_skip, emitted_bound);
+      }
+    }
+    st->max_decoded_bytes_skip_special = max_skip;
+    st->max_decoded_bytes_with_special = max_with;
+  }
+
   return st;
 }
 
 Result<void> encode_segment_into(const PreparedTokenizer::State& state,
                                  std::string_view text, bool allow_special,
                                  EncodingScratch::State& scratch,
-                                 std::vector<std::uint32_t>& out_ids) {
+                                 TokenSink& out_ids) {
   if (text.empty()) {
     return {};
   }
@@ -888,7 +982,9 @@ Result<void> encode_segment_into(const PreparedTokenizer::State& state,
         return ok;
       }
     }
-    out_ids.push_back(matched->token_id);
+    if (!out_ids.push(matched->token_id)) {
+      return output_limit_error();
+    }
     pos = match_end;
     ordinary_start = match_end;
   }
@@ -906,6 +1002,11 @@ Result<void> encode_segment_into(const PreparedTokenizer::State& state,
 }  // namespace detail
 
 // --- EncodingScratch & EncodingScratchPool ---------------------------------
+
+std::size_t scratch_arena_backing_bytes(
+    std::size_t logical_scratch_bytes) noexcept {
+  return ScratchBudget::backing_bytes_for(logical_scratch_bytes);
+}
 
 EncodingScratch::EncodingScratch(std::size_t max_input_bytes)
     : EncodingScratch(Config{.max_input_bytes = max_input_bytes,
@@ -927,8 +1028,20 @@ std::size_t EncodingScratch::max_scratch_bytes() const {
   return state_ ? state_->max_scratch_bytes : 0;
 }
 
+std::size_t EncodingScratch::backing_bytes() const {
+  return state_ ? state_->budget.backing_bytes() : 0;
+}
+
 std::uint64_t EncodingScratch::allocated_bytes() const {
   return state_ ? state_->allocated_bytes() : 0;
+}
+
+std::uint64_t EncodingScratch::peak_allocated_bytes() const {
+#ifdef METALLM_DIAGNOSTICS
+  return state_ ? state_->peak_allocated_bytes() : 0;
+#else
+  return 0;
+#endif
 }
 
 void EncodingScratch::clear() noexcept {
@@ -954,14 +1067,26 @@ struct EncodingScratchPool::Lease::PoolState {
   // an existing element and never throws.
   std::vector<std::unique_ptr<EncodingScratch>> slots;
   std::size_t free_count = 0;
+#ifdef METALLM_DIAGNOSTICS
+  std::size_t peak_in_use = 0;
+  std::uint64_t peak_scratch_bytes = 0;
+#endif
 
   void return_slot(std::unique_ptr<EncodingScratch> scratch) noexcept {
     if (!scratch) {
       return;
     }
+#ifdef METALLM_DIAGNOSTICS
+    const std::uint64_t slot_peak = scratch->peak_allocated_bytes();
+#endif
     scratch->clear();
     {
       const std::scoped_lock lock(mutex);
+#ifdef METALLM_DIAGNOSTICS
+      if (slot_peak > peak_scratch_bytes) {
+        peak_scratch_bytes = slot_peak;
+      }
+#endif
       if (free_count < slots.size()) {
         slots[free_count++] = std::move(scratch);
       }
@@ -1019,27 +1144,63 @@ std::size_t EncodingScratchPool::available() const {
   return state_->free_count;
 }
 
+std::size_t EncodingScratchPool::peak_in_use() const {
+#ifdef METALLM_DIAGNOSTICS
+  const std::scoped_lock lock(state_->mutex);
+  return state_->peak_in_use;
+#else
+  return 0;
+#endif
+}
+
+std::uint64_t EncodingScratchPool::peak_scratch_bytes() const {
+#ifdef METALLM_DIAGNOSTICS
+  const std::scoped_lock lock(state_->mutex);
+  std::uint64_t peak = state_->peak_scratch_bytes;
+  for (std::size_t i = 0; i < state_->free_count; ++i) {
+    if (state_->slots[i]) {
+      peak = std::max(peak, state_->slots[i]->peak_allocated_bytes());
+    }
+  }
+  return peak;
+#else
+  return 0;
+#endif
+}
+
 Result<EncodingScratchPool::Lease> EncodingScratchPool::acquire(
     const std::stop_token& stop) const {
   std::unique_lock lock(state_->mutex);
   const bool ok =
       state_->cv.wait(lock, stop, [&] { return state_->free_count > 0; });
   if (!ok) {
-    return internal::fail(kStage, ErrorCode::kCancelled,
-                          "scratch acquisition cancelled");
+    return internal::fail_static(kStage, ErrorCode::kCancelled,
+                                 "scratch acquisition cancelled");
   }
   auto scratch = std::move(state_->slots[--state_->free_count]);
+#ifdef METALLM_DIAGNOSTICS
+  const std::size_t in_use = state_->max_concurrent - state_->free_count;
+  if (in_use > state_->peak_in_use) {
+    state_->peak_in_use = in_use;
+  }
+#endif
   return Lease(state_, std::move(scratch));
 }
 
 Result<EncodingScratchPool::Lease> EncodingScratchPool::try_acquire() const {
   const std::scoped_lock lock(state_->mutex);
   if (state_->free_count == 0) {
-    return internal::fail(kStage, ErrorCode::kBusy,
-                          "all encoding scratch slots are busy", {},
-                          Retryability::kTransient);
+    return internal::fail_static(kStage, ErrorCode::kBusy,
+                                 "all encoding scratch slots are busy",
+                                 Retryability::kTransient);
   }
   auto scratch = std::move(state_->slots[--state_->free_count]);
+#ifdef METALLM_DIAGNOSTICS
+  const std::size_t in_use = state_->max_concurrent - state_->free_count;
+  if (in_use > state_->peak_in_use) {
+    state_->peak_in_use = in_use;
+  }
+#endif
   return Lease(state_, std::move(scratch));
 }
 
@@ -1153,36 +1314,46 @@ std::optional<std::uint32_t> PreparedTokenizer::token_id(
   return state_->lookup_vocab(token);
 }
 
-Result<std::vector<std::uint32_t>> PreparedTokenizer::encode_ordinary(
-    std::string_view text, EncodingScratch& scratch, bool add_bos) const {
-  std::vector<std::uint32_t> out;
-  out.reserve(text.size() / 3 + 4);
+std::size_t PreparedTokenizer::max_decoded_bytes_per_token(
+    bool skip_special_tokens) const noexcept {
+  return skip_special_tokens ? state_->max_decoded_bytes_skip_special
+                             : state_->max_decoded_bytes_with_special;
+}
+
+Result<std::size_t> PreparedTokenizer::encode_ordinary(
+    std::string_view text, EncodingScratch& scratch,
+    std::span<std::uint32_t> out_ids, bool add_bos) const {
+  auto sink = detail::TokenSink::from_span(out_ids);
   if (add_bos && state_->header.bos_token != detail::kNoToken) {
-    out.push_back(state_->header.bos_token);
+    if (!sink.push(state_->header.bos_token)) {
+      return std::unexpected(output_limit_error().error());
+    }
   }
   if (auto ok = detail::encode_segment_into(*state_, text,
                                             /*allow_special=*/false,
-                                            scratch.state(), out);
+                                            scratch.state(), sink);
       !ok) {
     return std::unexpected(ok.error());
   }
-  return out;
+  return sink.count;
 }
 
-Result<std::vector<std::uint32_t>> PreparedTokenizer::encode_with_specials(
-    std::string_view text, EncodingScratch& scratch, bool add_bos) const {
-  std::vector<std::uint32_t> out;
-  out.reserve(text.size() / 3 + 4);
+Result<std::size_t> PreparedTokenizer::encode_with_specials(
+    std::string_view text, EncodingScratch& scratch,
+    std::span<std::uint32_t> out_ids, bool add_bos) const {
+  auto sink = detail::TokenSink::from_span(out_ids);
   if (add_bos && state_->header.bos_token != detail::kNoToken) {
-    out.push_back(state_->header.bos_token);
+    if (!sink.push(state_->header.bos_token)) {
+      return std::unexpected(output_limit_error().error());
+    }
   }
   if (auto ok = detail::encode_segment_into(*state_, text,
                                             /*allow_special=*/true,
-                                            scratch.state(), out);
+                                            scratch.state(), sink);
       !ok) {
     return std::unexpected(ok.error());
   }
-  return out;
+  return sink.count;
 }
 
 EncodingScratch PreparedTokenizer::create_scratch() const {

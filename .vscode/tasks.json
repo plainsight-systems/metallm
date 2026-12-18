@@ -23,9 +23,8 @@
     {
       "label": "metallm: test host",
       "type": "process",
-      "command": "${workspaceFolder}/scripts/editor/ctest.sh",
-      "args": ["--preset", "debug"],
-      "dependsOn": "metallm: build debug",
+      "command": "${workspaceFolder}/scripts/editor/tool.sh",
+      "args": ["${workspaceFolder}/scripts/check.sh", "edit"],
       "group": {"kind": "test", "isDefault": true},
       "problemMatcher": []
     },
@@ -39,10 +38,17 @@
       "problemMatcher": []
     },
     {
-      "label": "metallm: check debug",
+      "label": "metallm: check complete",
       "type": "process",
       "command": "${workspaceFolder}/scripts/editor/tool.sh",
-      "args": ["${workspaceFolder}/scripts/check.sh", "debug"],
+      "args": ["${workspaceFolder}/scripts/check.sh", "complete"],
+      "problemMatcher": "$gcc"
+    },
+    {
+      "label": "metallm: check complete with allocations",
+      "type": "process",
+      "command": "${workspaceFolder}/scripts/editor/tool.sh",
+      "args": ["${workspaceFolder}/scripts/check.sh", "complete", "--alloc"],
       "problemMatcher": "$gcc"
     },
     {

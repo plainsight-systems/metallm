@@ -1,0 +1,1418 @@
+// Repository-owned local steady-state allocation diagnostic harness.
+// Built ONLY under METALLM_DIAGNOSTICS=ON (excluded from Release and CI).
+//
+// Measures the single canonical allocation-free public API end-to-end:
+//   - Session::submit / InferenceEngine::generate / GenerationRequest
+//     (next_output, wait, cancel)
+//   - Session::messages / Session::committed_tokens
+//   - PreparedTokenizer::encode_ordinary / encode_prompt /
+//     encode_prompt_append / decode_all
+//   - SequenceCachePool::publish_shared_prefix / store_private /
+//     find_shared_prefix / pin / TurnExecutionSink::on_state_update /
+//     TurnCancellation
+//
+// Every steady-state scenario MUST report 0 metallm heap allocations and pass
+// all outcome assertions. External framework/ICU allocations (e.g.
+// NSRegularExpression on Qwen BPE) are tracked and reported separately.
+//
+// Exits non-zero (2) if the positive control fails to detect deliberate heap
+// allocations, or (1) if any steady-state scenario allocates in metallm or
+// fails an outcome assertion.
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "core/alloc_diag.hpp"
+#include "metallm/inference/session.hpp"
+#include "metallm/models/adapter.hpp"
+#include "metallm/models/store.hpp"
+#include "metallm/tokenizer/tokenizer.hpp"
+#include "support/fixtures.hpp"
+
+namespace diag = metallm::diag;
+namespace testing = metallm::testing;
+using metallm::Encoding;
+using metallm::Error;
+using metallm::ErrorCode;
+using metallm::Result;
+using metallm::Retryability;
+using metallm::inference::EngineConfig;
+using metallm::inference::FinishReason;
+using metallm::inference::GenerationOptions;
+using metallm::inference::InferenceEngine;
+using metallm::inference::ResumeWorkspace;
+using metallm::inference::SequenceCachePool;
+using metallm::inference::SequenceCacheUpdate;
+using metallm::inference::SessionOptions;
+using metallm::inference::StateOwnerCheckpoint;
+using metallm::inference::TurnCancellation;
+using metallm::inference::TurnExecutionInput;
+using metallm::inference::TurnExecutionSink;
+using metallm::inference::TurnExecutor;
+using metallm::models::AdapterRegistry;
+using metallm::models::ContainerFormat;
+using metallm::models::FullHistoryKvState;
+using metallm::models::inspect;
+using metallm::models::ModelStore;
+using metallm::models::ResolvedModel;
+using metallm::models::StateRole;
+using metallm::models::StateSpec;
+using metallm::models::TokenizerSpec;
+using metallm::tokenizer::DecodeStreamOptions;
+using metallm::tokenizer::EncodingScratch;
+using metallm::tokenizer::EncodingScratchPool;
+using metallm::tokenizer::MessageRole;
+using metallm::tokenizer::PreparedTokenizer;
+using metallm::tokenizer::PromptMessage;
+using metallm::tokenizer::PromptOptions;
+using metallm::tokenizer::PromptSegment;
+using metallm::tokenizer::TerminationReason;
+using metallm::tokenizer::ToolCall;
+using metallm::tokenizer::ToolDefinition;
+namespace fs = std::filesystem;
+
+namespace {
+
+thread_local bool g_in_alloc_hook = false;
+
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) void
+metallm_diag_record_c_alloc(std::size_t bytes) {
+  if (!g_in_alloc_hook) {
+    g_in_alloc_hook = true;
+    diag::record_host_alloc(bytes);
+    g_in_alloc_hook = false;
+  }
+}
+
+void* operator new(std::size_t sz) {
+  const bool top = !g_in_alloc_hook;
+  if (top) {
+    g_in_alloc_hook = true;
+    diag::record_host_alloc(sz);
+  }
+  void* p = std::malloc(sz == 0 ? 1 : sz);
+  if (top) g_in_alloc_hook = false;
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+
+void* operator new[](std::size_t sz) { return ::operator new(sz); }
+
+void* operator new(std::size_t sz, std::align_val_t al) {
+  const bool top = !g_in_alloc_hook;
+  if (top) {
+    g_in_alloc_hook = true;
+    diag::record_host_alloc(sz);
+  }
+  void* p = nullptr;
+  const std::size_t a = std::max(static_cast<std::size_t>(al), sizeof(void*));
+  const int rc = ::posix_memalign(&p, a, sz == 0 ? a : sz);
+  if (top) g_in_alloc_hook = false;
+  if (rc != 0 || !p) throw std::bad_alloc();
+  return p;
+}
+
+void* operator new[](std::size_t sz, std::align_val_t al) {
+  return ::operator new(sz, al);
+}
+
+void* operator new(std::size_t sz, const std::nothrow_t&) noexcept {
+  const bool top = !g_in_alloc_hook;
+  if (top) {
+    g_in_alloc_hook = true;
+    diag::record_host_alloc(sz);
+  }
+  void* p = std::malloc(sz == 0 ? 1 : sz);
+  if (top) g_in_alloc_hook = false;
+  return p;
+}
+
+void* operator new[](std::size_t sz, const std::nothrow_t& nt) noexcept {
+  return ::operator new(sz, nt);
+}
+
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept {
+  std::free(p);
+}
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept {
+  std::free(p);
+}
+
+namespace {
+
+class ZeroAllocTurnExecutor final : public TurnExecutor {
+ public:
+  std::vector<std::uint32_t> tokens;
+  std::vector<std::uint32_t> state_owner_ids;
+  bool emit_state_update_view = false;
+  std::atomic<bool> block_on_gate{false};
+  std::atomic<std::uint32_t> hold_delay_us{0};
+  mutable std::atomic<std::uint32_t> calls{0};
+  mutable std::mutex gate_mutex;
+  mutable std::condition_variable gate_cv;
+  mutable bool gate_open = false;
+  mutable std::atomic<std::uint32_t> waiting_on_gate{0};
+
+  void reset_gate(bool block) {
+    const std::scoped_lock lock(gate_mutex);
+    gate_open = false;
+    waiting_on_gate.store(0, std::memory_order_release);
+    block_on_gate.store(block, std::memory_order_release);
+  }
+
+  void wait_until_gated() const {
+    while (waiting_on_gate.load(std::memory_order_acquire) == 0) {
+      std::this_thread::yield();
+    }
+  }
+
+  Result<void> run_turn(const TurnExecutionInput& input,
+                        TurnExecutionSink& sink,
+                        const TurnCancellation& cancel) const override {
+    calls.fetch_add(1, std::memory_order_relaxed);
+    const std::size_t prefill_pos = input.prompt_tokens.size();
+    sink.on_prefill_complete(prefill_pos);
+
+    if (block_on_gate.load(std::memory_order_acquire)) {
+      std::unique_lock lock(gate_mutex);
+      waiting_on_gate.fetch_add(1, std::memory_order_release);
+      (void)cancel.wait(gate_cv, lock, [&] { return gate_open; });
+      waiting_on_gate.fetch_sub(1, std::memory_order_release);
+      if (cancel.stop_requested()) {
+        return {};
+      }
+    }
+
+    const std::uint32_t delay = hold_delay_us.load(std::memory_order_relaxed);
+    for (const std::uint32_t id : tokens) {
+      if (cancel.stop_requested()) {
+        break;
+      }
+      if (delay > 0) {
+        std::this_thread::sleep_for(std::chrono::microseconds(delay));
+      }
+      if (!sink.on_token(id, true)) {
+        break;
+      }
+    }
+
+    if (emit_state_update_view && !cancel.stop_requested() &&
+        !state_owner_ids.empty()) {
+      std::array<StateOwnerCheckpoint, 128> owners{};
+      const std::size_t n = std::min(state_owner_ids.size(), owners.size());
+      for (std::size_t i = 0; i < n; ++i) {
+        owners[i] = StateOwnerCheckpoint{.state_id = state_owner_ids[i],
+                                         .processed_position = prefill_pos,
+                                         .checkpoint_positions = {},
+                                         .earliest_retained_position = 0};
+      }
+      const SequenceCacheUpdate upd{.cached_tokens = input.prompt_tokens,
+                                    .processed_tokens = prefill_pos,
+                                    .has_next_token_logits = false,
+                                    .state_owners = std::span(owners.data(), n),
+                                    .storage_generation = 1};
+      sink.on_state_update(upd);
+    }
+    return {};
+  }
+};
+
+struct LoadedModel {
+  std::unique_ptr<testing::TempDir> store_dir;
+  std::optional<ModelStore> store;
+  ResolvedModel model;
+  std::shared_ptr<const PreparedTokenizer> tokenizer;
+};
+
+std::string build_synthetic_byte_tokenizer_json(
+    const std::vector<std::pair<std::uint32_t, std::string>>& specials) {
+  static const auto kByteToCp = []() {
+    std::array<std::uint32_t, 256> m{};
+    std::array<bool, 256> direct{};
+    for (int b = 33; b <= 126; ++b) direct[static_cast<std::size_t>(b)] = true;
+    for (int b = 161; b <= 172; ++b) direct[static_cast<std::size_t>(b)] = true;
+    for (int b = 174; b <= 255; ++b) direct[static_cast<std::size_t>(b)] = true;
+    std::uint32_t extra = 0;
+    for (int b = 0; b < 256; ++b) {
+      if (direct[static_cast<std::size_t>(b)]) {
+        m[static_cast<std::size_t>(b)] = static_cast<std::uint32_t>(b);
+      } else {
+        m[static_cast<std::size_t>(b)] = 256U + extra++;
+      }
+    }
+    return m;
+  }();
+  auto esc = [](std::uint32_t cp) -> std::string {
+    if (cp == '"') return "\\\"";
+    if (cp == '\\') return "\\\\";
+    std::string out;
+    if (cp <= 0x7F) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+      out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+      out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else {
+      out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+      out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+      out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+    return out;
+  };
+
+  std::string vocab = "{";
+  for (std::uint32_t b = 0; b < 256; ++b) {
+    if (b > 0) vocab += ",";
+    vocab += "\"" + esc(kByteToCp[b]) + "\":" + std::to_string(b);
+  }
+  std::string added = "[";
+  for (std::size_t i = 0; i < specials.size(); ++i) {
+    const auto& [id, text] = specials[i];
+    if (i > 0) added += ",";
+    added += "{\"id\":" + std::to_string(id) + ",\"content\":\"";
+    for (char c : text) {
+      if (c == '"' || c == '\\') added.push_back('\\');
+      added.push_back(c);
+    }
+    added += "\",\"special\":true}";
+  }
+  vocab += "}";
+  added += "]";
+  return R"({"normalizer":{"type":"NFC"},"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":false,"use_regex":false},"added_tokens":)" +
+         added + R"(,"model":{"type":"BPE","vocab":)" + vocab +
+         R"(,"merges":[]}})";
+}
+
+LoadedModel build_synthetic_model(std::string_view family_tag) {
+  const std::string include_builtin =
+      family_tag == "qwen4" ? "metallm/qwen4_compat"
+                            : "metallm/" + std::string(family_tag);
+  LoadedModel out;
+  out.store_dir = std::make_unique<testing::TempDir>();
+  out.store = testing::open_store(out.store_dir->path());
+
+  std::vector<std::pair<std::uint32_t, std::string>> specials;
+  std::uint32_t eos_id = 258;
+  std::optional<std::uint32_t> bos_id;
+  if (include_builtin == "metallm/gemma4") {
+    specials = {{256, "<bos>"},
+                {257, "<eos>"},
+                {258, "<|turn>"},
+                {259, "<turn|>"},
+                {260, "<|think|>"},
+                {261, "<|channel>"},
+                {262, "<channel|>"},
+                {263, "<|tool>"},
+                {264, "<tool|>"},
+                {265, "<|tool_call>"},
+                {266, "<tool_call|>"},
+                {267, "<|tool_response>"},
+                {268, "<tool_response|>"},
+                {269, "<|\"|>"}};
+    bos_id = 256;
+    eos_id = 257;
+  } else {
+    specials = {{256, "<|endoftext|>"},   {257, "<|im_start|>"},
+                {258, "<|im_end|>"},      {259, "<think>"},
+                {260, "</think>"},        {261, "<tool_call>"},
+                {262, "</tool_call>"},    {263, "<tool_response>"},
+                {264, "</tool_response>"}};
+    eos_id = 258;
+  }
+  const std::uint32_t vocab_size =
+      static_cast<std::uint32_t>(256U + specials.size());
+
+  const std::string tok_json = build_synthetic_byte_tokenizer_json(specials);
+  const std::string tok_cfg =
+      "{\"chat_template\":\"{% include '" + include_builtin + "' %}\"}";
+  std::vector<std::byte> minimal_st(10, std::byte{0});
+  minimal_st[0] = std::byte{2};  // little-endian uint64 header length = 2
+  minimal_st[8] = std::byte{'{'};
+  minimal_st[9] = std::byte{'}'};
+  std::vector<testing::InMemoryFile> files = {
+      {"model.safetensors", std::move(minimal_st)},
+      {"tokenizer.json", testing::to_bytes(tok_json)},
+      {"tokenizer_config.json", testing::to_bytes(tok_cfg)},
+  };
+  auto art = testing::import_files(*out.store, files).value();
+
+  std::vector<std::uint32_t> tok_indices;
+  std::optional<std::uint32_t> tpl_idx;
+  for (std::uint32_t idx = 0; idx < art.manifest().files.size(); ++idx) {
+    const auto& p = art.manifest().files[idx].path;
+    if (p == "tokenizer.json" || p == "tokenizer_config.json") {
+      tok_indices.push_back(idx);
+    }
+    if (p == "tokenizer_config.json") {
+      tpl_idx = idx;
+    }
+  }
+
+  out.model.artifact.manifest = art.manifest();
+  out.model.artifact.format = ContainerFormat::kSafetensors;
+  out.model.family = std::string(family_tag);
+  out.model.architecture = "SyntheticCausalLM";
+  out.model.hidden_size = 64;
+  out.model.vocabulary_size = vocab_size;
+  out.model.max_context = 4096;
+  out.model.state.push_back(
+      StateSpec{.id = 0,
+                .role = StateRole::kKeyValueCache,
+                .reset_token_id = {},
+                .geometry = FullHistoryKvState{.key_value_heads = 2,
+                                               .key_dimension = 8,
+                                               .value_dimension = 8,
+                                               .distinct_k_and_v = true},
+                .alias_of_state = {}});
+  out.model.tokenizer =
+      TokenizerSpec{.source = TokenizerSpec::Source::kTokenizerJson,
+                    .model = std::string(family_tag),
+                    .vocabulary_size = vocab_size,
+                    .file_indices = std::move(tok_indices),
+                    .compat_file_indices = {},
+                    .bos_token = bos_id,
+                    .pad_token = {},
+                    .eos_tokens = {eos_id},
+                    .chat_template_file = tpl_idx,
+                    .chat_template_key = "tokenizer_config.json:chat_template"};
+
+  auto tok_res = PreparedTokenizer::load(*out.store, out.model);
+  if (!tok_res) {
+    std::cerr << "FATAL: synthetic tokenizer load failed for " << family_tag
+              << ": " << tok_res.error().detail << "\n";
+    std::exit(3);
+  }
+  out.tokenizer = std::move(*tok_res);
+  return out;
+}
+
+std::optional<LoadedModel> try_load_real_model(const fs::path& fixtures_root,
+                                               const std::string& name) {
+  const fs::path base = fixtures_root / "tokenization-and-sessions";
+  const fs::path dir =
+      fixtures_root / "model-architecture-coverage/probe-inputs" / name;
+  if (!fs::is_directory(dir) || !fs::is_regular_file(dir.string() + ".tsv")) {
+    return std::nullopt;
+  }
+
+  LoadedModel out;
+  out.store_dir = std::make_unique<testing::TempDir>();
+  out.store = testing::open_store(out.store_dir->path());
+
+  std::vector<testing::InMemoryFile> files;
+  for (const auto& f : fs::recursive_directory_iterator(dir)) {
+    if (!f.is_regular_file()) continue;
+    const auto path = fs::relative(f.path(), dir).string();
+    fs::path payload = base / "inputs" / name / path;
+    if (path.starts_with("tokenizer-compat/")) {
+      payload = base / "independent-assets" / path;
+    }
+    std::ifstream s(fs::is_regular_file(payload) ? payload : f.path(),
+                    std::ios::binary);
+    files.push_back({path, testing::to_bytes(std::string(
+                               std::istreambuf_iterator<char>(s), {}))});
+  }
+  auto art = testing::import_files(*out.store, files).value();
+  auto insp = inspect(art, {}).value();
+  auto desc = insp.description();
+  if (!desc.tensors) {
+    throw std::runtime_error("Missing tensor metadata for " + name);
+  }
+  auto& tensors = *desc.tensors;
+  std::ifstream shapes(dir.string() + ".tsv");
+  std::string n;
+  std::size_t rank = 0;
+  while (shapes >> n >> rank) {
+    const auto idx = tensors.find(n);
+    if (!idx) {
+      std::string detail = "Unknown fixture tensor ";
+      detail.append(n).append(" for ").append(name);
+      throw std::runtime_error(detail);
+    }
+    auto& t = tensors.tensors[*idx];
+    t.dims.resize(rank);
+    t.byte_extent = t.encoding == Encoding::kI64 ? 8 : 2;
+    for (auto& v : t.dims) {
+      shapes >> v;
+      t.byte_extent *= v;
+    }
+  }
+  std::unordered_map<unsigned, std::uint64_t> offsets;
+  for (auto& t : tensors.tensors) {
+    auto& st = tensors.storages[t.storage];
+    t.byte_offset = offsets[st.file_index];
+    offsets[st.file_index] += t.byte_extent;
+    st.offset = 0;
+    st.length = offsets[st.file_index];
+    desc.manifest.files[st.file_index].length = st.length;
+  }
+  out.model = AdapterRegistry::default_adapters().resolve(desc).value();
+  out.tokenizer = PreparedTokenizer::load(*out.store, out.model).value();
+  return out;
+}
+
+struct Totals {
+  std::uint64_t metallm_calls = 0;
+  std::uint64_t metallm_bytes = 0;
+  std::uint64_t framework_calls = 0;
+  std::uint64_t framework_bytes = 0;
+  std::uint64_t caller_calls = 0;
+  std::uint64_t caller_bytes = 0;
+  std::uint64_t device_calls = 0;
+  std::uint64_t device_bytes = 0;
+};
+
+Totals summarize(const diag::AllocSnapshot& snap) noexcept {
+  Totals t;
+  for (std::size_t p = 0; p < diag::kPhaseCount; ++p) {
+    t.metallm_calls += snap.by_owner_phase[0][p].alloc_calls;
+    t.metallm_bytes += snap.by_owner_phase[0][p].alloc_bytes;
+    t.framework_calls += snap.by_owner_phase[1][p].alloc_calls;
+    t.framework_bytes += snap.by_owner_phase[1][p].alloc_bytes;
+    t.caller_calls += snap.by_owner_phase[2][p].alloc_calls;
+    t.caller_bytes += snap.by_owner_phase[2][p].alloc_bytes;
+    t.device_calls += snap.by_owner_phase[0][p].device_alloc_calls;
+    t.device_bytes += snap.by_owner_phase[0][p].device_alloc_bytes;
+  }
+  return t;
+}
+
+struct HarnessState {
+  std::size_t passed = 0;
+  std::size_t failed = 0;
+
+  void report(std::string_view label, const diag::AllocSnapshot& snap,
+              bool enforce_zero_metallm, bool outcome_ok,
+              std::string_view outcome_detail) {
+    const Totals t = summarize(snap);
+    const bool alloc_ok =
+        !enforce_zero_metallm || (t.metallm_calls == 0 && t.device_calls == 0);
+    const bool ok = alloc_ok && outcome_ok;
+    if (ok) {
+      ++passed;
+    } else {
+      ++failed;
+    }
+    std::cout << (ok ? "[PASS] " : "[FAIL] ") << label << "\n"
+              << "  metallm=" << t.metallm_calls << "/" << t.metallm_bytes
+              << "B | framework=" << t.framework_calls << "/"
+              << t.framework_bytes << "B | caller=" << t.caller_calls << "/"
+              << t.caller_bytes << "B | device=" << t.device_calls << "/"
+              << t.device_bytes << "B | outcome=" << outcome_detail << "\n";
+    if (!alloc_ok) {
+      for (std::size_t p = 0; p < diag::kPhaseCount; ++p) {
+        const auto& b = snap.by_owner_phase[0][p];
+        if (b.alloc_calls == 0 && b.device_alloc_calls == 0) continue;
+        std::cout << "    [metallm/"
+                  << diag::phase_name(static_cast<diag::AllocPhase>(p))
+                  << "] calls=" << b.alloc_calls << " bytes=" << b.alloc_bytes
+                  << " first=" << diag::symbolize_site(b.first_site) << "\n";
+      }
+    }
+  }
+};
+
+template <typename Fn>
+diag::AllocSnapshot measure_scenario(Fn&& fn) {
+  diag::reset_stats();
+  diag::set_current_context(
+      diag::DiagContext{.owner = diag::AllocOwner::kCaller,
+                        .phase = diag::AllocPhase::kUnattributed,
+                        .request_id = diag::kSharedBatchRequestId});
+  diag::begin_window();
+  fn();
+  diag::end_window();
+  return diag::snapshot_stats();
+}
+
+constexpr std::array<ToolDefinition, 2> kToolDefs = {
+    ToolDefinition{
+        .name = "get_weather",
+        .description =
+            "Return the current weather forecast for a requested location.",
+        .parameters_json =
+            R"({"type":"object","properties":{"location":{"type":"string","description":"City and country"},"unit":{"type":"string","enum":["celsius","fahrenheit"]},"days":{"type":"integer"}},"required":["location"]})",
+        .raw_json = {}},
+    ToolDefinition{
+        .name = {},
+        .description = {},
+        .parameters_json = {},
+        .raw_json =
+            R"({"type":"function","function":{"name":"lookup_stock","description":"Look up a ticker quote","parameters":{"type":"object","properties":{"symbol":{"type":"string"},"meta":{"type":"object","properties":{"exchange":{"type":"string"}},"required":["exchange"]}},"required":["symbol"]}}})"}};
+
+PromptOptions make_tool_options() {
+  PromptOptions opts;
+  opts.tools = kToolDefs;
+  return opts;
+}
+
+PromptMessage message(MessageRole role, std::string_view content) {
+  PromptMessage msg;
+  msg.role = role;
+  msg.content = content;
+  return msg;
+}
+
+void run_tool_suite(HarnessState& hs, std::string_view tag, LoadedModel& lm,
+                    const std::vector<std::uint32_t>& reply_ids,
+                    std::vector<char>& read_buf) {
+  auto exec = std::make_shared<ZeroAllocTurnExecutor>();
+  exec->tokens = reply_ids;
+  exec->emit_state_update_view = true;
+  for (const auto& sp : lm.model.state) {
+    if (!sp.alias_of_state.has_value()) {
+      exec->state_owner_ids.push_back(sp.id);
+    }
+  }
+  EngineConfig cfg;
+  cfg.model = lm.model;
+  cfg.tokenizer = lm.tokenizer;
+  cfg.worker_limit = 1;
+  cfg.max_context_tokens = std::min<std::uint64_t>(lm.model.max_context, 32768);
+  cfg.executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg)).value();
+
+  const PromptOptions tool_opts = make_tool_options();
+  const GenerationOptions gopts{};
+
+  // 1. Stateless turn with tool schemas (parameters_json + raw_json).
+  {
+    const std::array<PromptMessage, 1> msgs{
+        {message(MessageRole::kUser, "What is the weather in Tokyo?")}};
+    bool ok = false;
+    std::size_t got = 0;
+    auto snap = measure_scenario([&] {
+      auto h = engine->generate(msgs, tool_opts, gopts).value();
+      while (h.next_output(read_buf)) {
+      }
+      const auto& r = h.wait();
+      ok = (r.finish_reason == FinishReason::kEosToken ||
+            r.finish_reason == FinishReason::kTokenLimit) &&
+           !r.assistant_text.empty() && !r.has_error;
+      got = r.assistant_text.size();
+    });
+    hs.report(std::string(tag) + "_tool_schema_stateless", snap, true, ok,
+              "bytes=" + std::to_string(got));
+  }
+
+  // 2. Stateless multi-turn tool-call + tool-response history.
+  {
+    const std::array<ToolCall, 1> tcs{
+        {{.id = "call_1",
+          .name = "get_weather",
+          .arguments_json =
+              R"({"location":"Tokyo","unit":"celsius","days":3,"nested":{"z":1,"a":[true,false,null,2.5]}})"}}};
+    const std::array<PromptMessage, 3> history{
+        {message(MessageRole::kUser, "Check Tokyo weather for 3 days."),
+         {.role = MessageRole::kAssistant,
+          .content = "",
+          .reasoning_content = {},
+          .tool_calls = tcs,
+          .tool_call_id = {},
+          .name = {}},
+         {.role = MessageRole::kTool,
+          .content = R"({"temp_c":21,"condition":"clear"})",
+          .reasoning_content = {},
+          .tool_calls = {},
+          .tool_call_id = std::string_view("call_1"),
+          .name = std::string_view("get_weather")}}};
+    bool ok = false;
+    std::size_t got = 0;
+    auto snap = measure_scenario([&] {
+      auto h = engine->generate(history, tool_opts, gopts).value();
+      while (h.next_output(read_buf)) {
+      }
+      const auto& r = h.wait();
+      ok = (r.finish_reason == FinishReason::kEosToken ||
+            r.finish_reason == FinishReason::kTokenLimit) &&
+           !r.assistant_text.empty() && !r.has_error;
+      got = r.assistant_text.size();
+    });
+    hs.report(std::string(tag) + "_tool_call_and_response_history", snap, true,
+              ok, "bytes=" + std::to_string(got));
+  }
+
+  // 3. Stateful session with tool schemas + multi-turn follow-up.
+  {
+    SessionOptions sopts;
+    sopts.prompt_options = tool_opts;
+    auto sess = engine->open_session(sopts).value();
+    const auto u1 = message(MessageRole::kUser, "Check weather in Paris.");
+    const auto u2 = message(MessageRole::kUser, "Also check London.");
+    bool ok = false;
+    std::size_t got = 0;
+    auto snap = measure_scenario([&] {
+      auto h1 = sess->submit(u1, gopts).value();
+      while (h1.next_output(read_buf)) {
+      }
+      const bool c1 = h1.wait().turn_committed;
+      auto h2 = sess->submit(u2, gopts).value();
+      while (h2.next_output(read_buf)) {
+      }
+      const auto& r2 = h2.wait();
+      ok = c1 && r2.turn_committed && !r2.assistant_text.empty();
+      got = r2.assistant_text.size();
+    });
+    hs.report(std::string(tag) + "_tool_session_multiturn", snap, true, ok,
+              "bytes=" + std::to_string(got));
+  }
+}
+
+void run_cache_pressure_and_cancel_suite(
+    HarnessState& hs, std::string_view tag, LoadedModel& lm,
+    const std::vector<std::uint32_t>& reply_ids, std::vector<char>& read_buf) {
+  auto exec = std::make_shared<ZeroAllocTurnExecutor>();
+  exec->tokens = reply_ids;
+  exec->emit_state_update_view = true;
+  for (const auto& sp : lm.model.state) {
+    if (!sp.alias_of_state.has_value()) {
+      exec->state_owner_ids.push_back(sp.id);
+    }
+  }
+
+  const auto v1 = message(MessageRole::kUser, "What is 2 + 2?");
+  const auto v2 = message(MessageRole::kUser, "And what is 3 + 3?");
+  const GenerationOptions gopts{};
+
+  // A. Sequence cache pressure: 2-slot pool across 3 sessions + follow-up turns
+  //    + full-pinned pressure fallback + shared prefix publish/lookup.
+  {
+    auto tiny_pool = std::make_shared<SequenceCachePool>(2);
+    EngineConfig cc;
+    cc.model = lm.model;
+    cc.tokenizer = lm.tokenizer;
+    cc.max_context_tokens =
+        std::min<std::uint64_t>(lm.model.max_context, 32768);
+    cc.executor = exec;
+    cc.cache_pool = tiny_pool;
+    auto tiny = InferenceEngine::create(std::move(cc)).value();
+    auto s1 = tiny->open_session({}).value();
+    auto s2 = tiny->open_session({}).value();
+    auto s3 = tiny->open_session({}).value();
+
+    std::uint64_t prev_h1 = 0;
+    for (int j = 0; j < 5; ++j) {
+      auto& target = (j == 1) ? s2 : ((j == 4) ? s3 : s1);
+      bool ok = false;
+      std::uint64_t hid = 0;
+      auto snap = measure_scenario([&] {
+        auto h = target->submit(j < 2 ? v1 : v2, gopts).value();
+        while (h.next_output(read_buf)) {
+        }
+        const auto& r = h.wait();
+        hid = target->cache_handle_id().value_or(0);
+        ok = r.turn_committed && !r.assistant_text.empty() && hid != 0;
+        if (&target == &s1 && j >= 2) {
+          ok = ok && (hid > prev_h1);
+        }
+        if (&target == &s1) {
+          prev_h1 = hid;
+        }
+      });
+      hs.report(
+          std::string(tag) + "_cache_pressure_turn_" + std::to_string(j + 1),
+          snap, true, ok, "handle=" + std::to_string(hid));
+    }
+
+    // Full-pinned cache saturation: pin both slots while s2 runs another turn.
+    auto p1 = tiny_pool->pin(s1->cache_handle_id().value_or(0));
+    auto p2 = tiny_pool->pin(s3->cache_handle_id().value_or(0));
+    {
+      bool ok = false;
+      auto snap = measure_scenario([&] {
+        auto h = s2->submit(v2, gopts).value();
+        while (h.next_output(read_buf)) {
+        }
+        const auto& r = h.wait();
+        ok = r.turn_committed && !r.assistant_text.empty();
+      });
+      hs.report(std::string(tag) + "_cache_all_pinned_fallback", snap, true, ok,
+                "committed=" + std::to_string(ok));
+    }
+    p1 = SequenceCachePool::Lease{};
+    p2 = SequenceCachePool::Lease{};
+
+    // Shared prefix publish + lookup + pin (zero alloc).
+    {
+      ResumeWorkspace ws;
+      ws.reserve(std::max<std::size_t>(exec->state_owner_ids.size(), 16), 8);
+      std::array<StateOwnerCheckpoint, 128> owners{};
+      const std::size_t n =
+          std::min(exec->state_owner_ids.size(), owners.size());
+      for (std::size_t i = 0; i < n; ++i) {
+        owners[i] = StateOwnerCheckpoint{.state_id = exec->state_owner_ids[i],
+                                         .processed_position = 4,
+                                         .checkpoint_positions = {}};
+      }
+      const std::array<std::uint32_t, 4> prefix{10, 11, 12, 13};
+      const SequenceCacheUpdate upd{.cached_tokens = prefix,
+                                    .processed_tokens = 4,
+                                    .has_next_token_logits = false,
+                                    .state_owners = std::span(owners.data(), n),
+                                    .storage_generation = 7};
+      bool ok = false;
+      std::uint64_t sh_id = 0;
+      auto snap = measure_scenario([&] {
+        auto pub = tiny_pool->publish_shared_prefix(
+            "shared-scope", tiny->execution_identity(), upd);
+        if (pub) {
+          sh_id = *pub;
+          auto lease = tiny_pool->find_shared_prefix(
+              tiny->model(), "shared-scope", prefix, tiny->execution_identity(),
+              ws);
+          ok = static_cast<bool>(lease) && lease.handle_id() == sh_id;
+        }
+      });
+      hs.report(std::string(tag) + "_shared_prefix_publish_and_pin", snap, true,
+                ok, "handle=" + std::to_string(sh_id));
+    }
+  }
+
+  // B. Overlapping concurrent requests + slow consumer + repeated cancellation
+  //    (25 consecutive cancels >> 4-slot pool) + live gate + retry commit.
+  {
+    EngineConfig cfg;
+    cfg.model = lm.model;
+    cfg.tokenizer = lm.tokenizer;
+    cfg.worker_limit = 2;
+    cfg.max_in_flight_requests = 4;
+    cfg.max_context_tokens =
+        std::min<std::uint64_t>(lm.model.max_context, 32768);
+    cfg.executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg)).value();
+
+    // Overlapping 2 concurrent sessions.
+    {
+      auto sa = engine->open_session({}).value();
+      auto sb = engine->open_session({}).value();
+      std::vector<char> read_buf_b(read_buf.size());
+      bool ok = false;
+      std::size_t bytes_ab = 0;
+      auto snap = measure_scenario([&] {
+        auto ha = sa->submit(v1, gopts).value();
+        auto hb = sb->submit(v2, gopts).value();
+        while (ha.next_output(read_buf)) {
+        }
+        while (hb.next_output(read_buf_b)) {
+        }
+        const auto& ra = ha.wait();
+        const auto& rb = hb.wait();
+        ok = ra.turn_committed && rb.turn_committed &&
+             !ra.assistant_text.empty() && !rb.assistant_text.empty();
+        bytes_ab = ra.assistant_text.size() + rb.assistant_text.size();
+      });
+      hs.report(std::string(tag) + "_concurrent_2_sessions", snap, true, ok,
+                "bytes=" + std::to_string(bytes_ab));
+    }
+
+    // Slow consumer with 16-byte output ring backpressure.
+    SessionOptions slow;
+    slow.max_output_queue_bytes = 16;
+    auto target = engine->open_session(slow).value();
+    {
+      std::array<char, 8> tiny_dst{};
+      bool ok = false;
+      std::size_t streamed = 0;
+      auto snap = measure_scenario([&] {
+        auto h = target->submit(v1, gopts).value();
+        while (auto n = h.next_output(tiny_dst)) {
+          streamed += *n;
+        }
+        const auto& r = h.wait();
+        ok = r.turn_committed && streamed == r.assistant_text.size() &&
+             streamed > 0;
+      });
+      hs.report(std::string(tag) + "_slow_consumer_ring16", snap, true, ok,
+                "streamed=" + std::to_string(streamed));
+    }
+
+    std::uint64_t total_cancel_allocs = 0;
+    bool all_cancelled = true;
+    diag::AllocSnapshot worst_cancel_snap{};
+    for (int i = 1; i <= 25; ++i) {
+      const bool live_gate = (i % 5 == 0);
+      exec->reset_gate(live_gate);
+      auto snap = measure_scenario([&] {
+        auto h = target->submit(v1, gopts).value();
+        if (live_gate) {
+          exec->wait_until_gated();
+        } else {
+          while (h.queued_output_bytes() == 0 && !h.done()) {
+            std::this_thread::yield();
+          }
+        }
+        h.cancel();
+        const auto& r = h.wait();
+        if (r.finish_reason != FinishReason::kCancelled || r.turn_committed) {
+          all_cancelled = false;
+        }
+      });
+      const Totals t = summarize(snap);
+      if (t.metallm_calls > 0 || t.device_calls > 0) {
+        total_cancel_allocs += t.metallm_calls + t.device_calls;
+        worst_cancel_snap = snap;
+      }
+    }
+    exec->reset_gate(false);
+    hs.report(std::string(tag) + "_repeated_cancel_25x_and_live_gate",
+              worst_cancel_snap, true,
+              all_cancelled && total_cancel_allocs == 0,
+              "cancelled_25=" + std::to_string(all_cancelled) +
+                  " total_allocs=" + std::to_string(total_cancel_allocs));
+
+    bool retry_ok = false;
+    std::size_t retry_bytes = 0;
+    auto retry_snap = measure_scenario([&] {
+      auto h = target->submit(v1, gopts).value();
+      while (h.next_output(read_buf)) {
+      }
+      const auto& r = h.wait();
+      retry_ok = r.turn_committed && !r.assistant_text.empty() && !r.has_error;
+      retry_bytes = r.assistant_text.size();
+    });
+    hs.report(std::string(tag) + "_retry_after_25_cancels", retry_snap, true,
+              retry_ok, "bytes=" + std::to_string(retry_bytes));
+  }
+}
+
+struct EncodeInputs {
+  std::string_view code_69k;
+  std::string_view src_core_concat;
+};
+
+void run_real_model_suite(HarnessState& hs, std::string_view tag,
+                          LoadedModel& lm,
+                          const std::vector<std::uint32_t>& reply_ids,
+                          EncodeInputs inputs, std::vector<char>& read_buf,
+                          std::vector<std::uint32_t>& token_out_buf) {
+  const auto [code_69k, src_core_concat] = inputs;
+  auto exec = std::make_shared<ZeroAllocTurnExecutor>();
+  exec->tokens = reply_ids;
+  exec->emit_state_update_view = true;
+  for (const auto& sp : lm.model.state) {
+    if (!sp.alias_of_state.has_value()) {
+      exec->state_owner_ids.push_back(sp.id);
+    }
+  }
+  EngineConfig cfg;
+  cfg.model = lm.model;
+  cfg.tokenizer = lm.tokenizer;
+  cfg.worker_limit = 1;
+  cfg.max_context_tokens = 32768;
+  cfg.executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg)).value();
+  auto sess = engine->open_session({}).value();
+  const GenerationOptions gopts{
+      .max_output_tokens = 512, .stop_strings = {}, .extra_stop_token_ids = {}};
+  const auto v1 =
+      message(MessageRole::kUser, "What is 2 + 2? Explain briefly.");
+  const auto v2 = message(MessageRole::kUser, "Now multiply that by 5.");
+
+  for (int turn = 1; turn <= 2; ++turn) {
+    bool ok = false;
+    std::size_t got = 0;
+    auto snap = measure_scenario([&] {
+      auto h = sess->submit(turn == 1 ? v1 : v2, gopts).value();
+      while (h.next_output(read_buf)) {
+      }
+      const auto& r = h.wait();
+      ok = r.turn_committed && !r.assistant_text.empty() && !r.has_error;
+      got = r.assistant_text.size();
+    });
+    hs.report(std::string(tag) + "_turn_" + std::to_string(turn), snap, true,
+              ok, "bytes=" + std::to_string(got));
+  }
+
+  // Zero-alloc session history inspection & decode_all.
+  {
+    std::array<PromptMessage, 16> msg_buf{};
+    std::vector<std::uint32_t> tok_buf(4096);
+    std::vector<char> dec_buf(16384);
+    bool ok = false;
+    std::size_t msg_cnt = 0;
+    std::size_t tok_cnt = 0;
+    std::size_t dec_bytes = 0;
+    auto snap = measure_scenario([&] {
+      auto mn = sess->messages(msg_buf);
+      auto tn = sess->committed_tokens(tok_buf);
+      if (mn && tn) {
+        msg_cnt = *mn;
+        tok_cnt = *tn;
+        auto dn = lm.tokenizer->decode_all(std::span(tok_buf.data(), tok_cnt),
+                                           dec_buf);
+        if (dn) {
+          dec_bytes = *dn;
+          ok = msg_cnt == 4 && tok_cnt > 0 && dec_bytes > 0;
+        }
+      }
+    });
+    hs.report(
+        std::string(tag) + "_session_history_and_decode_all", snap, true, ok,
+        "msgs=" + std::to_string(msg_cnt) + " toks=" + std::to_string(tok_cnt) +
+            " bytes=" + std::to_string(dec_bytes));
+  }
+
+  auto scratch = lm.tokenizer->create_scratch();
+  for (int pass = 1; pass <= 2; ++pass) {
+    bool ok = false;
+    std::size_t toks = 0;
+    auto snap = measure_scenario([&] {
+      METALLM_DIAG_PHASE(kFormatAndEncode);
+      auto n = lm.tokenizer->encode_ordinary(code_69k, scratch, token_out_buf);
+      ok = n.has_value() && *n > 0;
+      if (n) toks = *n;
+    });
+    hs.report(std::string(tag) + "_encode_69kb_pass_" + std::to_string(pass),
+              snap, true, ok, "tokens=" + std::to_string(toks));
+  }
+  if (!src_core_concat.empty()) {
+    bool ok = false;
+    std::size_t toks = 0;
+    auto snap = measure_scenario([&] {
+      METALLM_DIAG_PHASE(kFormatAndEncode);
+      auto n = lm.tokenizer->encode_ordinary(src_core_concat, scratch,
+                                             token_out_buf);
+      ok = n.has_value() && *n > 0;
+      if (n) toks = *n;
+    });
+    hs.report(std::string(tag) + "_encode_src_core_concat", snap, true, ok,
+              "tokens=" + std::to_string(toks));
+  }
+
+  // Zero-alloc encode_prompt + in-place encode_prompt_append.
+  {
+    std::vector<PromptSegment> seg_buf(64);
+    const std::array<PromptMessage, 1> m1{v1};
+    const std::array<PromptMessage, 2> m2_app{
+        message(MessageRole::kAssistant, "4."), v2};
+    const PromptOptions popts{};
+    bool ok = false;
+    std::size_t total_toks = 0;
+    auto snap = measure_scenario([&] {
+      METALLM_DIAG_PHASE(kFormatAndEncode);
+      auto e1 = lm.tokenizer->encode_prompt(m1, popts, scratch, token_out_buf,
+                                            seg_buf);
+      if (e1) {
+        auto e2 = lm.tokenizer->encode_prompt_append(
+            *e1, m1, m2_app, popts, scratch, token_out_buf, seg_buf);
+        if (e2) {
+          total_toks = e2->token_ids.size();
+          ok = total_toks > e1->token_ids.size() && e2->reused_segments;
+        }
+      }
+    });
+    hs.report(std::string(tag) + "_encode_prompt_and_append", snap, true, ok,
+              "tokens=" + std::to_string(total_toks));
+  }
+
+  run_tool_suite(hs, tag, lm, reply_ids, read_buf);
+}
+
+}  // namespace
+
+void run_capacity_refusal_suite(HarnessState& hs, std::string_view tag,
+                                LoadedModel& lm,
+                                const std::vector<std::uint32_t>& reply_ids,
+                                std::vector<char>& read_buf) {
+  auto exec = std::make_shared<ZeroAllocTurnExecutor>();
+  exec->tokens = reply_ids;
+
+  EngineConfig cfg;
+  cfg.model = lm.model;
+  cfg.tokenizer = lm.tokenizer;
+  cfg.max_context_tokens = std::min<std::uint64_t>(lm.model.max_context, 32768);
+  cfg.max_in_flight_requests = 1;
+  cfg.worker_limit = 1;
+  cfg.executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg)).value();
+
+  auto sess = engine->open_session({}).value();
+  const auto hello_msg = message(MessageRole::kUser, "Hello there!");
+  const std::array<PromptMessage, 1> msgs{hello_msg};
+  const GenerationOptions gopts{};
+
+  // 1 & 2. Retained completed request occupies the sole engine slot -> both
+  //    generate() and submit() return kBusy / kTransient with 0 metallm allocs.
+  {
+    auto held = engine->generate(msgs, PromptOptions{}, gopts).value();
+    (void)held.wait();
+
+    bool ok_gen = false;
+    auto snap_gen = measure_scenario([&] {
+      auto r = engine->generate(msgs, PromptOptions{}, gopts);
+      ok_gen = !r.has_value() && r.error().code == ErrorCode::kBusy &&
+               r.error().retryability == Retryability::kTransient &&
+               !r.error().detail.empty();
+    });
+    hs.report(std::string(tag) + "_refusal_busy_generate_slot", snap_gen, true,
+              ok_gen, ok_gen ? "code=busy" : "unexpected");
+
+    bool ok_sub = false;
+    auto snap_sub = measure_scenario([&] {
+      auto r = sess->submit(hello_msg, gopts);
+      ok_sub = !r.has_value() && r.error().code == ErrorCode::kBusy &&
+               r.error().retryability == Retryability::kTransient &&
+               !r.error().detail.empty() && sess->message_count() == 0;
+    });
+    hs.report(std::string(tag) + "_refusal_busy_submit_slot", snap_sub, true,
+              ok_sub, ok_sub ? "code=busy" : "unexpected");
+  }
+
+  // 3. Busy EncodingScratchPool -> try_acquire() returns kBusy / kTransient
+  //    with 0 metallm allocs.
+  {
+    EncodingScratchPool pool(
+        EncodingScratchPool::Config{.max_concurrent = 1,
+                                    .max_input_bytes = 64U << 10U,
+                                    .max_scratch_bytes = 256U << 10U});
+    auto leased = pool.try_acquire().value();
+    bool ok = false;
+    auto snap = measure_scenario([&] {
+      METALLM_DIAG_PHASE(kFormatAndEncode);
+      auto r = pool.try_acquire();
+      ok = !r.has_value() && r.error().code == ErrorCode::kBusy &&
+           r.error().retryability == Retryability::kTransient &&
+           !r.error().detail.empty();
+    });
+    hs.report(std::string(tag) + "_refusal_busy_scratch_pool", snap, true, ok,
+              ok ? "code=busy" : "unexpected");
+  }
+
+  // 4. Exhausted session history arena leaves prior committed history intact
+  //    and a later valid request succeeds with 0 metallm allocs.
+  {
+    // Commit one valid turn on `sess` first, then test an arena-bounded session
+    // with one initial message + refusal + recovery on `sess`.
+    SessionOptions tiny_opts;
+    tiny_opts.max_history_text_bytes = 100;
+    const std::array<PromptMessage, 1> init_msgs{
+        message(MessageRole::kUser, "kept-history")};
+    tiny_opts.initial_messages = init_msgs;
+    auto tiny_sess = engine->open_session(tiny_opts).value();
+
+    std::array<PromptMessage, 4> check_msgs{};
+    bool ok_refuse = false;
+    auto snap_refuse = measure_scenario([&] {
+      auto r = tiny_sess->submit(hello_msg, gopts);
+      const auto n = tiny_sess->messages(check_msgs);
+      ok_refuse = !r.has_value() &&
+                  r.error().code == ErrorCode::kLimitExceeded &&
+                  !r.error().detail.empty() && n.has_value() && *n == 1 &&
+                  check_msgs[0].content == "kept-history";
+    });
+    hs.report(std::string(tag) + "_refusal_history_exhausted", snap_refuse,
+              true, ok_refuse,
+              ok_refuse ? "code=limit_exceeded intact=1" : "unexpected");
+
+    // Subsequent valid submit on the engine succeeds cleanly after refusals.
+    bool ok_recover = false;
+    std::size_t got = 0;
+    auto snap_recover = measure_scenario([&] {
+      auto h = sess->submit(hello_msg, gopts);
+      if (h) {
+        while (h->next_output(read_buf)) {
+        }
+        const auto& r = h->wait();
+        ok_recover = r.turn_committed && !r.assistant_text.empty() &&
+                     sess->message_count() == 2;
+        got = r.assistant_text.size();
+      }
+    });
+    hs.report(std::string(tag) + "_refusal_recovery_valid_submit", snap_recover,
+              true, ok_recover, "bytes=" + std::to_string(got));
+  }
+
+  // 5. Undersized caller token buffer in encode_ordinary().
+  {
+    auto scratch = lm.tokenizer->create_scratch();
+    std::array<std::uint32_t, 3> tiny_ids{};
+    bool ok = false;
+    auto snap = measure_scenario([&] {
+      METALLM_DIAG_PHASE(kFormatAndEncode);
+      auto r = lm.tokenizer->encode_ordinary(
+          "Quick brown fox jumps over the lazy dog.", scratch, tiny_ids);
+      ok = !r.has_value() && r.error().code == ErrorCode::kLimitExceeded &&
+           !r.error().detail.empty();
+    });
+    hs.report(std::string(tag) + "_refusal_encode_token_buffer", snap, true, ok,
+              ok ? "code=limit_exceeded" : "unexpected");
+  }
+
+  // 6 & 7. Undersized decode destination in DecodeStream::advance() and
+  //    finalize(), followed by exact retry with larger destination.
+  {
+    auto scratch = lm.tokenizer->create_scratch();
+    std::array<std::uint32_t, 8> word_ids{};
+    std::string_view word = "hello";
+    auto wcount = lm.tokenizer->encode_ordinary(word, scratch, word_ids);
+    const bool single_token_word = wcount.has_value() && *wcount == 1;
+
+    auto dec = lm.tokenizer->create_decode_stream();
+    dec->reset().value();
+    std::array<char, 3> small3{};
+    std::array<char, 2> small2{};
+    std::array<char, 64> big64{};
+
+    bool ok_adv = false;
+    auto snap_adv = measure_scenario([&] {
+      if (single_token_word) {
+        auto first = dec->advance(word_ids[0], small3);
+        auto second = dec->advance(word_ids[0], big64);
+        ok_adv = !first.has_value() &&
+                 first.error().code == ErrorCode::kLimitExceeded &&
+                 !first.error().detail.empty() && second.has_value() &&
+                 second->emitted_text == word;
+      } else {
+        // Synthetic byte-only tokenizer: split 4-byte UTF-8 emoji into 3-byte
+        // destination -> kLimitExceeded, retry emits exact 4-byte emoji once.
+        auto b0 = dec->advance(0xF0, big64);
+        auto b1 = dec->advance(0x9F, big64);
+        auto b2 = dec->advance(0xAB, big64);
+        auto first = dec->advance(0xA0, small3);
+        auto second = dec->advance(0xA0, big64);
+        ok_adv = b0.has_value() && b1.has_value() && b2.has_value() &&
+                 !first.has_value() &&
+                 first.error().code == ErrorCode::kLimitExceeded &&
+                 !first.error().detail.empty() && second.has_value() &&
+                 second->emitted_text == "\xF0\x9F\xAB\xA0";
+      }
+    });
+    hs.report(std::string(tag) + "_refusal_decode_advance_retry", snap_adv,
+              true, ok_adv, ok_adv ? "retry_exact=1" : "unexpected");
+
+    const std::string stop_str =
+        single_token_word ? (std::string(word) + "!") : std::string("abc!");
+    const std::string_view held_expected =
+        single_token_word ? word : std::string_view("abc");
+    const std::array<std::string_view, 1> stops{stop_str};
+    dec->reset(DecodeStreamOptions{.stop_strings = stops}).value();
+    bool pre_held_ok = true;
+    if (single_token_word) {
+      auto held = dec->advance(word_ids[0], big64).value();
+      pre_held_ok = held.emitted_text.empty();
+    } else {
+      for (const char ch : held_expected) {
+        auto held =
+            dec->advance(
+                   static_cast<std::uint32_t>(static_cast<unsigned char>(ch)),
+                   big64)
+                .value();
+        pre_held_ok = pre_held_ok && held.emitted_text.empty();
+      }
+    }
+    const std::span<char> fin_small =
+        single_token_word ? std::span<char>(small3) : std::span<char>(small2);
+    bool ok_fin = false;
+    auto snap_fin = measure_scenario([&] {
+      auto first = dec->finalize(TerminationReason::kEosToken, fin_small);
+      const bool still_open = !dec->finalized();
+      auto second = dec->finalize(TerminationReason::kEosToken, big64);
+      ok_fin = pre_held_ok && !first.has_value() &&
+               first.error().code == ErrorCode::kLimitExceeded &&
+               !first.error().detail.empty() && still_open &&
+               second.has_value() && *second == held_expected.size() &&
+               std::string_view(big64.data(), *second) == held_expected &&
+               dec->finalized();
+    });
+    hs.report(std::string(tag) + "_refusal_decode_finalize_retry", snap_fin,
+              true, ok_fin, ok_fin ? "retry_exact=1" : "unexpected");
+  }
+
+  // 8. Undersized caller buffers for Session::messages(), committed_tokens(),
+  //    and PreparedTokenizer::decode_all().
+  {
+    std::array<PromptMessage, 1> small_msgs{};
+    std::array<std::uint32_t, 1> small_toks{};
+    std::array<char, 2> small_text{};
+    bool ok = false;
+    auto snap = measure_scenario([&] {
+      auto rm = sess->messages(small_msgs);
+      auto rt = sess->committed_tokens(small_toks);
+      auto rd = lm.tokenizer->decode_all(reply_ids, small_text);
+      ok = !rm.has_value() && rm.error().code == ErrorCode::kLimitExceeded &&
+           !rt.has_value() && rt.error().code == ErrorCode::kLimitExceeded &&
+           !rd.has_value() && rd.error().code == ErrorCode::kLimitExceeded;
+    });
+    hs.report(std::string(tag) + "_refusal_caller_output_buffers", snap, true,
+              ok, ok ? "all_limit_exceeded=1" : "unexpected");
+  }
+}
+
+int main(int argc, char** argv) try {
+  fs::path fixtures_root = fs::current_path() / "research-raw";
+  bool require_real_fixtures = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--fixtures-root" && i + 1 < argc) {
+      fixtures_root = argv[++i];
+    } else if (arg == "--require-real-fixtures") {
+      require_real_fixtures = true;
+    }
+  }
+
+  std::cout
+      << "metallm_alloc_diag: interpose_mode=dyld_interpose+operator_new\n"
+      << "UNMEASURED: Metal/device inference execution kernels do not "
+         "exist yet; device allocation counters cover host-side "
+         "METALLM_DIAG_DEVICE_ALLOC hooks only.\n";
+
+  // 0. Positive control: deliberate heap allocations MUST be detected.
+  {
+    auto snap = measure_scenario([&] {
+      METALLM_DIAG_PHASE(kControl);
+      void* volatile p = ::operator new(137);
+      ::operator delete(p);
+      void* volatile q = std::malloc(211);
+      if (q == nullptr) throw std::bad_alloc();
+      void* resized = std::realloc(q, 509);
+      if (resized == nullptr) {
+        std::free(q);
+        throw std::bad_alloc();
+      }
+      std::free(resized);
+    });
+    const auto& ctrl = snap.by_owner_phase[0][static_cast<std::size_t>(
+        diag::AllocPhase::kControl)];
+    std::cout << "[CONTROL] positive_control calls=" << ctrl.alloc_calls
+              << " bytes=" << ctrl.alloc_bytes << "\n";
+    if (ctrl.alloc_calls < 3 || ctrl.alloc_bytes < 857) {
+      std::cerr << "FATAL: positive control failed (hooks inactive or "
+                   "DYLD_INSERT_LIBRARIES not set)\n";
+      return 2;
+    }
+  }
+
+  HarnessState hs;
+  std::vector<char> read_buf(4096);
+  std::vector<std::uint32_t> token_out_buf(65536);
+
+  // Part 1: Self-contained synthetic suite covering Qwen3, Qwen4, Gemma 4.
+  {
+    auto synth_q3 = build_synthetic_model("qwen3");
+    auto synth_q4 = build_synthetic_model("qwen4");
+    auto synth_g4 = build_synthetic_model("gemma4");
+
+    std::vector<std::uint32_t> synth_reply;
+    const std::string reply_str =
+        "The quick brown fox jumps over the lazy dog. "
+        "The quick brown fox jumps over the lazy dog.";
+    for (const char c : reply_str) {
+      synth_reply.push_back(
+          static_cast<std::uint32_t>(static_cast<unsigned char>(c)));
+    }
+
+    run_tool_suite(hs, "synthetic_qwen3", synth_q3, synth_reply, read_buf);
+    run_tool_suite(hs, "synthetic_qwen4", synth_q4, synth_reply, read_buf);
+    run_tool_suite(hs, "synthetic_gemma4", synth_g4, synth_reply, read_buf);
+    run_cache_pressure_and_cancel_suite(hs, "synthetic_qwen3", synth_q3,
+                                        synth_reply, read_buf);
+    run_capacity_refusal_suite(hs, "synthetic_qwen3", synth_q3, synth_reply,
+                               read_buf);
+  }
+
+  // Part 2: Real pinned model fixtures when available.
+  auto real_q3 = try_load_real_model(fixtures_root, "Qwen3-0.6B");
+  auto real_q4 = try_load_real_model(fixtures_root, "Qwen4-35B-A3B");
+  auto real_g4 = try_load_real_model(fixtures_root, "gemma-4-26B-A4B-it");
+  if (real_q3 && real_q4 && real_g4) {
+    auto make_long_reply = [](const PreparedTokenizer& tok) {
+      EncodingScratch s = tok.create_scratch();
+      std::string text;
+      for (int i = 0; i < 16; ++i) {
+        text += "The quick brown fox jumps over the lazy dog. ";
+      }
+      std::vector<std::uint32_t> ids(4096);
+      const std::size_t n = tok.encode_ordinary(text, s, ids).value();
+      ids.resize(n);
+      return ids;
+    };
+    const auto q3_ids = make_long_reply(*real_q3->tokenizer);
+    const auto q4_ids = make_long_reply(*real_q4->tokenizer);
+    const auto g4_ids = make_long_reply(*real_g4->tokenizer);
+
+    std::string code_69k;
+    for (int i = 0; i < 1000; ++i) {
+      code_69k +=
+          "if (auto ok = load_model(store, device); !ok) { return ok.error(); "
+          "}\n";
+    }
+    std::string src_core_concat;
+    const fs::path src_core = fs::current_path() / "src/core";
+    if (fs::is_directory(src_core)) {
+      std::vector<fs::path> core_files;
+      for (const auto& entry : fs::directory_iterator(src_core)) {
+        if (!entry.is_regular_file()) continue;
+        const auto ext = entry.path().extension().string();
+        if ((ext == ".cpp" || ext == ".hpp") &&
+            entry.path().filename() != "alloc_diag.cpp" &&
+            entry.path().filename() != "alloc_diag.hpp") {
+          core_files.push_back(entry.path());
+        }
+      }
+      std::sort(core_files.begin(), core_files.end());
+      for (const auto& p : core_files) {
+        std::ifstream s(p, std::ios::binary);
+        src_core_concat.append(std::istreambuf_iterator<char>(s), {});
+      }
+    }
+
+    const EncodeInputs inputs{.code_69k = code_69k,
+                              .src_core_concat = src_core_concat};
+    run_real_model_suite(hs, "real_qwen3", *real_q3, q3_ids, inputs, read_buf,
+                         token_out_buf);
+    run_real_model_suite(hs, "real_qwen4", *real_q4, q4_ids, inputs, read_buf,
+                         token_out_buf);
+    run_real_model_suite(hs, "real_gemma4", *real_g4, g4_ids, inputs, read_buf,
+                         token_out_buf);
+    run_cache_pressure_and_cancel_suite(hs, "real_qwen3", *real_q3, q3_ids,
+                                        read_buf);
+    run_capacity_refusal_suite(hs, "real_qwen3", *real_q3, q3_ids, read_buf);
+  } else if (require_real_fixtures) {
+    std::cerr << "FATAL: --require-real-fixtures set but fixtures not found "
+                 "under "
+              << fixtures_root << "\n";
+    return 1;
+  } else {
+    std::cout << "[INFO] real model fixtures not present under "
+              << fixtures_root << "; ran built-in synthetic suite only.\n";
+  }
+  std::cout << "SUMMARY: passed=" << hs.passed << " failed=" << hs.failed
+            << "\n";
+  return hs.failed == 0 ? 0 : 1;
+} catch (const std::bad_expected_access<Error>& ex) {
+  std::cerr << "FATAL unexpected metallm::Error: " << ex.error().detail << "\n";
+  return 3;
+} catch (const std::exception& ex) {
+  std::cerr << "Diagnostic failed: " << ex.what() << "\n";
+  return 3;
+} catch (...) {
+  return 3;
+}

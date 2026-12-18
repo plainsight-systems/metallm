@@ -74,7 +74,7 @@ inline void byte_level_encode(std::string_view raw, auto& out) {
 
 // Decodes a GPT-2 ByteLevel token string back to raw bytes. Any code point not
 // in the GPT-2 map is passed through as UTF-8 verbatim.
-inline void byte_level_decode(std::string_view token, std::string& out) {
+inline void byte_level_decode(std::string_view token, auto& out) {
   const auto& t = byte_level_tables();
   std::size_t i = 0;
   while (i < token.size()) {

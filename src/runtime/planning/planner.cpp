@@ -233,7 +233,7 @@ Result<ValidatedEstimate> validate_and_estimate(
     const WorkloadSettings& settings, const ExecutionRequirements& requirements,
     const std::optional<tokenizer::TokenizerResourceRequirements>&
         tokenizer_resources) {
-  const auto fail = [](ErrorCode code, std::string message) {
+  const auto fail = [](ErrorCode code, ErrorDetail message) {
     return internal::fail(Stage::kPlanning, code, std::move(message));
   };
   const models::TensorSet* tensors =
@@ -624,7 +624,7 @@ Candidate evaluate(
   Candidate candidate;
   const std::string label = std::string(implementation.id()) + " v" +
                             std::to_string(implementation.version());
-  const auto fail = [&](ErrorCode code, const std::string& message) {
+  const auto fail = [&](ErrorCode code, const ErrorDetail& message) {
     candidate.reasons.push_back({code, label + ": " + message});
     return std::move(candidate);
   };

@@ -64,11 +64,11 @@ ArtifactHandle import_from(const ModelStore& store,
       ArtifactRequest{.source = source, .selection = {}, .dependencies = {}},
       nullptr, {});
   if (!plan) {
-    throw std::runtime_error(plan.error().detail);
+    throw std::runtime_error(plan.error().detail.str());
   }
   auto handle = service.acquire(*plan, nullptr, {});
   if (!handle) {
-    throw std::runtime_error(handle.error().detail);
+    throw std::runtime_error(handle.error().detail.str());
   }
   return *std::move(handle);
 }

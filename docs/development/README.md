@@ -18,32 +18,68 @@ Warnings remain errors. These tools automate part of the
 [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html);
 they are not an exhaustive style-guide compliance check.
 
-Use LLVM 22 clang-format (from `brew --prefix llvm@22`) when formatting C++ and
-Metal source. `./scripts/check.sh` selects that toolchain automatically.
+Use `./scripts/doctor.sh` to check the toolchain and `./scripts/check-mcp.sh`
+to check both running C++ guidance servers. The local check and formatting
+scripts select Homebrew LLVM 22.
+
+## Verification
+
+Choose one level for the current work. The commands run from the repository
+root. Use `./scripts/check.sh LEVEL --help` for the available options.
+
+### During implementation
+
+`./scripts/check.sh edit` builds Debug incrementally and runs the host tests.
+Use `-R` to select CTest names. Pair `--target` with a matching expression
+to rebuild only the test executables you need. For example, to work on
+sessions and tokenization, run
 
 ```sh
-./scripts/doctor.sh
-cmake --preset debug
-cmake --build --preset debug
-ctest --preset debug
-./scripts/check.sh debug
-./scripts/check.sh release
-./scripts/check.sh sanitize
-ctest --preset gpu-debug
-./scripts/check-mcp.sh
+./scripts/check.sh edit --target metallm_session_tests metallm_tokenizer_tests \
+  -R '^(Session|ResumeSelection|Tokenizer|DecodeStream)'
 ```
 
-check.sh runs formatting checks, config validation, configure/build, clang-tidy,
-and host tests. GPU tests are explicitly selected: the gpu-debug preset requires
-an actual Metal device and fails if none is available. It verifies compilation,
-.metallib loading, dispatch, and shared-buffer readback using a sentinel kernel.
-This is a toolchain smoke test. Inference comparisons use an external oracle;
-see [oracle checks](../../tests/oracle/README.md).
+### At completion
 
-The debug build registers the GPU test, but its ordinary test preset excludes it.
-Release and sanitizer test presets select host tests only. Sanitizers
-instrument host code, not GPU kernels. For GPU debugging use Xcode's Metal API
-and shader validation facilities; keep validation out of performance runs.
+`./scripts/check.sh complete` validates the agent configurations, checks
+formatting, builds and tests Debug, builds the local allocation tools and
+runs clang-tidy. Combine the options relevant to the assignment in one
+invocation. For a change to request memory and lifetime, run
+
+```sh
+./scripts/check.sh complete --release --sanitize --alloc
+```
+
+- `--release` adds the optimized host build and tests.
+- `--sanitize` adds the host AddressSanitizer and UndefinedBehaviorSanitizer run.
+- `--alloc` runs the allocation diagnostic target with its interposer and
+  positive control. It exercises synthetic cases and adds pinned model cases
+  when the local fixtures are present. Check the output for coverage gaps.
+
+`./scripts/format.sh` applies the Google preset. `./scripts/format.sh --check`
+checks the same native files without writing, including Metal and `tools/`.
+The completion run batches formatting once. It analyzes shared translation
+units using the first selected host compilation database. It also analyzes
+diagnostic-only sources and instrumentation sites using the diagnostic
+database with `METALLM_DIAGNOSTICS` enabled. Host tests use up to eight workers
+and clang-tidy uses up to twelve, bounded by CPU count. Pass `-j N` to change
+both limits. Ninja manages build parallelism separately.
+
+### Before pushing
+
+Run `./scripts/check.sh pre-push --oracle COMMAND [ARGS...]` with the actual
+[external comparison](../../tests/oracle/README.md) command and its arguments
+last. It runs the full completion checks, `ctest --preset gpu-debug` and the
+comparison in that order. Supply an executable that compares this revision
+against the reference engine and exits nonzero on failure. Keep credentials
+in the environment. Missing hardware or oracle coverage blocks a push.
+
+The Debug host preset excludes GPU tests. The GPU preset exercises model
+preparation and the Metal toolchain, including dispatch and shared-buffer
+readback. Use Xcode Metal API and shader validation for GPU debugging and
+keep validation out of performance measurements.
+
+### Compiler selection
 
 Normal presets select /usr/bin/clang++ explicitly so a Homebrew clang++ earlier on PATH
 does not silently replace Apple Clang. Shared defaults are arm64, C++23, macOS
@@ -51,8 +87,8 @@ does not silently replace Apple Clang. Shared defaults are arm64, C++23, macOS
 for local variants.
 
 clangd uses build/debug/compile_commands.json through .clangd. Use the LLVM
-clangd from `brew --prefix llvm@22` in your editor. clang-tidy uses the same database
-and receives the selected SDK's system include path when run by check.sh.
+clangd from `brew --prefix llvm@22` in your editor. The check script supplies
+the selected SDK's system include path to clang-tidy.
 
 ## Command-line application
 
@@ -73,10 +109,11 @@ Run the default build task with Cmd+Shift+B to configure/build and generate
 - C++ completion, navigation, diagnostics, and format-on-save use LLVM 22 clangd.
   It reads .clangd, .clang-tidy, and the Google .clang-format configuration.
   The editor uses debug compile flags, including when another build preset is
-  selected. Build-time checks still use that selected preset's flags.
+  selected. Each build uses its selected preset's flags.
 - The Microsoft C/C++ extension's overlapping IntelliSense, formatting, and
   clang-tidy features are disabled for this workspace only.
-- Tasks include build, host tests, GPU tests, all debug checks, and formatting.
+- Tasks include build, host tests, GPU tests, completion checks and formatting.
+  Use `metallm: check complete with allocations` to run the diagnostic harness.
   Run `metallm: format sources` to format C++ and Metal sources with LLVM 22.
 - .metal files use Metal syntax highlighting. Apple compilation produces their
   diagnostics through the build task. They are not sent to the host C++ language

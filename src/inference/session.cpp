@@ -1,19 +1,22 @@
 #include "metallm/inference/session.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <condition_variable>
-#include <deque>
+#include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <span>
-#include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "core/alloc_diag.hpp"
 #include "core/checked.hpp"
 #include "core/errors.hpp"
 #include "tokenizer/prompt_append.hpp"
@@ -23,12 +26,146 @@ namespace metallm::inference {
 namespace {
 
 constexpr Stage kStage = Stage::kInference;
+constexpr std::size_t kDecodeScratchChunkBytes = 4096;
+constexpr std::size_t kErrorDetailCap = 256;
+
+}  // namespace
+
+// --- TurnCancellation & TurnExecutor ---------------------------------------
+
+struct TurnCancellation::State {
+  std::atomic<bool> requested{false};
+  mutable std::mutex mutex;
+  Callback* head = nullptr;
+  std::condition_variable callback_done_cv;
+  bool invoking_callbacks = false;
+  std::thread::id invoking_thread{};
+
+  void reset() noexcept {
+    requested.store(false, std::memory_order_release);
+    // Slot is idle and unreferenced by workers/callers here.
+    head = nullptr;
+    invoking_callbacks = false;
+    invoking_thread = {};
+  }
+
+  void request_stop() noexcept {
+    if (requested.exchange(true, std::memory_order_acq_rel)) {
+      return;
+    }
+    std::unique_lock lock(mutex);
+    invoking_callbacks = true;
+    invoking_thread = std::this_thread::get_id();
+    while (head != nullptr) {
+      Callback* cb = head;
+      head = cb->next_;
+      cb->next_ = nullptr;
+      cb->registered_ = false;
+      const auto fn = cb->fn_;
+      void* ctx = cb->ctx_;
+      lock.unlock();
+      if (fn != nullptr) {
+        fn(ctx);
+      }
+      lock.lock();
+    }
+    invoking_callbacks = false;
+    invoking_thread = {};
+    lock.unlock();
+    callback_done_cv.notify_all();
+  }
+};
+
+TurnCancellation::Callback::Callback(const TurnCancellation& token, Fn fn,
+                                     void* ctx, DeferRegister) noexcept
+    : state_(token.state_), fn_(fn), ctx_(ctx) {}
+
+bool TurnCancellation::Callback::try_register() noexcept {
+  if (state_ == nullptr || fn_ == nullptr) {
+    return false;
+  }
+  const std::scoped_lock lock(state_->mutex);
+  if (state_->requested.load(std::memory_order_acquire)) {
+    state_ = nullptr;
+    return false;
+  }
+  next_ = state_->head;
+  state_->head = this;
+  registered_ = true;
+  return true;
+}
+
+bool TurnCancellation::Callback::try_unregister() noexcept {
+  if (state_ == nullptr) {
+    return true;
+  }
+  const std::scoped_lock lock(state_->mutex);
+  if (registered_) {
+    Callback** cur = &state_->head;
+    while (*cur != nullptr) {
+      if (*cur == this) {
+        *cur = next_;
+        next_ = nullptr;
+        registered_ = false;
+        state_ = nullptr;
+        return true;
+      }
+      cur = &((*cur)->next_);
+    }
+    registered_ = false;
+  }
+  if (!state_->invoking_callbacks ||
+      state_->invoking_thread == std::this_thread::get_id()) {
+    state_ = nullptr;
+    return true;
+  }
+  return false;
+}
+
+void TurnCancellation::Callback::wait_for_callback_done() noexcept {
+  if (state_ == nullptr) {
+    return;
+  }
+  std::unique_lock lock(state_->mutex);
+  if (state_->invoking_callbacks &&
+      state_->invoking_thread != std::this_thread::get_id()) {
+    state_->callback_done_cv.wait(lock,
+                                  [&] { return !state_->invoking_callbacks; });
+  }
+  state_ = nullptr;
+}
+
+TurnCancellation::Callback::Callback(const TurnCancellation& token, Fn fn,
+                                     void* ctx) noexcept
+    : state_(token.state_), fn_(fn), ctx_(ctx) {
+  if (state_ == nullptr || fn_ == nullptr) {
+    return;
+  }
+  if (!try_register()) {
+    fn_(ctx_);
+  }
+}
+
+TurnCancellation::Callback::~Callback() noexcept {
+  if (state_ == nullptr) {
+    return;
+  }
+  if (!try_unregister()) {
+    wait_for_callback_done();
+  }
+}
+
+bool TurnCancellation::stop_requested() const noexcept {
+  return state_ != nullptr && state_->requested.load(std::memory_order_acquire);
+}
+
+namespace {
 
 class UnavailableTurnExecutor final : public TurnExecutor {
  public:
   Result<void> run_turn(const TurnExecutionInput& /*input*/,
                         TurnExecutionSink& /*sink*/,
-                        const std::stop_token& /*stop*/) const override {
+                        const TurnCancellation& /*cancel*/) const override {
     return internal::fail(
         kStage, ErrorCode::kUnsupported,
         "no production execution implementation is available; Metal inference "
@@ -36,95 +173,8 @@ class UnavailableTurnExecutor final : public TurnExecutor {
   }
 };
 
-}  // namespace
-
-std::shared_ptr<const TurnExecutor> unavailable_turn_executor() {
-  static const auto kInstance = std::make_shared<UnavailableTurnExecutor>();
-  return kInstance;
-}
-
-// --- Engine, Session, Request shared states --------------------------------
-
-struct InferenceEngine::State {
-  models::ResolvedModel model;
-  std::shared_ptr<const tokenizer::PreparedTokenizer> tokenizer;
-  std::shared_ptr<const runtime::PreparedModel> prepared_model;
-  SequenceExecutionIdentity execution_identity;
-  std::uint32_t worker_limit = 1;
-  std::uint64_t max_context_tokens = 0;
-  tokenizer::EncodingScratchPool scratch_pool;
-  std::shared_ptr<SequenceCachePool> cache_pool;
-  std::shared_ptr<const TurnExecutor> executor;
-
-  // Worker admission: idle sessions hold zero slots; slots are held only while
-  // a turn executes.
-  mutable std::mutex worker_mutex;
-  std::condition_variable_any worker_cv;
-  std::uint32_t active_workers = 0;  // Guarded by worker_mutex.
-
-  struct Init {
-    std::uint64_t effective_context = 0;
-    std::size_t scratch_slots = 1;
-    std::size_t max_scratch_bytes =
-        tokenizer::EncodingScratch::kDefaultMaxScratchBytes;
-  };
-
-  State(EngineConfig cfg, Init init)
-      : model(std::move(cfg.model)),
-        tokenizer(std::move(cfg.tokenizer)),
-        prepared_model(std::move(cfg.prepared_model)),
-        execution_identity(make_execution_identity(model, tokenizer.get(),
-                                                   prepared_model.get())),
-        worker_limit(cfg.worker_limit),
-        max_context_tokens(init.effective_context),
-        scratch_pool(tokenizer::EncodingScratchPool::Config{
-            .max_concurrent = init.scratch_slots,
-            .max_input_bytes =
-                tokenizer::EncodingScratch::kDefaultMaxInputBytes,
-            .max_scratch_bytes = init.max_scratch_bytes}),
-        cache_pool(cfg.cache_pool ? std::move(cfg.cache_pool)
-                                  : std::make_shared<SequenceCachePool>()),
-        executor(cfg.executor ? std::move(cfg.executor)
-                              : unavailable_turn_executor()) {}
-};
-
-class WorkerSlotGuard {
- public:
-  WorkerSlotGuard() = default;
-  explicit WorkerSlotGuard(std::shared_ptr<InferenceEngine::State> engine)
-      : engine_(std::move(engine)) {}
-  WorkerSlotGuard(WorkerSlotGuard&&) noexcept = default;
-  WorkerSlotGuard& operator=(WorkerSlotGuard&& other) noexcept {
-    if (this != &other) {
-      release();
-      engine_ = std::move(other.engine_);
-    }
-    return *this;
-  }
-  WorkerSlotGuard(const WorkerSlotGuard&) = delete;
-  WorkerSlotGuard& operator=(const WorkerSlotGuard&) = delete;
-  ~WorkerSlotGuard() { release(); }
-
-  void release() noexcept {
-    if (engine_) {
-      {
-        const std::scoped_lock lock(engine_->worker_mutex);
-        if (engine_->active_workers > 0) {
-          --engine_->active_workers;
-        }
-      }
-      engine_->worker_cv.notify_one();
-      engine_.reset();
-    }
-  }
-
- private:
-  std::shared_ptr<InferenceEngine::State> engine_;
-};
-
-namespace {
-
-// Return a complete UTF-8 prefix, or zero when the first scalar cannot fit.
+// Return a complete UTF-8 prefix <= limit, or zero when the first scalar
+// cannot fit.
 std::size_t utf8_chunk_len(std::string_view s, std::size_t limit) noexcept {
   if (s.size() <= limit) return s.size();
   std::size_t cut = limit;
@@ -134,202 +184,882 @@ std::size_t utf8_chunk_len(std::string_view s, std::size_t limit) noexcept {
   return cut;
 }
 
+// Counts non-alias physical state owners in `model.state`.
+std::size_t count_state_owners(const models::ResolvedModel& model) noexcept {
+  std::size_t count = 0;
+  for (const auto& st : model.state) {
+    if (!st.alias_of_state.has_value()) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+std::size_t derive_output_text_bytes(const EngineConfig& cfg,
+                                     std::uint32_t eff_max_output) noexcept {
+  if (cfg.max_output_text_bytes > 0) {
+    return cfg.max_output_text_bytes;
+  }
+  const std::uint64_t scaled =
+      static_cast<std::uint64_t>(eff_max_output) * 32ULL;
+  const std::uint64_t clamped =
+      std::min<std::uint64_t>(scaled, 4ULL << 20U);  // 4 MiB ceiling by default
+  return static_cast<std::size_t>(
+      std::max<std::uint64_t>(cfg.max_output_queue_bytes, clamped));
+}
+
+// Fixed-capacity circular byte ring buffer. Preallocated once per request slot;
+// preserves UTF-8 scalar boundaries across wrap-around and performs zero heap
+// allocations in steady state.
+class ByteRing {
+ public:
+  explicit ByteRing(std::size_t capacity = 0)
+      : buf_(capacity), cap_(capacity) {}
+
+  void reset(std::size_t logical_limit) noexcept {
+    head_ = 0;
+    tail_ = 0;
+    used_ = 0;
+    limit_ = std::min(logical_limit, cap_);
+  }
+
+  std::size_t capacity() const noexcept { return cap_; }
+  std::size_t limit() const noexcept { return limit_; }
+  std::size_t size() const noexcept { return used_; }
+  std::size_t available() const noexcept { return limit_ - used_; }
+  bool empty() const noexcept { return used_ == 0; }
+
+  void clear() noexcept {
+    head_ = 0;
+    tail_ = 0;
+    used_ = 0;
+  }
+
+  void write(std::string_view data) noexcept {
+    const std::size_t n = data.size();
+    if (n == 0) return;
+    const std::size_t first = std::min(n, cap_ - tail_);
+    std::memcpy(buf_.data() + tail_, data.data(), first);
+    if (n > first) {
+      std::memcpy(buf_.data(), data.data() + first, n - first);
+    }
+    tail_ = (tail_ + n) % cap_;
+    used_ += n;
+  }
+
+  // Reads up to `dst.size()` bytes into `dst`. When reading a strict prefix of
+  // buffered valid UTF-8 and `dst.size() >= 4`, backs off up to 3 bytes so a
+  // multi-byte UTF-8 scalar is never split across reads.
+  std::size_t read(std::span<char> dst) noexcept {
+    if (used_ == 0 || dst.empty()) {
+      return 0;
+    }
+    std::size_t take = std::min(used_, dst.size());
+    if (take < used_ && dst.size() >= 4) {
+      while (take > 0 &&
+             (static_cast<unsigned char>(buf_[(head_ + take) % cap_]) &
+              0xC0U) == 0x80U) {
+        --take;
+      }
+      if (take == 0) {
+        take = std::min(used_, dst.size());
+      }
+    }
+    const std::size_t first = std::min(take, cap_ - head_);
+    std::memcpy(dst.data(), buf_.data() + head_, first);
+    if (take > first) {
+      std::memcpy(dst.data() + first, buf_.data(), take - first);
+    }
+    head_ = (head_ + take) % cap_;
+    used_ -= take;
+    return take;
+  }
+
+ private:
+  std::vector<char> buf_;
+  std::size_t cap_ = 0;
+  std::size_t limit_ = 0;
+  std::size_t head_ = 0;
+  std::size_t tail_ = 0;
+  std::size_t used_ = 0;
+};
+
 }  // namespace
 
-struct GenerationRequest::State {
-  explicit State(std::size_t queue_cap = 64U << 10U)
-      : max_queue_bytes(queue_cap) {}
+std::shared_ptr<const TurnExecutor> unavailable_turn_executor() {
+  static const auto kInstance = std::make_shared<UnavailableTurnExecutor>();
+  return kInstance;
+}
 
-  std::stop_source stop_source;
-  std::size_t max_queue_bytes = 64U << 10U;
+// --- Leased Request Slot & Pool --------------------------------------------
+
+enum class SlotExecPhase : std::uint8_t {
+  kIdle,
+  kQueued,
+  kRunning,
+  kDone,
+};
+
+struct GenerationRequest::EngineOwner {
+  InferenceEngine::State* state = nullptr;
+};
+
+struct GenerationRequest::Slot {
+  std::uint32_t index = 0;
+
+  // Reference count: initialized to 2 on lease (1 worker + 1
+  // GenerationRequest). Slot returns to Pool free-list only when refs drops 1
+  // -> 0.
+  std::atomic<std::uint32_t> refs{0};
+
+  // Lifecycle & stream synchronization.
   mutable std::mutex mutex;
   std::condition_variable data_cv;
-  std::condition_variable_any space_cv;
-  std::deque<std::string> output_queue;  // Guarded by mutex.
-  std::size_t queued_bytes = 0;          // Guarded by mutex.
-  bool stream_discarded = false;         // Guarded by mutex.
-  bool finished = false;                 // Guarded by mutex.
-  GenerationResult result;               // Finalized once when finished=true.
-  std::jthread worker_thread;
+  std::condition_variable space_cv;
+  ByteRing output_ring;
+  bool stream_discarded = false;
+  bool cancelled = false;
+  bool finished = false;
+  SlotExecPhase exec_phase = SlotExecPhase::kIdle;
 
-  // Enqueues `chunk` respecting `max_queue_bytes` with backpressure. Returns
-  // a cancellation or size error if delivery cannot complete.
-  Result<void> push_output(std::string_view chunk,
-                           const std::stop_token& stop) {
-    std::size_t offset = 0;
-    while (offset < chunk.size()) {
-      const std::string_view rem = chunk.substr(offset);
-      const std::size_t piece_len = utf8_chunk_len(rem, max_queue_bytes);
-      if (piece_len == 0) {
-        return internal::fail(kStage, ErrorCode::kLimitExceeded,
-                              "output queue cannot fit one UTF-8 character");
-      }
-      const std::string_view piece = rem.substr(0, piece_len);
-      {
-        std::unique_lock lock(mutex);
-        const bool ready = space_cv.wait(lock, stop, [&] {
-          return finished || stream_discarded ||
-                 piece.size() <= max_queue_bytes - queued_bytes;
-        });
-        if (!ready || stop.stop_requested()) {
-          return internal::fail(kStage, ErrorCode::kCancelled,
-                                "stream cancelled");
-        }
-        if (finished || stream_discarded) {
-          return {};
-        }
-        output_queue.emplace_back(piece);
-        queued_bytes += piece.size();
-      }
-      data_cv.notify_all();
-      offset += piece_len;
+  // Resettable zero-allocation cancellation state (reused across unlimited
+  // cancel/retry cycles with zero heap allocations).
+  TurnCancellation::State cancel_state;
+
+  // Worker threads NEVER own InferenceEngine::State; only caller-side
+  // GenerationRequest / Session / InferenceEngine handles own it, guaranteeing
+  // worker threads are always joined from a caller thread.
+  std::shared_ptr<Session::State> session;  // Null for stateless generate.
+
+  // Per-turn preallocated buffers (never reallocated in steady state).
+  // `stateless_prompt_tokens` is sized once at slot creation to
+  // `max_context_tokens` and never cleared/resized; `stateless_prompt_len`
+  // tracks the valid written prefix length for the current request.
+  std::vector<std::uint32_t> stateless_prompt_tokens;
+  std::size_t stateless_prompt_len = 0;
+  std::vector<std::uint32_t> generated_tokens;
+  std::vector<char> assistant_text;
+  std::vector<std::uint32_t> stop_token_ids;
+  std::vector<std::string> stop_strings;
+  std::vector<std::string_view> stop_string_views;
+  std::size_t active_stop_strings = 0;
+
+  // Per-turn cache handoff & reusable resume workspace.
+  ResumeWorkspace resume_workspace;
+  ResumePlan resume_plan;
+  SequenceCachePool::Lease base_cache_lease;
+
+  // Preallocated staging for zero-alloc on_state_update().
+  bool has_staged_state = false;
+  std::vector<std::uint32_t> staged_cache_tokens;
+  std::uint64_t staged_processed_tokens = 0;
+  bool staged_has_next_token_logits = false;
+  std::uint64_t staged_storage_generation = 0;
+  std::vector<std::vector<std::uint64_t>> staged_checkpoints;
+  std::vector<StateOwnerCheckpoint> staged_owners;
+
+  // Turn options & admission-reserved reply byte bound.
+  std::uint32_t max_output_tokens = 0;
+  std::size_t effective_max_output_text_bytes = 0;
+  bool skip_special_tokens = true;
+
+  // Terminal result backed directly by this slot's buffers.
+  std::array<char, kErrorDetailCap> error_detail_buf{};
+  std::size_t error_detail_len = 0;
+  std::optional<std::size_t> matched_stop_index;
+  GenerationResult result{};
+
+#ifdef METALLM_DIAGNOSTICS
+  std::atomic<std::size_t>* pool_ring_peak = nullptr;
+  diag::DiagContext diag_ctx{};
+#endif
+
+#ifdef METALLM_DIAGNOSTICS
+  Slot(std::uint32_t idx, const HostStorageSpec& spec,
+       std::atomic<std::size_t>* ring_peak)
+      : index(idx),
+        output_ring(spec.max_output_queue_bytes),
+        pool_ring_peak(ring_peak){
+#else
+  Slot(std::uint32_t idx, const HostStorageSpec& spec)
+      : index(idx), output_ring(spec.max_output_queue_bytes) {
+#endif
+            stateless_prompt_tokens.resize(spec.max_context_tokens);
+  generated_tokens.reserve(spec.max_output_tokens);
+  assistant_text.reserve(spec.max_output_text_bytes);
+  stop_token_ids.reserve(spec.max_stop_tokens);
+  stop_strings.resize(spec.max_stop_strings);
+  for (std::string& s : stop_strings) {
+    s.reserve(spec.max_stop_string_bytes);
+  }
+  stop_string_views.reserve(spec.max_stop_strings);
+  resume_workspace.reserve(std::max<std::size_t>(spec.max_state_owners, 16),
+                           spec.max_checkpoints_per_owner);
+  staged_cache_tokens.reserve(spec.max_context_tokens);
+  staged_checkpoints.resize(spec.max_state_owners);
+  for (auto& cp : staged_checkpoints) {
+    cp.reserve(spec.max_checkpoints_per_owner);
+  }
+  staged_owners.reserve(spec.max_state_owners);
+}
+
+  void set_inline_error(Stage stage, ErrorCode code, Retryability retry,
+                        std::string_view detail) noexcept {
+  result.has_error = true;
+  result.error_stage = stage;
+  result.error_code = code;
+  result.error_retryability = retry;
+  const std::size_t n = std::min(detail.size(), error_detail_buf.size());
+  if (n > 0) {
+    std::memcpy(error_detail_buf.data(), detail.data(), n);
+  }
+  error_detail_len = n;
+  result.error_detail = std::string_view(error_detail_buf.data(), n);
+}
+
+#ifdef METALLM_DIAGNOSTICS
+void update_ring_peak(std::size_t used) noexcept {
+  if (pool_ring_peak == nullptr) return;
+  std::size_t prev = pool_ring_peak->load(std::memory_order_relaxed);
+  while (used > prev && !pool_ring_peak->compare_exchange_weak(
+                            prev, used, std::memory_order_relaxed)) {
+  }
+}
+#endif
+
+// Enqueues `chunk` respecting `output_ring.limit()` with backpressure.
+// Returns false on cancellation or error (recording inline error on slot).
+bool push_output(std::string_view chunk) {
+  METALLM_DIAG_PHASE(kStreamDelivery);
+  std::size_t offset = 0;
+  while (offset < chunk.size()) {
+    const std::string_view rem = chunk.substr(offset);
+    const std::size_t piece_len = utf8_chunk_len(rem, output_ring.limit());
+    if (piece_len == 0) {
+      set_inline_error(kStage, ErrorCode::kLimitExceeded,
+                       Retryability::kPermanent,
+                       "output queue cannot fit one UTF-8 character");
+      return false;
     }
-    return {};
+    const std::string_view piece = rem.substr(0, piece_len);
+    {
+      std::unique_lock lock(mutex);
+      space_cv.wait(lock, [&] {
+        return finished || stream_discarded || cancelled ||
+               piece.size() <= output_ring.available();
+      });
+      if (cancelled) {
+        set_inline_error(kStage, ErrorCode::kCancelled,
+                         Retryability::kTransient, "stream cancelled");
+        return false;
+      }
+      if (finished || stream_discarded) {
+        return true;
+      }
+      output_ring.write(piece);
+#ifdef METALLM_DIAGNOSTICS
+      update_ring_peak(output_ring.size());
+#endif
+    }
+    data_cv.notify_all();
+    offset += piece_len;
+  }
+  return true;
+}
+
+void discard_pending_output() noexcept {
+  {
+    const std::scoped_lock lock(mutex);
+    stream_discarded = true;
+    output_ring.clear();
+  }
+  space_cv.notify_all();
+  data_cv.notify_all();
+}
+
+void publish_completion() noexcept {
+  {
+    const std::scoped_lock lock(mutex);
+    if (finished) {
+      return;
+    }
+    finished = true;
+  }
+  space_cv.notify_all();
+  data_cv.notify_all();
+}
+};  // namespace metallm::inference
+
+struct GenerationRequest::Pool {
+  std::vector<std::unique_ptr<Slot>> slots;
+  mutable std::mutex mutex;
+  std::vector<std::uint32_t> free_stack;
+  std::size_t free_count = 0;
+  std::size_t in_use = 0;
+#ifdef METALLM_DIAGNOSTICS
+  std::size_t peak_in_use = 0;
+  std::atomic<std::size_t> output_ring_peak_bytes{0};
+#endif
+
+  explicit Pool(const HostStorageSpec& spec) {
+    const std::size_t count =
+        std::max<std::size_t>(1, spec.max_in_flight_requests);
+    slots.reserve(count);
+    free_stack.resize(count);
+    for (std::size_t i = 0; i < count; ++i) {
+#ifdef METALLM_DIAGNOSTICS
+      slots.push_back(std::make_unique<Slot>(static_cast<std::uint32_t>(i),
+                                             spec, &output_ring_peak_bytes));
+#else
+      slots.push_back(
+          std::make_unique<Slot>(static_cast<std::uint32_t>(i), spec));
+#endif
+      free_stack[i] = static_cast<std::uint32_t>(count - 1 - i);
+    }
+    free_count = count;
   }
 
-  void discard_pending_output() {
+  Slot* acquire(std::size_t logical_queue_limit) noexcept {
+    Slot* slot = nullptr;
     {
       const std::scoped_lock lock(mutex);
-      stream_discarded = true;
-      output_queue.clear();
-      queued_bytes = 0;
+      if (free_count == 0) {
+        return nullptr;
+      }
+      const std::uint32_t idx = free_stack[--free_count];
+      ++in_use;
+#ifdef METALLM_DIAGNOSTICS
+      if (in_use > peak_in_use) {
+        peak_in_use = in_use;
+      }
+#endif
+      slot = slots[idx].get();
     }
-    space_cv.notify_all();
-    data_cv.notify_all();
+    // Reset per-turn state (zero heap allocations, including cancellation).
+    slot->cancel_state.reset();
+    slot->output_ring.reset(logical_queue_limit);
+    slot->stream_discarded = false;
+    slot->cancelled = false;
+    slot->finished = false;
+    slot->exec_phase = SlotExecPhase::kIdle;
+    slot->session.reset();
+    slot->stateless_prompt_len = 0;
+    slot->generated_tokens.clear();
+    slot->assistant_text.clear();
+    slot->stop_token_ids.clear();
+    slot->stop_string_views.clear();
+    slot->active_stop_strings = 0;
+    slot->resume_plan = ResumePlan{};
+    slot->base_cache_lease = SequenceCachePool::Lease{};
+    slot->has_staged_state = false;
+    slot->staged_cache_tokens.clear();
+    slot->staged_processed_tokens = 0;
+    slot->staged_has_next_token_logits = false;
+    slot->staged_storage_generation = 0;
+    slot->staged_owners.clear();
+    slot->max_output_tokens = 0;
+    slot->effective_max_output_text_bytes = 0;
+    slot->skip_special_tokens = true;
+    slot->error_detail_len = 0;
+    slot->matched_stop_index.reset();
+    slot->result = GenerationResult{};
+    slot->refs.store(2, std::memory_order_release);
+    return slot;
   }
 
-  void complete(GenerationResult final_result) {
-    {
+  void release_ref(Slot* slot) noexcept {
+    if (slot == nullptr) return;
+    if (slot->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      slot->session.reset();
+      slot->base_cache_lease = SequenceCachePool::Lease{};
       const std::scoped_lock lock(mutex);
-      if (finished) {
-        return;
+      if (free_count < free_stack.size()) {
+        free_stack[free_count++] = slot->index;
       }
-      result = std::move(final_result);
-      finished = true;
+      if (in_use > 0) --in_use;
     }
-    space_cv.notify_all();
-    data_cv.notify_all();
   }
 };
+
+// --- InferenceEngine::State ------------------------------------------------
+
+struct InferenceEngine::State : GenerationRequest::EngineOwner {
+  models::ResolvedModel model;
+  std::shared_ptr<const tokenizer::PreparedTokenizer> tokenizer;
+  std::shared_ptr<const runtime::PreparedModel> prepared_model;
+  SequenceExecutionIdentity execution_identity;
+  HostStorageSpec storage_spec;
+  HostStorageRequirements storage_requirements;
+  std::uint32_t worker_limit = 1;
+  std::uint64_t max_context_tokens = 0;
+  tokenizer::EncodingScratchPool scratch_pool;
+  std::shared_ptr<SequenceCachePool> cache_pool;
+  std::shared_ptr<const TurnExecutor> executor;
+  std::shared_ptr<GenerationRequest::Pool> request_pool;
+
+  // Prestarted persistent worker pool + bounded fixed-capacity submission ring.
+  mutable std::mutex queue_mutex;
+  std::condition_variable queue_cv;
+  std::vector<GenerationRequest::Slot*> pending_queue;
+  std::size_t q_head = 0;
+  std::size_t q_tail = 0;
+  std::size_t q_count = 0;
+  std::uint32_t active_workers = 0;
+  bool shutting_down = false;
+
+  struct WorkerResources {
+    std::unique_ptr<tokenizer::DecodeStream> decoder;
+    std::vector<char> chunk_buf;
+  };
+  std::vector<WorkerResources> worker_resources;
+  std::vector<std::thread> workers;
+  std::uint32_t workers_started = 0;
+  std::condition_variable ready_cv;
+
+  State(EngineConfig cfg, HostStorageSpec spec, HostStorageRequirements reqs,
+        std::size_t max_scratch_bytes)
+      : model(std::move(cfg.model)),
+        tokenizer(std::move(cfg.tokenizer)),
+        prepared_model(std::move(cfg.prepared_model)),
+        execution_identity(make_execution_identity(model, tokenizer.get(),
+                                                   prepared_model.get())),
+        storage_spec(spec),
+        storage_requirements(reqs),
+        worker_limit(spec.worker_limit),
+        max_context_tokens(spec.max_context_tokens),
+        scratch_pool(tokenizer::EncodingScratchPool::Config{
+            .max_concurrent = spec.scratch_pool_size,
+            .max_input_bytes =
+                tokenizer::EncodingScratch::kDefaultMaxInputBytes,
+            .max_scratch_bytes = max_scratch_bytes}),
+        cache_pool(
+            cfg.cache_pool
+                ? std::move(cfg.cache_pool)
+                : std::make_shared<SequenceCachePool>(SequenceCachePool::Config{
+                      .max_entries = spec.max_cache_entries,
+                      .max_tokens_per_entry =
+                          static_cast<std::size_t>(spec.max_context_tokens),
+                      .max_state_owners = spec.max_state_owners,
+                      .max_checkpoints_per_owner =
+                          spec.max_checkpoints_per_owner})),
+        executor(cfg.executor ? std::move(cfg.executor)
+                              : unavailable_turn_executor()),
+        request_pool(std::make_shared<GenerationRequest::Pool>(spec)),
+        pending_queue(spec.max_in_flight_requests, nullptr) {
+    this->state = this;
+    // Ensure externally-provided cache pools also pre-reserve storage at init.
+    cache_pool->reserve_storage(
+        static_cast<std::size_t>(spec.max_context_tokens),
+        spec.max_state_owners, spec.max_checkpoints_per_owner);
+
+    worker_resources.resize(worker_limit);
+    for (auto& wr : worker_resources) {
+      wr.decoder =
+          tokenizer->create_decode_stream(tokenizer::DecodeStreamConfig{
+              .max_stop_strings = spec.max_stop_strings,
+              .max_stop_string_bytes = spec.max_stop_string_bytes});
+      wr.chunk_buf.resize(kDecodeScratchChunkBytes);
+    }
+    workers.reserve(worker_limit);
+    for (std::uint32_t i = 0; i < worker_limit; ++i) {
+      workers.emplace_back([this, i] { worker_loop(i); });
+    }
+    // Wait until all prestarted worker threads have entered their idle loop
+    // before returning from InferenceEngine::create().
+    std::unique_lock lock(queue_mutex);
+    ready_cv.wait(lock, [&] { return workers_started == worker_limit; });
+  }
+
+  ~State() {
+    {
+      const std::scoped_lock lock(queue_mutex);
+      shutting_down = true;
+    }
+    queue_cv.notify_all();
+    for (auto& t : workers) {
+      if (t.joinable()) {
+        t.join();
+      }
+    }
+  }
+
+  void enqueue_slot(GenerationRequest::Slot* slot) noexcept {
+    {
+      const std::scoped_lock lock(queue_mutex);
+      slot->exec_phase = SlotExecPhase::kQueued;
+      pending_queue[q_tail] = slot;
+      q_tail = (q_tail + 1) % pending_queue.size();
+      ++q_count;
+    }
+    queue_cv.notify_one();
+  }
+
+  // Atomically removes `target` from `pending_queue` if it is still queued.
+  // Returns true iff removed (meaning no worker will ever dequeue `target`).
+  bool cancel_queued_slot_locked(GenerationRequest::Slot* target) noexcept {
+    if (target->exec_phase != SlotExecPhase::kQueued) {
+      return false;
+    }
+    const std::size_t cap = pending_queue.size();
+    for (std::size_t i = 0; i < q_count; ++i) {
+      const std::size_t idx = (q_head + i) % cap;
+      if (pending_queue[idx] == target) {
+        for (std::size_t j = i; j + 1 < q_count; ++j) {
+          pending_queue[(q_head + j) % cap] =
+              pending_queue[(q_head + j + 1) % cap];
+        }
+        q_tail = (q_tail + cap - 1) % cap;
+        pending_queue[q_tail] = nullptr;
+        --q_count;
+        target->exec_phase = SlotExecPhase::kDone;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void worker_loop(std::uint32_t worker_idx);
+};
+
+// --- Session::State (flat preallocated append-only history arena) ----------
 
 struct Session::State {
   std::shared_ptr<InferenceEngine::State> engine;
-  SessionOptions options;
+  // Owned copies of session configuration taken once at open_session() (init
+  // boundary) into a single flat text arena + tool view table, so steady-state
+  // turns reference immutable memory with zero allocations and sizing matches
+  // actual retained storage without per-string duplication.
+  std::vector<char> config_text_arena;
+  std::string_view shared_prefix_scope;
+  std::size_t max_output_queue_bytes = 64U << 10U;
+  std::vector<tokenizer::ToolDefinition> tool_views;
+  tokenizer::PromptOptions prompt_options;
+
+  SessionStorageRequirements storage_requirements;
   mutable std::mutex mutex;
-  bool closed = false;                                       // Guarded.
-  std::vector<tokenizer::PromptMessage> committed_messages;  // Guarded.
-  // The active turn exclusively owns the staged prompt. Readers see the
-  // last commit by combining its stable prefix and the displaced tail.
-  tokenizer::EncodedPrompt prompt;
-  std::optional<tokenizer::detail::PromptAppend> undo;
-  std::shared_ptr<const SequenceCacheHandle> cache_handle;  // Guarded.
-  std::shared_ptr<GenerationRequest> active_request;        // Guarded.
+  bool closed = false;
 
-  State(std::shared_ptr<InferenceEngine::State> eng, SessionOptions opts)
+  // Append-only, fixed-capacity committed message & text arena (never
+  // reallocated after open_session). Committed entries are immutable for the
+  // lifetime of this Session, so views returned by Session::messages() remain
+  // valid across subsequent turns and close().
+  std::size_t max_history_messages = 0;
+  std::size_t max_history_tool_calls = 0;
+  std::vector<char> history_text_arena;
+  std::size_t history_text_used = 0;
+  std::vector<tokenizer::PromptMessage> committed_messages;
+  std::vector<tokenizer::ToolCall> committed_tool_calls;
+
+  // Active turn staging marks inside the flat arena (O(1) rollback).
+  bool has_staged_turn = false;
+  std::size_t staged_text_mark = 0;
+  std::size_t staged_tc_mark = 0;
+  tokenizer::PromptMessage staged_user_msg{};
+
+  // Pre-reserved encoded prompt & undo buffer.
+  tokenizer::detail::PromptBuffer prompt;
+  tokenizer::detail::PromptUndoBuffer undo;
+  bool has_active_undo = false;
+
+  // Idle sessions store only the cache handle ID (never a Lease), so idle
+  // pool slots stay unpinned and can always be evicted/reused in place under
+  // cache pressure with zero heap allocations.
+  std::uint64_t cache_handle_id = 0;
+  GenerationRequest::Slot* active_slot = nullptr;
+
+  State(std::shared_ptr<InferenceEngine::State> eng, const SessionOptions& opts,
+        const SessionStorageSpec& spec, SessionStorageRequirements reqs)
       : engine(std::move(eng)),
-        options(std::move(opts)),
-        committed_messages(options.initial_messages) {}
-};
-
-// --- GenerationRequest -----------------------------------------------------
-
-GenerationRequest::GenerationRequest(std::shared_ptr<State> state)
-    : state_(std::move(state)) {}
-
-GenerationRequest::~GenerationRequest() {
-  if (state_) {
-    cancel();
-    if (state_->worker_thread.joinable()) {
-      if (state_->worker_thread.get_id() != std::this_thread::get_id()) {
-        state_->worker_thread.join();
-      } else {
-        state_->worker_thread.detach();
+        config_text_arena(spec.shared_prefix_scope_bytes +
+                          spec.retained_tool_text_bytes),
+        max_output_queue_bytes(opts.max_output_queue_bytes),
+        storage_requirements(reqs),
+        max_history_messages(spec.max_history_messages),
+        max_history_tool_calls(spec.max_history_messages * 2 + 16),
+        history_text_arena(spec.max_history_text_bytes) {
+    // Deep-copy sharing scope and tool definitions once at open_session() into
+    // `config_text_arena` (never reallocated afterwards).
+    std::size_t config_off = 0;
+    auto copy_config_text = [&](std::string_view src) noexcept {
+      if (src.empty()) {
+        return std::string_view{};
       }
+      char* dst = config_text_arena.data() + config_off;
+      std::memcpy(dst, src.data(), src.size());
+      config_off += src.size();
+      return std::string_view(dst, src.size());
+    };
+    shared_prefix_scope = copy_config_text(opts.shared_prefix_scope);
+    tool_views.reserve(opts.prompt_options.tools.size());
+    for (const auto& t : opts.prompt_options.tools) {
+      tool_views.push_back(tokenizer::ToolDefinition{
+          .name = copy_config_text(t.name),
+          .description = copy_config_text(t.description),
+          .parameters_json = copy_config_text(t.parameters_json),
+          .raw_json = copy_config_text(t.raw_json)});
     }
-  }
-}
+    prompt_options = opts.prompt_options;
+    prompt_options.tools = tool_views;
 
-std::optional<std::string> GenerationRequest::next_output() {
-  std::string chunk;
-  {
-    std::unique_lock lock(state_->mutex);
-    state_->data_cv.wait(lock, [&] {
-      return !state_->output_queue.empty() || state_->finished ||
-             state_->stream_discarded;
-    });
-    if (state_->output_queue.empty()) {
+    committed_messages.reserve(max_history_messages);
+    committed_tool_calls.reserve(max_history_tool_calls);
+    const std::size_t max_tokens =
+        static_cast<std::size_t>(engine->max_context_tokens);
+    const std::size_t max_segments = max_history_messages * 2 + 8;
+    const tokenizer::detail::PromptCapacityBounds cap{
+        .max_tokens = max_tokens, .max_segments = max_segments};
+    prompt.reserve(cap);
+    undo.reserve(cap);
+  }
+
+  std::optional<std::string_view> append_text_locked(
+      std::string_view s) noexcept {
+    if (s.size() > history_text_arena.size() - history_text_used) {
       return std::nullopt;
     }
-    chunk = std::move(state_->output_queue.front());
-    state_->output_queue.pop_front();
-    state_->queued_bytes -= chunk.size();
+    const std::size_t off = history_text_used;
+    if (!s.empty()) {
+      std::memcpy(history_text_arena.data() + off, s.data(), s.size());
+      history_text_used += s.size();
+    }
+    return std::string_view(history_text_arena.data() + off, s.size());
   }
-  state_->space_cv.notify_all();
-  return chunk;
-}
 
-void GenerationRequest::cancel() {
-  state_->stop_source.request_stop();
-  state_->discard_pending_output();
-}
+  std::optional<tokenizer::PromptMessage> stage_message_locked(
+      const tokenizer::PromptMessage& msg) {
+    if (committed_tool_calls.size() + msg.tool_calls.size() >
+        max_history_tool_calls) {
+      return std::nullopt;
+    }
+    tokenizer::PromptMessage out;
+    out.role = msg.role;
+    auto c = append_text_locked(msg.content);
+    if (!c) return std::nullopt;
+    out.content = *c;
 
-const GenerationResult& GenerationRequest::wait() {
-  std::unique_lock lock(state_->mutex);
-  if (!state_->finished) {
-    // Callers waiting for the terminal result without draining `next_output()`
-    // must not deadlock a producer blocked on `max_output_queue_bytes`.
-    state_->stream_discarded = true;
-    state_->output_queue.clear();
-    state_->queued_bytes = 0;
-    lock.unlock();
-    state_->space_cv.notify_all();
-    state_->data_cv.notify_all();
-    lock.lock();
+    if (msg.reasoning_content.has_value()) {
+      auto r = append_text_locked(*msg.reasoning_content);
+      if (!r) return std::nullopt;
+      out.reasoning_content = *r;
+    }
+    if (msg.tool_call_id.has_value()) {
+      auto tcid = append_text_locked(*msg.tool_call_id);
+      if (!tcid) return std::nullopt;
+      out.tool_call_id = *tcid;
+    }
+    if (msg.name.has_value()) {
+      auto nm = append_text_locked(*msg.name);
+      if (!nm) return std::nullopt;
+      out.name = *nm;
+    }
+
+    const std::size_t tc_start = committed_tool_calls.size();
+    for (const auto& tc : msg.tool_calls) {
+      auto id = append_text_locked(tc.id);
+      auto name = append_text_locked(tc.name);
+      auto args = append_text_locked(tc.arguments_json);
+      if (!id || !name || !args) return std::nullopt;
+      committed_tool_calls.push_back(tokenizer::ToolCall{
+          .id = *id, .name = *name, .arguments_json = *args});
+    }
+    if (!msg.tool_calls.empty()) {
+      out.tool_calls = std::span<const tokenizer::ToolCall>(
+          committed_tool_calls.data() + tc_start, msg.tool_calls.size());
+    }
+    return out;
   }
-  state_->data_cv.wait(lock, [&] { return state_->finished; });
-  return state_->result;
+
+  void rollback_staged_locked() {
+    if (has_active_undo) {
+      undo.restore(prompt);
+      has_active_undo = false;
+    }
+    if (has_staged_turn) {
+      history_text_used = staged_text_mark;
+      committed_tool_calls.resize(staged_tc_mark);
+      has_staged_turn = false;
+    }
+  }
+};
+
+// --- Unified host & per-session storage requirements -----------------------
+
+HostStorageRequirements compute_host_storage_requirements(
+    const HostStorageSpec& spec) {
+  HostStorageRequirements req;
+  req.tokenizer_resident_bytes = spec.tokenizer_resources.resident_mapped_bytes;
+  req.tokenizer_runtime_binding_bytes =
+      spec.tokenizer_resources.runtime_binding_bytes;
+
+  const std::size_t scratch_logical =
+      spec.tokenizer_resources.scratch_bytes_per_encode > 0
+          ? static_cast<std::size_t>(
+                spec.tokenizer_resources.scratch_bytes_per_encode)
+          : tokenizer::EncodingScratch::kDefaultMaxScratchBytes;
+  const std::uint64_t scratch_each_backing =
+      tokenizer::scratch_arena_backing_bytes(scratch_logical) +
+      sizeof(tokenizer::EncodingScratch);
+  req.scratch_pool_bytes =
+      scratch_each_backing * std::max<std::size_t>(1, spec.scratch_pool_size);
+
+  const std::uint64_t per_worker_decoder =
+      std::max<std::uint64_t>(
+          spec.tokenizer_resources.decoder_bytes_per_stream,
+          static_cast<std::uint64_t>(spec.max_stop_strings) *
+                  (sizeof(std::string) + spec.max_stop_string_bytes) +
+              2048ULL) +
+      kDecodeScratchChunkBytes;
+  req.worker_decoder_bytes =
+      per_worker_decoder * std::max<std::uint32_t>(1, spec.worker_limit);
+
+  const std::size_t ws_owners =
+      std::max<std::size_t>(spec.max_state_owners, 16);
+  const std::size_t ws_candidates = std::max<std::size_t>(
+      16, ws_owners * std::max<std::size_t>(1, spec.max_checkpoints_per_owner));
+  const std::uint64_t resume_workspace_bytes =
+      static_cast<std::uint64_t>(ws_owners) *
+          (sizeof(const models::StateSpec*) +
+           sizeof(std::pair<std::uint32_t, const StateOwnerCheckpoint*>)) +
+      static_cast<std::uint64_t>(ws_candidates) * sizeof(std::uint64_t);
+
+  const std::uint64_t slot_ring = spec.max_output_queue_bytes;
+  const std::uint64_t slot_prompt_tokens =
+      spec.max_context_tokens * sizeof(std::uint32_t);
+  const std::uint64_t slot_gen_tokens =
+      static_cast<std::uint64_t>(spec.max_output_tokens) *
+      sizeof(std::uint32_t);
+  const std::uint64_t slot_text = spec.max_output_text_bytes;
+  const std::uint64_t slot_stops =
+      static_cast<std::uint64_t>(spec.max_stop_tokens) * sizeof(std::uint32_t) +
+      static_cast<std::uint64_t>(spec.max_stop_strings) *
+          (sizeof(std::string) + sizeof(std::string_view) +
+           spec.max_stop_string_bytes);
+  const std::uint64_t slot_state_staging =
+      spec.max_context_tokens * sizeof(std::uint32_t) +
+      static_cast<std::uint64_t>(spec.max_state_owners) *
+          (sizeof(std::vector<std::uint64_t>) + sizeof(StateOwnerCheckpoint) +
+           spec.max_checkpoints_per_owner * sizeof(std::uint64_t));
+  req.request_slot_bytes = sizeof(GenerationRequest::Slot) + slot_ring +
+                           slot_prompt_tokens + slot_gen_tokens + slot_text +
+                           slot_stops + resume_workspace_bytes +
+                           slot_state_staging;
+  const std::size_t slot_count =
+      std::max<std::size_t>(1, spec.max_in_flight_requests);
+  req.request_pool_bytes =
+      req.request_slot_bytes * slot_count +
+      static_cast<std::uint64_t>(slot_count) *
+          (sizeof(std::unique_ptr<GenerationRequest::Slot>) +
+           sizeof(std::uint32_t) + sizeof(GenerationRequest::Slot*));
+
+  const std::size_t cache_cp_cap =
+      std::max<std::size_t>(spec.max_checkpoints_per_owner, 8);
+  const std::uint64_t cache_entry_bytes =
+      sizeof(SequenceCacheHandle) + sizeof(SequenceExecutionIdentity) +
+      spec.max_context_tokens * sizeof(std::uint32_t) +
+      static_cast<std::uint64_t>(spec.max_state_owners) *
+          (sizeof(StateOwnerCheckpoint) + sizeof(std::vector<std::uint64_t>) +
+           cache_cp_cap * sizeof(std::uint64_t)) +
+      128ULL +  // sharing_scope
+      512ULL;   // execution_identity reserved strings
+  req.sequence_cache_bytes =
+      cache_entry_bytes * std::max<std::size_t>(1, spec.max_cache_entries);
+
+  req.steady_state_pool_bytes =
+      req.scratch_pool_bytes + req.worker_decoder_bytes +
+      req.request_pool_bytes + req.sequence_cache_bytes;
+  req.total_host_bytes = req.tokenizer_resident_bytes +
+                         req.tokenizer_runtime_binding_bytes +
+                         req.steady_state_pool_bytes;
+  return req;
 }
 
-std::size_t GenerationRequest::queued_output_bytes() const {
-  const std::scoped_lock lock(state_->mutex);
-  return state_->queued_bytes;
-}
+SessionStorageRequirements compute_session_storage_requirements(
+    const SessionStorageSpec& spec) {
+  SessionStorageRequirements req;
+  const std::size_t max_msgs = spec.max_history_messages;
+  const std::size_t max_tcs = max_msgs * 2 + 16;
+  const std::size_t max_segments = max_msgs * 2 + 8;
 
-bool GenerationRequest::done() const {
-  const std::scoped_lock lock(state_->mutex);
-  return state_->finished;
+  req.history_text_bytes = spec.max_history_text_bytes;
+  req.message_metadata_bytes =
+      sizeof(Session::State) +
+      static_cast<std::uint64_t>(max_msgs) * sizeof(tokenizer::PromptMessage) +
+      static_cast<std::uint64_t>(max_tcs) * sizeof(tokenizer::ToolCall);
+  req.prompt_buffer_bytes = spec.max_context_tokens * sizeof(std::uint32_t) +
+                            static_cast<std::uint64_t>(max_segments) *
+                                sizeof(tokenizer::PromptSegment);
+  req.rollback_buffer_bytes = spec.max_context_tokens * sizeof(std::uint32_t) +
+                              static_cast<std::uint64_t>(max_segments) *
+                                  sizeof(tokenizer::PromptSegment);
+  req.session_config_bytes = static_cast<std::uint64_t>(spec.tool_count) *
+                                 sizeof(tokenizer::ToolDefinition) +
+                             spec.retained_tool_text_bytes +
+                             spec.shared_prefix_scope_bytes;
+  req.total_session_bytes =
+      req.history_text_bytes + req.message_metadata_bytes +
+      req.prompt_buffer_bytes + req.rollback_buffer_bytes +
+      req.session_config_bytes;
+  return req;
 }
 
 // --- Turn Execution Orchestrator -------------------------------------------
 
 namespace {
 
-struct TurnLaunchContext {
-  std::shared_ptr<InferenceEngine::State> engine;
-  std::shared_ptr<Session::State> session;  // Null for stateless generate().
-  std::shared_ptr<GenerationRequest::State> request;
-  tokenizer::PromptMessage staged_user_message;  // Valid when session != null.
-  tokenizer::EncodedPrompt stateless_prompt;
-  ResumePlan resume_plan;
-  std::shared_ptr<const SequenceCacheHandle> base_cache;
-  SequenceCachePool::Pin base_pin;
-  GenerationOptions gen_options;
-  std::vector<std::uint32_t> stop_token_ids;
-
-  std::span<const std::uint32_t> prompt_tokens() const {
-    return session ? session->prompt.token_ids : stateless_prompt.token_ids;
+bool collect_stop_tokens_into(const tokenizer::PreparedTokenizer& tok,
+                              std::span<const std::uint32_t> extra,
+                              std::vector<std::uint32_t>& out,
+                              std::size_t max_stop_tokens) {
+  out.clear();
+  auto insert_unique = [&](std::uint32_t id) -> bool {
+    for (const std::uint32_t existing : out) {
+      if (existing == id) return true;
+    }
+    if (out.size() >= max_stop_tokens) return false;
+    out.push_back(id);
+    return true;
+  };
+  for (const std::uint32_t id : tok.eos_tokens()) {
+    if (!insert_unique(id)) return false;
   }
+  for (const std::uint32_t id : extra) {
+    if (!insert_unique(id)) return false;
+  }
+  std::sort(out.begin(), out.end());
+  return true;
+}
+
+bool contains_sorted(std::span<const std::uint32_t> sorted_ids,
+                     std::uint32_t id) noexcept {
+  return std::binary_search(sorted_ids.begin(), sorted_ids.end(), id);
+}
+
+struct ContextAdmissionArgs {
+  std::size_t prompt_tokens = 0;
+  std::uint32_t max_output_tokens = 0;
+  std::uint64_t max_context_tokens = 0;
 };
+
+Result<void> check_context_admission(ContextAdmissionArgs args) {
+  const auto total =
+      internal::checked_add(static_cast<std::uint64_t>(args.prompt_tokens),
+                            static_cast<std::uint64_t>(args.max_output_tokens));
+  if (!total || *total > args.max_context_tokens) {
+    return internal::fail_static(
+        kStage, ErrorCode::kLimitExceeded,
+        "prompt tokens plus max_output_tokens exceeds context limit");
+  }
+  return {};
+}
 
 class LiveTurnSink final : public TurnExecutionSink {
  public:
-  LiveTurnSink(TurnLaunchContext& ctx,
-               std::unique_ptr<tokenizer::DecodeStream> decoder,
-               const std::stop_token& stop)
-      : ctx_(ctx),
-        decoder_(std::move(decoder)),
-        stop_(stop),
-        stop_set_(ctx.stop_token_ids.begin(), ctx.stop_token_ids.end()) {}
+  LiveTurnSink(GenerationRequest::Slot& slot, tokenizer::DecodeStream& decoder,
+               std::span<char> decode_buf, TurnCancellation cancel)
+      : slot_(slot),
+        decoder_(decoder),
+        decode_buf_(decode_buf),
+        cancel_(cancel) {}
 
   void on_prefill_complete(std::uint64_t processed_tokens) override {
     prefill_processed_ = processed_tokens;
@@ -340,19 +1070,21 @@ class LiveTurnSink final : public TurnExecutionSink {
     if (stopped_) {
       return false;
     }
-    if (stop_.stop_requested()) {
+    if (cancel_.stop_requested()) {
       finish_reason_ = FinishReason::kCancelled;
       stopped_ = true;
       return false;
     }
-    if (generated_tokens_.size() >= ctx_.gen_options.max_output_tokens) {
+    if (slot_.generated_tokens.size() >= slot_.max_output_tokens) {
       finish_reason_ = FinishReason::kTokenLimit;
       stopped_ = true;
       return false;
     }
 
-    if (stop_set_.contains(token_id)) {
-      generated_tokens_.push_back(token_id);
+    if (contains_sorted(slot_.stop_token_ids, token_id)) {
+      if (slot_.generated_tokens.size() < slot_.generated_tokens.capacity()) {
+        slot_.generated_tokens.push_back(token_id);
+      }
       if (processed_into_state) {
         ++processed_tokens_;
       }
@@ -361,15 +1093,17 @@ class LiveTurnSink final : public TurnExecutionSink {
       return false;
     }
 
-    auto step = decoder_->advance(token_id);
+    auto step = decoder_.advance(token_id, decode_buf_);
     if (!step) {
-      error_ = step.error();
+      slot_.set_inline_error(step.error().stage, step.error().code,
+                             step.error().retryability, step.error().detail);
       finish_reason_ = FinishReason::kError;
       stopped_ = true;
       return false;
     }
-    (void)decoder_->drain_output();
-    generated_tokens_.push_back(token_id);
+    if (slot_.generated_tokens.size() < slot_.generated_tokens.capacity()) {
+      slot_.generated_tokens.push_back(token_id);
+    }
     if (processed_into_state) {
       ++processed_tokens_;
     }
@@ -381,12 +1115,12 @@ class LiveTurnSink final : public TurnExecutionSink {
       }
     }
     if (step->stopped_by_text) {
-      matched_stop_string_ = step->matched_stop_string;
+      slot_.matched_stop_index = step->matched_stop_index;
       finish_reason_ = FinishReason::kStopString;
       stopped_ = true;
       return false;
     }
-    if (generated_tokens_.size() >= ctx_.gen_options.max_output_tokens) {
+    if (slot_.generated_tokens.size() >= slot_.max_output_tokens) {
       finish_reason_ = FinishReason::kTokenLimit;
       stopped_ = true;
       return false;
@@ -394,380 +1128,726 @@ class LiveTurnSink final : public TurnExecutionSink {
     return true;
   }
 
-  void on_state_update(SequenceCacheHandle updated_state) override {
-    updated_state_ = std::move(updated_state);
+  void on_state_update(const SequenceCacheUpdate& update) override {
+    if (update.cached_tokens.size() > slot_.staged_cache_tokens.capacity() ||
+        update.state_owners.size() > slot_.staged_checkpoints.size()) {
+      return;  // Exceeds reserved staging capacity; skip update safely.
+    }
+    slot_.staged_cache_tokens.assign(update.cached_tokens.begin(),
+                                     update.cached_tokens.end());
+    slot_.staged_processed_tokens = update.processed_tokens;
+    slot_.staged_has_next_token_logits = update.has_next_token_logits;
+    slot_.staged_storage_generation = update.storage_generation;
+    slot_.staged_owners.clear();
+    for (std::size_t i = 0; i < update.state_owners.size(); ++i) {
+      const auto& src = update.state_owners[i];
+      auto& cp_buf = slot_.staged_checkpoints[i];
+      if (src.checkpoint_positions.size() > cp_buf.capacity()) {
+        slot_.has_staged_state = false;
+        return;
+      }
+      cp_buf.assign(src.checkpoint_positions.begin(),
+                    src.checkpoint_positions.end());
+      slot_.staged_owners.push_back(StateOwnerCheckpoint{
+          .state_id = src.state_id,
+          .processed_position = src.processed_position,
+          .checkpoint_positions = cp_buf,
+          .earliest_retained_position = src.earliest_retained_position});
+    }
+    slot_.has_staged_state = true;
   }
 
-  // Completes stream finalization and returns final outcome.
-  GenerationResult finalize(const Result<void>& exec_status) {
-    GenerationResult res;
-    res.prompt_tokens = ctx_.prompt_tokens().size();
-    res.resume_plan = ctx_.resume_plan;
-    res.generated_token_ids = generated_tokens_;
-    res.matched_stop_string = matched_stop_string_;
+  void finalize(const Result<void>& exec_status, std::size_t prompt_tokens) {
+    slot_.result.prompt_tokens = prompt_tokens;
+    slot_.result.resume_plan = slot_.resume_plan;
+    slot_.result.generated_token_ids = slot_.generated_tokens;
+    if (slot_.matched_stop_index.has_value() &&
+        *slot_.matched_stop_index < slot_.active_stop_strings) {
+      slot_.result.matched_stop_string =
+          slot_.stop_string_views[*slot_.matched_stop_index];
+    } else {
+      slot_.result.matched_stop_string = std::nullopt;
+    }
 
-    if (stop_.stop_requested() && finish_reason_ != FinishReason::kEosToken &&
+    if (cancel_.stop_requested() && finish_reason_ != FinishReason::kEosToken &&
         finish_reason_ != FinishReason::kStopString &&
         finish_reason_ != FinishReason::kTokenLimit) {
       finish_reason_ = FinishReason::kCancelled;
-    } else if (!exec_status && !error_.has_value() &&
-               finish_reason_ != FinishReason::kEosToken &&
-               finish_reason_ != FinishReason::kStopString &&
-               finish_reason_ != FinishReason::kTokenLimit) {
-      error_ = exec_status.error();
-      finish_reason_ = (exec_status.error().code == ErrorCode::kCancelled)
+    } else if (!exec_status && !slot_.result.has_error &&
+               finish_reason_ != FinishReason::kCancelled) {
+      slot_.set_inline_error(
+          exec_status.error().stage, exec_status.error().code,
+          exec_status.error().retryability, exec_status.error().detail);
+      finish_reason_ = exec_status.error().code == ErrorCode::kCancelled
                            ? FinishReason::kCancelled
                            : FinishReason::kError;
     } else if (!stopped_) {
-      // Executor returned normally after exhausting its tokens or limit.
-      if (generated_tokens_.size() >= ctx_.gen_options.max_output_tokens) {
-        finish_reason_ = FinishReason::kTokenLimit;
-      } else {
-        finish_reason_ = FinishReason::kEosToken;
+      finish_reason_ = slot_.generated_tokens.size() >= slot_.max_output_tokens
+                           ? FinishReason::kTokenLimit
+                           : FinishReason::kEosToken;
+    }
+
+    const auto term_reason = [&]() {
+      switch (finish_reason_) {
+        case FinishReason::kEosToken:
+          return tokenizer::TerminationReason::kEosToken;
+        case FinishReason::kStopString:
+          return tokenizer::TerminationReason::kStopString;
+        case FinishReason::kTokenLimit:
+          return tokenizer::TerminationReason::kTokenLimit;
+        case FinishReason::kCancelled:
+          return tokenizer::TerminationReason::kCancelled;
+        case FinishReason::kError:
+          return tokenizer::TerminationReason::kError;
       }
+      return tokenizer::TerminationReason::kError;
+    }();
+
+    auto tail_len = decoder_.finalize(term_reason, decode_buf_);
+    if (!tail_len) {
+      if (finish_reason_ != FinishReason::kCancelled) {
+        slot_.set_inline_error(tail_len.error().stage, tail_len.error().code,
+                               tail_len.error().retryability,
+                               tail_len.error().detail);
+        finish_reason_ = FinishReason::kError;
+      }
+    } else if (*tail_len > 0 && finish_reason_ != FinishReason::kCancelled &&
+               finish_reason_ != FinishReason::kError) {
+      (void)deliver(std::string_view(decode_buf_.data(), *tail_len));
     }
 
-    tokenizer::TerminationReason term = tokenizer::TerminationReason::kError;
-    switch (finish_reason_) {
-      case FinishReason::kEosToken:
-        term = tokenizer::TerminationReason::kEosToken;
-        break;
-      case FinishReason::kStopString:
-        term = tokenizer::TerminationReason::kStopString;
-        break;
-      case FinishReason::kTokenLimit:
-        term = tokenizer::TerminationReason::kTokenLimit;
-        break;
-      case FinishReason::kCancelled:
-        term = tokenizer::TerminationReason::kCancelled;
-        break;
-      case FinishReason::kError:
-        term = tokenizer::TerminationReason::kError;
-        break;
-    }
-
-    auto tail = decoder_->finalize(term);
-    if (!tail && finish_reason_ != FinishReason::kCancelled &&
-        finish_reason_ != FinishReason::kError) {
-      error_ = tail.error();
-      finish_reason_ = FinishReason::kError;
-    } else if (tail && !tail->empty()) {
-      deliver(*tail);
-    }
-
-    res.finish_reason = finish_reason_;
+    slot_.result.finish_reason = finish_reason_;
     if (finish_reason_ == FinishReason::kCancelled) {
-      ctx_.request->discard_pending_output();
-      res.error =
-          error_.value_or(Error{.stage = kStage,
-                                .code = ErrorCode::kCancelled,
-                                .retryability = Retryability::kTransient,
-                                .artifact = {},
-                                .file = {},
-                                .detail = "generation turn cancelled"});
-      res.assistant_text.clear();
+      slot_.discard_pending_output();
+      if (!slot_.result.has_error) {
+        slot_.set_inline_error(kStage, ErrorCode::kCancelled,
+                               Retryability::kTransient,
+                               "generation turn cancelled");
+      }
+      slot_.result.assistant_text = {};
     } else if (finish_reason_ == FinishReason::kError) {
-      ctx_.request->discard_pending_output();
-      res.error =
-          error_.value_or(Error{.stage = kStage,
-                                .code = ErrorCode::kInconsistent,
-                                .retryability = Retryability::kPermanent,
-                                .artifact = {},
-                                .file = {},
-                                .detail = "generation failed"});
-      res.assistant_text.clear();
+      slot_.discard_pending_output();
+      if (!slot_.result.has_error) {
+        slot_.set_inline_error(kStage, ErrorCode::kInconsistent,
+                               Retryability::kPermanent, "generation failed");
+      }
+      slot_.result.assistant_text = {};
     } else {
-      res.assistant_text = assistant_text_;
+      slot_.result.assistant_text = std::string_view(
+          slot_.assistant_text.data(), slot_.assistant_text.size());
     }
-    return res;
-  }
-
-  std::optional<SequenceCacheHandle> take_updated_state() {
-    return std::move(updated_state_);
   }
 
  private:
   bool deliver(std::string_view text) {
-    if (auto ok = ctx_.request->push_output(text, stop_); !ok) {
-      error_ = std::move(ok.error());
-      finish_reason_ = error_->code == ErrorCode::kCancelled
+    const std::size_t text_limit = std::min(
+        slot_.assistant_text.capacity(), slot_.effective_max_output_text_bytes);
+    if (text.size() > text_limit - slot_.assistant_text.size()) {
+      slot_.set_inline_error(kStage, ErrorCode::kLimitExceeded,
+                             Retryability::kPermanent,
+                             "generated assistant text exceeds slot capacity");
+      finish_reason_ = FinishReason::kError;
+      return false;
+    }
+    if (!slot_.push_output(text)) {
+      finish_reason_ = slot_.result.error_code == ErrorCode::kCancelled
                            ? FinishReason::kCancelled
                            : FinishReason::kError;
       return false;
     }
-    assistant_text_.append(text);
+    slot_.assistant_text.insert(slot_.assistant_text.end(), text.begin(),
+                                text.end());
     return true;
   }
 
-  TurnLaunchContext& ctx_;
-  std::unique_ptr<tokenizer::DecodeStream> decoder_;
-  std::stop_token stop_;
-  std::set<std::uint32_t> stop_set_;
+  GenerationRequest::Slot& slot_;
+  tokenizer::DecodeStream& decoder_;
+  std::span<char> decode_buf_;
+  TurnCancellation cancel_;
   std::uint64_t prefill_processed_ = 0;
   std::uint64_t processed_tokens_ = 0;
-  std::vector<std::uint32_t> generated_tokens_;
-  std::string assistant_text_;
-  std::optional<std::string> matched_stop_string_;
-  std::optional<Error> error_;
-  std::optional<SequenceCacheHandle> updated_state_;
   FinishReason finish_reason_ = FinishReason::kError;
   bool stopped_ = false;
 };
 
-void run_turn_worker(std::unique_ptr<TurnLaunchContext> ctx_ptr) {
-  auto& ctx = *ctx_ptr;
-  const std::stop_token stop = ctx.request->stop_source.get_token();
+// Commits or rolls back session state on turn completion (zero allocations).
+bool finalize_session_slot(GenerationRequest::Slot& slot,
+                           InferenceEngine::State& engine, bool should_commit) {
+  METALLM_DIAG_PHASE(kCommitOrRollback);
+  if (!slot.session) {
+    return false;
+  }
+  auto& sess = *slot.session;
 
-  auto release_session_slot = [&](bool commit, const GenerationResult& result,
-                                  std::optional<SequenceCacheHandle> updated) {
-    if (!ctx.session) {
-      return false;
+  std::optional<std::uint64_t> new_private_id;
+  if (should_commit && slot.has_staged_state) {
+    std::uint64_t prev_private_id = 0;
+    {
+      const std::scoped_lock lock(sess.mutex);
+      prev_private_id = sess.cache_handle_id;
     }
-    std::shared_ptr<const SequenceCacheHandle> new_private;
-    if (commit && updated.has_value()) {
-      updated->execution_identity = ctx.engine->execution_identity;
-      new_private = ctx.engine->cache_pool->store_private(std::move(*updated));
-    }
-    const std::scoped_lock lock(ctx.session->mutex);
-    const bool did_commit = commit && !ctx.session->closed;
-    if (did_commit) {
-      ctx.session->committed_messages.push_back(ctx.staged_user_message);
-      tokenizer::PromptMessage asst_msg;
-      asst_msg.role = tokenizer::MessageRole::kAssistant;
-      asst_msg.content = result.assistant_text;
-      ctx.session->committed_messages.push_back(std::move(asst_msg));
-      // Record committed prompt tokens + generated tokens for segment/prefix
-      // tracking on the next turn.
-      auto& ids = ctx.session->prompt.token_ids;
-      ids.insert(ids.end(), result.generated_token_ids.begin(),
-                 result.generated_token_ids.end());
-      if (new_private) {
-        ctx.session->cache_handle = std::move(new_private);
+    const SequenceCacheUpdate update{
+        .cached_tokens = slot.staged_cache_tokens,
+        .processed_tokens = slot.staged_processed_tokens,
+        .has_next_token_logits = slot.staged_has_next_token_logits,
+        .state_owners = slot.staged_owners,
+        .storage_generation = slot.staged_storage_generation};
+    new_private_id = engine.cache_pool->store_private(engine.execution_identity,
+                                                      update, prev_private_id);
+  }
+
+  const std::scoped_lock lock(sess.mutex);
+  bool did_commit = false;
+  if (should_commit && !sess.closed) {
+    const std::string_view asst_text = slot.result.assistant_text;
+    const auto gen_ids = slot.result.generated_token_ids;
+    const bool fits_msgs =
+        sess.committed_messages.size() + 2 <= sess.max_history_messages;
+    const bool fits_text = asst_text.size() <= sess.history_text_arena.size() -
+                                                   sess.history_text_used;
+    const bool fits_tokens = sess.prompt.token_ids.size() + gen_ids.size() <=
+                             sess.prompt.token_ids.capacity();
+    if (fits_msgs && fits_text && fits_tokens) {
+      auto asst_view = sess.append_text_locked(asst_text);
+      if (asst_view.has_value()) {
+        sess.committed_messages.push_back(sess.staged_user_msg);
+        tokenizer::PromptMessage asst_msg;
+        asst_msg.role = tokenizer::MessageRole::kAssistant;
+        asst_msg.content = *asst_view;
+        sess.committed_messages.push_back(asst_msg);
+        sess.prompt.token_ids.insert(sess.prompt.token_ids.end(),
+                                     gen_ids.begin(), gen_ids.end());
+        if (new_private_id.has_value()) {
+          sess.cache_handle_id = *new_private_id;
+        }
+        sess.has_active_undo = false;
+        sess.has_staged_turn = false;
+        did_commit = true;
       }
     } else {
-      std::move(*ctx.session->undo).apply(ctx.session->prompt);
+      // Defensive fallback (admission reserves commit capacity up front).
+      sess.rollback_staged_locked();
+      slot.result.finish_reason = FinishReason::kError;
+      slot.result.assistant_text = {};
+      slot.set_inline_error(kStage, ErrorCode::kLimitExceeded,
+                            Retryability::kPermanent,
+                            "session history capacity exceeded on turn commit");
     }
-    ctx.session->undo.reset();
-    ctx.session->active_request.reset();
-    return did_commit;
-  };
+  } else {
+    sess.rollback_staged_locked();
+  }
+  if (sess.active_slot == &slot) {
+    sess.active_slot = nullptr;
+  }
+  return did_commit;
+}
 
-  // Acquire one worker slot from the engine (bounded by worker_limit).
-  WorkerSlotGuard slot_guard;
+void cancel_slot(InferenceEngine::State& eng, GenerationRequest::Slot* slot) {
+  if (slot == nullptr) {
+    return;
+  }
   {
-    std::unique_lock lock(ctx.engine->worker_mutex);
-    const bool acquired = ctx.engine->worker_cv.wait(lock, stop, [&] {
-      return ctx.engine->active_workers < ctx.engine->worker_limit;
-    });
-    if (!acquired) {
-      GenerationResult res;
-      res.finish_reason = FinishReason::kCancelled;
-      res.prompt_tokens = ctx.prompt_tokens().size();
-      res.resume_plan = ctx.resume_plan;
-      res.error = Error{.stage = kStage,
-                        .code = ErrorCode::kCancelled,
-                        .retryability = Retryability::kTransient,
-                        .artifact = {},
-                        .file = {},
-                        .detail = "turn cancelled while waiting for a worker"};
-      release_session_slot(false, res, std::nullopt);
-      ctx.request->complete(std::move(res));
+    const std::scoped_lock lock(slot->mutex);
+    if (slot->finished) {
+      slot->stream_discarded = true;
+      slot->output_ring.clear();
       return;
     }
-    ++ctx.engine->active_workers;
-    slot_guard = WorkerSlotGuard(ctx.engine);
+    slot->cancelled = true;
+    slot->stream_discarded = true;
+    slot->output_ring.clear();
   }
+  slot->cancel_state.request_stop();
+  slot->space_cv.notify_all();
+  slot->data_cv.notify_all();
 
-  tokenizer::DecodeStreamOptions dec_opts;
-  dec_opts.skip_special_tokens = ctx.gen_options.skip_special_tokens;
-  dec_opts.stop_strings = ctx.gen_options.stop_strings;
-  // Drain every step. Backpressure applies to unread UTF-8 chunks, not
-  // to the width of a single token or a released stop-string prefix.
-  dec_opts.max_buffered_output_bytes = 0;
-  auto decoder =
-      ctx.engine->tokenizer->create_decode_stream(std::move(dec_opts));
-
-  LiveTurnSink sink(ctx, std::move(decoder), stop);
-  TurnExecutionInput exec_input{
-      .model = &ctx.engine->model,
-      .tokenizer = ctx.engine->tokenizer,
-      .prepared_model = ctx.engine->prepared_model,
-      .prompt_tokens = ctx.prompt_tokens(),
-      .resume_plan = ctx.resume_plan,
-      .base_cache = ctx.base_cache,
-      .max_output_tokens = ctx.gen_options.max_output_tokens,
-      .stop_token_ids = ctx.stop_token_ids};
-
-  const Result<void> exec_status =
-      ctx.engine->executor->run_turn(exec_input, sink, stop);
-
-  GenerationResult final_result = sink.finalize(exec_status);
-  const bool should_commit =
-      final_result.finish_reason == FinishReason::kEosToken ||
-      final_result.finish_reason == FinishReason::kStopString ||
-      final_result.finish_reason == FinishReason::kTokenLimit;
-  final_result.turn_committed = release_session_slot(
-      should_commit, final_result, sink.take_updated_state());
-
-  // Release cache pin and worker slot before publishing completion so callers
-  // observing wait() immediately see the freed worker slot.
-  ctx.base_pin = SequenceCachePool::Pin{};
-  slot_guard.release();
-  ctx.request->complete(std::move(final_result));
+  // If the turn is still waiting in the submission queue (not yet picked up by
+  // a worker), remove it from the queue and finalize immediately so wait()
+  // never blocks on busy workers.
+  bool cancelled_before_start = false;
+  {
+    const std::scoped_lock qlock(eng.queue_mutex);
+    cancelled_before_start = eng.cancel_queued_slot_locked(slot);
+  }
+  if (cancelled_before_start) {
+    slot->result.finish_reason = FinishReason::kCancelled;
+    slot->result.prompt_tokens = slot->session
+                                     ? slot->session->prompt.token_ids.size()
+                                     : slot->stateless_prompt_len;
+    slot->result.resume_plan = slot->resume_plan;
+    slot->set_inline_error(kStage, ErrorCode::kCancelled,
+                           Retryability::kTransient,
+                           "turn cancelled while waiting for a worker");
+    slot->base_cache_lease = SequenceCachePool::Lease{};
+    slot->result.turn_committed =
+        finalize_session_slot(*slot, eng, /*should_commit=*/false);
+    slot->session.reset();
+    slot->publish_completion();
+    // Release the worker's ref since the slot was removed from pending_queue
+    // and will never be dequeued by a worker.
+    eng.request_pool->release_ref(slot);
+  }
 }
 
-std::vector<std::uint32_t> collect_stop_tokens(
-    const tokenizer::PreparedTokenizer& tok, const GenerationOptions& opts) {
-  std::set<std::uint32_t> unique;
-  for (const std::uint32_t id : tok.eos_tokens()) {
-    unique.insert(id);
-  }
-  for (const std::uint32_t id : opts.extra_stop_token_ids) {
-    unique.insert(id);
-  }
-  return {unique.begin(), unique.end()};
-}
-
-Result<void> check_context_admission(std::size_t prompt_tokens,
-                                     std::uint32_t max_output_tokens,
-                                     std::uint64_t max_context_tokens) {
-  const auto total =
-      internal::checked_add(static_cast<std::uint64_t>(prompt_tokens),
-                            static_cast<std::uint64_t>(max_output_tokens));
-  if (!total || *total > max_context_tokens) {
-    return internal::fail(kStage, ErrorCode::kLimitExceeded,
-                          "prompt tokens (" + std::to_string(prompt_tokens) +
-                              ") plus max_output_tokens (" +
-                              std::to_string(max_output_tokens) +
-                              ") exceeds context limit (" +
-                              std::to_string(max_context_tokens) + ")");
-  }
-  return {};
+std::shared_ptr<GenerationRequest::EngineOwner> make_engine_owner(
+    const std::shared_ptr<InferenceEngine::State>& eng) noexcept {
+  return std::shared_ptr<GenerationRequest::EngineOwner>(
+      eng, static_cast<GenerationRequest::EngineOwner*>(eng.get()));
 }
 
 }  // namespace
+
+// --- Persistent Worker Loop ------------------------------------------------
+
+void InferenceEngine::State::worker_loop(std::uint32_t worker_idx) {
+#ifdef METALLM_DIAGNOSTICS
+  // Touch diagnostic thread-local state once at worker startup (engine init)
+  // so dyld does not lazily allocate the diagnostic TLS block during the first
+  // steady-state measurement window.
+  (void)diag::current_context();
+#endif
+  {
+    const std::scoped_lock lock(queue_mutex);
+    ++workers_started;
+  }
+  ready_cv.notify_one();
+  auto& wr = worker_resources[worker_idx];
+  for (;;) {
+    GenerationRequest::Slot* slot = nullptr;
+    {
+      std::unique_lock lock(queue_mutex);
+      queue_cv.wait(lock, [&] { return shutting_down || q_count > 0; });
+      if (shutting_down && q_count == 0) {
+        return;
+      }
+      slot = pending_queue[q_head];
+      pending_queue[q_head] = nullptr;
+      q_head = (q_head + 1) % pending_queue.size();
+      --q_count;
+
+      if (slot == nullptr || slot->exec_phase != SlotExecPhase::kQueued) {
+        continue;
+      }
+      slot->exec_phase = SlotExecPhase::kRunning;
+      ++active_workers;
+    }
+
+    auto finish_worker_accounting = [&]() {
+      // Clear slot->session BEFORE publishing completion while the caller's
+      // GenerationRequest still pins InferenceEngine::State, guaranteeing the
+      // worker thread can never drop the last InferenceEngine::State
+      // reference.
+      slot->base_cache_lease = SequenceCachePool::Lease{};
+      slot->session.reset();
+      {
+        const std::scoped_lock lock(queue_mutex);
+        slot->exec_phase = SlotExecPhase::kDone;
+        if (active_workers > 0) --active_workers;
+      }
+      slot->publish_completion();
+      request_pool->release_ref(slot);
+    };
+
+#ifdef METALLM_DIAGNOSTICS
+    METALLM_DIAG_ATTACH(slot->diag_ctx);
+#endif
+    METALLM_DIAG_PHASE(kSchedule);
+    const TurnCancellation cancel(&slot->cancel_state);
+    const std::span<const std::uint32_t> prompt_tokens =
+        slot->session
+            ? std::span<const std::uint32_t>(slot->session->prompt.token_ids)
+            : std::span<const std::uint32_t>(
+                  slot->stateless_prompt_tokens.data(),
+                  slot->stateless_prompt_len);
+
+    const tokenizer::DecodeStreamOptions dec_opts{
+        .skip_special_tokens = slot->skip_special_tokens,
+        .stop_strings = std::span<const std::string_view>(
+            slot->stop_string_views.data(), slot->active_stop_strings),
+        .incomplete_tail_policy = tokenizer::InvalidUtf8Policy::kReplace};
+    if (auto ok = wr.decoder->reset(dec_opts); !ok) {
+      slot->set_inline_error(ok.error().stage, ok.error().code,
+                             ok.error().retryability, ok.error().detail);
+      slot->result.finish_reason = FinishReason::kError;
+      slot->result.prompt_tokens = prompt_tokens.size();
+      slot->result.resume_plan = slot->resume_plan;
+      slot->base_cache_lease = SequenceCachePool::Lease{};
+      slot->result.turn_committed =
+          finalize_session_slot(*slot, *this, /*should_commit=*/false);
+      finish_worker_accounting();
+      continue;
+    }
+
+    LiveTurnSink sink(*slot, *wr.decoder, wr.chunk_buf, cancel);
+    const TurnExecutionInput exec_input{
+        .model = &model,
+        .tokenizer = tokenizer,
+        .prepared_model = prepared_model,
+        .prompt_tokens = prompt_tokens,
+        .resume_plan = slot->resume_plan,
+        .base_cache =
+            slot->base_cache_lease ? &slot->base_cache_lease.handle() : nullptr,
+        .max_output_tokens = slot->max_output_tokens,
+        .stop_token_ids = slot->stop_token_ids};
+
+    Result<void> exec_status;
+    {
+      METALLM_DIAG_PHASE(kPrefill);
+      exec_status = executor->run_turn(exec_input, sink, cancel);
+    }
+
+    // Release base cache lease BEFORE finalizing session state so the
+    // session's own superseded private cache slot is unpinned for
+    // zero-allocation in-place reuse.
+    slot->base_cache_lease = SequenceCachePool::Lease{};
+
+    {
+      METALLM_DIAG_PHASE(kDecode);
+      sink.finalize(exec_status, prompt_tokens.size());
+    }
+
+    const bool should_commit =
+        slot->result.finish_reason == FinishReason::kEosToken ||
+        slot->result.finish_reason == FinishReason::kStopString ||
+        slot->result.finish_reason == FinishReason::kTokenLimit;
+    slot->result.turn_committed =
+        finalize_session_slot(*slot, *this, should_commit);
+
+    finish_worker_accounting();
+  }
+}
+
+// --- GenerationRequest -----------------------------------------------------
+
+GenerationRequest::GenerationRequest(std::shared_ptr<EngineOwner> engine,
+                                     Slot* slot) noexcept
+    : engine_(std::move(engine)), slot_(slot) {}
+
+GenerationRequest::GenerationRequest(GenerationRequest&& other) noexcept
+    : engine_(std::move(other.engine_)),
+      slot_(std::exchange(other.slot_, nullptr)) {}
+
+GenerationRequest& GenerationRequest::operator=(
+    GenerationRequest&& other) noexcept {
+  if (this != &other) {
+    release();
+    engine_ = std::move(other.engine_);
+    slot_ = std::exchange(other.slot_, nullptr);
+  }
+  return *this;
+}
+
+GenerationRequest::~GenerationRequest() {
+  METALLM_DIAG_PHASE(kOutputRelease);
+  release();
+}
+
+void GenerationRequest::release() noexcept {
+  if (slot_ != nullptr) {
+    try {
+      bool active = false;
+      {
+        const std::scoped_lock lock(slot_->mutex);
+        active = !slot_->finished;
+      }
+      if (active) {
+        cancel();
+        // Wait until the worker (or queued cancel) has finished touching
+        // `slot_` and cleared `slot_->session` BEFORE dropping `engine_`.
+        std::unique_lock lock(slot_->mutex);
+        slot_->data_cv.wait(lock, [&] { return slot_->finished; });
+      }
+    } catch (...) {
+      std::terminate();
+    }
+    engine_->state->request_pool->release_ref(slot_);
+    slot_ = nullptr;
+    engine_.reset();
+  }
+}
+
+std::optional<std::size_t> GenerationRequest::next_output(std::span<char> dst) {
+  METALLM_DIAG_PHASE(kOutputRead);
+  if (slot_ == nullptr || dst.empty()) {
+    return std::nullopt;
+  }
+  std::size_t n = 0;
+  {
+    std::unique_lock lock(slot_->mutex);
+    slot_->data_cv.wait(lock, [&] {
+      return !slot_->output_ring.empty() || slot_->finished ||
+             slot_->stream_discarded;
+    });
+    if (slot_->output_ring.empty()) {
+      return std::nullopt;
+    }
+    n = slot_->output_ring.read(dst);
+  }
+  slot_->space_cv.notify_all();
+  return n;
+}
+
+void GenerationRequest::cancel() {
+  if (slot_ == nullptr || !engine_) {
+    return;
+  }
+  cancel_slot(*engine_->state, slot_);
+}
+
+const GenerationResult& GenerationRequest::wait() {
+  std::unique_lock lock(slot_->mutex);
+  if (!slot_->finished) {
+    // Discard unread ring bytes so a producer blocked on backpressure cannot
+    // deadlock when the caller skips reading output.
+    slot_->stream_discarded = true;
+    slot_->output_ring.clear();
+    lock.unlock();
+    slot_->space_cv.notify_all();
+    slot_->data_cv.notify_all();
+    lock.lock();
+  }
+  slot_->data_cv.wait(lock, [&] { return slot_->finished; });
+  return slot_->result;
+}
+
+std::size_t GenerationRequest::queued_output_bytes() const {
+  if (slot_ == nullptr) return 0;
+  const std::scoped_lock lock(slot_->mutex);
+  return slot_->output_ring.size();
+}
+
+bool GenerationRequest::done() const {
+  if (slot_ == nullptr) return true;
+  const std::scoped_lock lock(slot_->mutex);
+  return slot_->finished;
+}
 
 // --- Session ---------------------------------------------------------------
 
 Session::Session(std::shared_ptr<State> state) : state_(std::move(state)) {}
 
-Session::~Session() { close(); }
+Session::~Session() {
+  try {
+    close();
+  } catch (...) {
+    std::terminate();
+  }
+}
 
-Result<std::shared_ptr<GenerationRequest>> Session::submit(
-    tokenizer::PromptMessage user_message, GenerationOptions options) {
-  std::shared_ptr<const SequenceCacheHandle> private_cache;
-  tokenizer::PromptOptions prompt_options;
-  std::optional<std::string> shared_scope;
-  std::size_t max_queue_bytes = 64U << 10U;
+Result<GenerationRequest> Session::submit(tokenizer::PromptMessage user_message,
+                                          GenerationOptions options) {
+#ifdef METALLM_DIAGNOSTICS
+  const std::uint32_t diag_req_id = diag::allocate_request_id();
+  METALLM_DIAG_REQUEST(diag_req_id, kSubmit);
+#endif
+  auto& session = state_;
+  auto& engine = *session->engine;
+  const auto& spec = engine.storage_spec;
 
-  std::shared_ptr<GenerationRequest::State> req_state;
-  std::shared_ptr<GenerationRequest> request;
-
-  {
-    const std::scoped_lock lock(state_->mutex);
-    if (state_->closed) {
-      return internal::fail(kStage, ErrorCode::kInvalidArgument,
-                            "cannot submit turn to a closed session");
+  // Validate per-turn option bounds before acquiring pool resources.
+  if (options.max_output_tokens > spec.max_output_tokens) {
+    return internal::fail_static(
+        kStage, ErrorCode::kLimitExceeded,
+        "max_output_tokens exceeds engine preallocated bound");
+  }
+  if (options.stop_strings.size() > spec.max_stop_strings) {
+    return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                                 "stop_strings count exceeds engine bound");
+  }
+  for (const std::string_view s : options.stop_strings) {
+    if (s.size() > spec.max_stop_string_bytes) {
+      return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                                   "stop string length exceeds engine bound");
     }
-    if (state_->active_request != nullptr) {
-      return internal::fail(kStage, ErrorCode::kBusy,
-                            "session already has an outstanding turn", {},
-                            Retryability::kTransient);
-    }
-    max_queue_bytes = state_->options.max_output_queue_bytes;
-    req_state = std::make_shared<GenerationRequest::State>(max_queue_bytes);
-    request = std::make_shared<GenerationRequest>(req_state);
-    state_->active_request = request;
-    // The active request excludes other writers while the suffix is encoded.
-    private_cache = state_->cache_handle;
-    prompt_options = state_->options.prompt_options;
-    shared_scope = state_->options.shared_prefix_scope;
   }
 
-  auto clear_active_on_error = [&] {
-    const std::scoped_lock lock(state_->mutex);
-    if (state_->active_request == request) {
-      state_->active_request.reset();
+  // Compute worst-case assistant reply text bytes to reserve commit capacity
+  // during admission so an admitted turn cannot fail at commit after streaming
+  // because of predictable history capacity constraints.
+  const std::uint64_t per_token_text_bound =
+      engine.tokenizer->max_decoded_bytes_per_token(
+          options.skip_special_tokens);
+  const std::uint64_t raw_reply_bound =
+      internal::checked_mul(
+          static_cast<std::uint64_t>(options.max_output_tokens),
+          per_token_text_bound)
+          .value_or(spec.max_output_text_bytes);
+  const std::size_t reserved_reply_bytes = static_cast<std::size_t>(
+      std::min<std::uint64_t>(spec.max_output_text_bytes, raw_reply_bound));
+
+  std::uint64_t private_cache_id = 0;
+  std::string_view shared_scope;
+  std::size_t max_queue_bytes = 64U << 10U;
+  GenerationRequest::Slot* slot = nullptr;
+
+  {
+    const std::scoped_lock lock(session->mutex);
+    if (session->closed) {
+      return internal::fail_static(kStage, ErrorCode::kInvalidArgument,
+                                   "cannot submit turn to a closed session");
     }
+    if (session->active_slot != nullptr) {
+      return internal::fail_static(kStage, ErrorCode::kBusy,
+                                   "session already has an outstanding turn",
+                                   Retryability::kTransient);
+    }
+    if (session->committed_messages.size() + 2 >
+        session->max_history_messages) {
+      return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                                   "session committed message limit exceeded");
+    }
+    max_queue_bytes = session->max_output_queue_bytes;
+    slot = engine.request_pool->acquire(max_queue_bytes);
+    if (slot == nullptr) {
+      return internal::fail_static(
+          kStage, ErrorCode::kBusy,
+          "all engine request slots are in use or retained by callers",
+          Retryability::kTransient);
+    }
+
+    // Stage incoming user message in the flat arena (O(1) rollback on error).
+    session->staged_text_mark = session->history_text_used;
+    session->staged_tc_mark = session->committed_tool_calls.size();
+    auto staged = session->stage_message_locked(user_message);
+    if (!staged) {
+      session->history_text_used = session->staged_text_mark;
+      session->committed_tool_calls.resize(session->staged_tc_mark);
+      engine.request_pool->release_ref(slot);
+      engine.request_pool->release_ref(slot);
+      return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                                   "session history text arena exhausted");
+    }
+    // Verify remaining history arena capacity fits the worst-case reply bytes
+    // before admitting execution.
+    const std::size_t remaining_text =
+        session->history_text_arena.size() - session->history_text_used;
+    if (reserved_reply_bytes > remaining_text) {
+      session->history_text_used = session->staged_text_mark;
+      session->committed_tool_calls.resize(session->staged_tc_mark);
+      engine.request_pool->release_ref(slot);
+      engine.request_pool->release_ref(slot);
+      return internal::fail_static(
+          kStage, ErrorCode::kLimitExceeded,
+          "session history text arena lacks commit capacity for "
+          "max_output_tokens");
+    }
+    session->staged_user_msg = *staged;
+    session->has_staged_turn = true;
+    session->active_slot = slot;
+    private_cache_id = session->cache_handle_id;
+    shared_scope = session->shared_prefix_scope;
+  }
+
+  // Ownership of caller ref + worker ref until enqueued.
+  auto abort_before_enqueue = [&]() {
+    {
+      const std::scoped_lock lock(session->mutex);
+      session->rollback_staged_locked();
+      if (session->active_slot == slot) {
+        session->active_slot = nullptr;
+      }
+    }
+    slot->base_cache_lease = SequenceCachePool::Lease{};
+    engine.request_pool->release_ref(slot);
+    engine.request_pool->release_ref(slot);
   };
 
-  auto scratch_lease = state_->engine->scratch_pool.acquire();
+  auto scratch_lease = engine.scratch_pool.acquire();
   if (!scratch_lease) {
-    clear_active_on_error();
+    abort_before_enqueue();
     return std::unexpected(scratch_lease.error());
   }
 
-  auto edit = tokenizer::detail::PromptAppend::prepare(
-      *state_->engine->tokenizer, state_->prompt, state_->committed_messages,
-      std::span(&user_message, 1), prompt_options, **scratch_lease);
-  if (!edit) {
-    clear_active_on_error();
-    return std::unexpected(edit.error());
-  }
-  if (auto ok = check_context_admission(
-          edit->keep_tokens + edit->tail.token_ids.size(),
-          options.max_output_tokens, state_->engine->max_context_tokens);
-      !ok) {
-    clear_active_on_error();
-    return std::unexpected(ok.error());
-  }
   {
-    const std::scoped_lock lock(state_->mutex);
-    state_->undo = std::move(*edit).exchange(state_->prompt);
-  }
-  const auto& prompt_ids = state_->prompt.token_ids;
+    METALLM_DIAG_PHASE(kFormatAndEncode);
+    const std::size_t max_tokens =
+        static_cast<std::size_t>(engine.max_context_tokens);
+    const std::size_t max_segments = session->max_history_messages * 2 + 8;
 
-  // Select best resume candidate from live private handle or authorized shared
-  // prefix scope (strictly isolated when shared_scope is absent).
-  std::shared_ptr<const SequenceCacheHandle> chosen_cache;
-  SequenceCachePool::Pin chosen_pin;
-  ResumePlan resume_plan;
-  resume_plan.replay_tokens = prompt_ids.size();
-  resume_plan.full_recompute = true;
-
-  if (private_cache &&
-      state_->engine->cache_pool->is_live(private_cache->handle_id)) {
-    auto pin = state_->engine->cache_pool->pin(private_cache->handle_id);
-    const ResumePlan priv_plan = select_resume_position(
-        state_->engine->model, prompt_ids, private_cache.get());
-    if (priv_plan.resume_position > 0) {
-      resume_plan = priv_plan;
-      chosen_cache = private_cache;
-      chosen_pin = std::move(pin);
+    auto ok = tokenizer::detail::PromptAppend::prepare_and_exchange_in_place(
+        *engine.tokenizer, session->prompt, session->committed_messages,
+        std::span(&session->staged_user_msg, 1), session->prompt_options,
+        **scratch_lease,
+        tokenizer::detail::PromptCapacityBounds{.max_tokens = max_tokens,
+                                                .max_segments = max_segments},
+        session->undo, &session->mutex, &session->has_active_undo);
+    if (!ok) {
+      abort_before_enqueue();
+      return std::unexpected(ok.error());
     }
   }
-  if (shared_scope && !shared_scope->empty()) {
-    auto shared = state_->engine->cache_pool->find_shared_prefix(
-        state_->engine->model, *shared_scope, prompt_ids,
-        state_->engine->execution_identity);
-    if (shared) {
-      auto pin = state_->engine->cache_pool->pin(shared->handle_id);
-      const ResumePlan sh_plan = select_resume_position(
-          state_->engine->model, prompt_ids, shared.get());
-      if (sh_plan.resume_position > resume_plan.resume_position) {
-        resume_plan = sh_plan;
-        chosen_cache = std::move(shared);
-        chosen_pin = std::move(pin);
+
+  const auto& prompt_ids = session->prompt.token_ids;
+  if (auto ok = check_context_admission(
+          {.prompt_tokens = prompt_ids.size(),
+           .max_output_tokens = options.max_output_tokens,
+           .max_context_tokens = engine.max_context_tokens});
+      !ok) {
+    abort_before_enqueue();
+    return std::unexpected(ok.error());
+  }
+
+  // Cache lookup & resume selection using slot's preallocated ResumeWorkspace.
+  slot->resume_plan = ResumePlan{};
+  slot->resume_plan.replay_tokens = prompt_ids.size();
+  slot->resume_plan.full_recompute = true;
+  {
+    METALLM_DIAG_PHASE(kCacheLookup);
+    if (private_cache_id != 0) {
+      auto priv_lease = engine.cache_pool->pin(private_cache_id);
+      if (priv_lease) {
+        const ResumePlan priv_plan = select_resume_position(
+            engine.model, prompt_ids, &priv_lease.handle(),
+            slot->resume_workspace);
+        if (priv_plan.resume_position > 0) {
+          slot->resume_plan = priv_plan;
+          slot->base_cache_lease = std::move(priv_lease);
+        }
+      }
+    }
+    if (!shared_scope.empty()) {
+      auto shared_lease = engine.cache_pool->find_shared_prefix(
+          engine.model, shared_scope, prompt_ids, engine.execution_identity,
+          slot->resume_workspace);
+      if (shared_lease) {
+        const ResumePlan sh_plan = select_resume_position(
+            engine.model, prompt_ids, &shared_lease.handle(),
+            slot->resume_workspace);
+        if (sh_plan.resume_position > slot->resume_plan.resume_position) {
+          slot->resume_plan = sh_plan;
+          slot->base_cache_lease = std::move(shared_lease);
+        }
       }
     }
   }
 
-  std::vector<std::uint32_t> stop_ids =
-      collect_stop_tokens(*state_->engine->tokenizer, options);
-  auto ctx = std::make_unique<TurnLaunchContext>(
-      TurnLaunchContext{.engine = state_->engine,
-                        .session = state_,
-                        .request = req_state,
-                        .staged_user_message = std::move(user_message),
-                        .stateless_prompt = {},
-                        .resume_plan = resume_plan,
-                        .base_cache = std::move(chosen_cache),
-                        .base_pin = std::move(chosen_pin),
-                        .gen_options = std::move(options),
-                        .stop_token_ids = std::move(stop_ids)});
+  METALLM_DIAG_PHASE(kSchedule);
+  if (!collect_stop_tokens_into(*engine.tokenizer, options.extra_stop_token_ids,
+                                slot->stop_token_ids, spec.max_stop_tokens)) {
+    abort_before_enqueue();
+    return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                                 "stop token count exceeds engine bound");
+  }
+  slot->active_stop_strings = 0;
+  slot->stop_string_views.clear();
+  for (const std::string_view s : options.stop_strings) {
+    if (s.empty()) continue;
+    auto& dst = slot->stop_strings[slot->active_stop_strings++];
+    dst.assign(s.data(), s.size());
+    slot->stop_string_views.emplace_back(dst.data(), dst.size());
+  }
+  slot->max_output_tokens = options.max_output_tokens;
+  slot->effective_max_output_text_bytes = reserved_reply_bytes;
+  slot->skip_special_tokens = options.skip_special_tokens;
+  slot->session = session;
+#ifdef METALLM_DIAGNOSTICS
+  slot->diag_ctx = diag::current_context();
+#endif
 
-  req_state->worker_thread = std::jthread(
-      [c = std::move(ctx)]() mutable { run_turn_worker(std::move(c)); });
+  // Return request holding the caller's ref + engine ownership; enqueue slot
+  // holding worker's ref.
+  GenerationRequest request(make_engine_owner(session->engine), slot);
+  engine.enqueue_slot(slot);
   return request;
 }
 
@@ -775,47 +1855,105 @@ void Session::close() {
   if (!state_) {
     return;
   }
-  std::shared_ptr<GenerationRequest> active;
+  GenerationRequest::Slot* active = nullptr;
+  std::shared_ptr<InferenceEngine::State> eng;
   {
     const std::scoped_lock lock(state_->mutex);
     state_->closed = true;
-    active = state_->active_request;
-    state_->cache_handle.reset();
+    active = state_->active_slot;
+    if (active != nullptr) {
+      // Pin a temporary ref so `active` cannot be recycled while cancelling
+      // outside `state_->mutex`.
+      active->refs.fetch_add(1, std::memory_order_acq_rel);
+      eng = state_->engine;
+    }
+    state_->cache_handle_id = 0;
   }
-  if (active) {
-    active->cancel();
+  if (active != nullptr && eng) {
+    cancel_slot(*eng, active);
+    eng->request_pool->release_ref(active);
   }
 }
 
-std::vector<tokenizer::PromptMessage> Session::messages() const {
+Result<std::size_t> Session::messages(
+    std::span<tokenizer::PromptMessage> out_messages) const {
   const std::scoped_lock lock(state_->mutex);
-  return state_->committed_messages;
+  const std::size_t count = state_->committed_messages.size();
+  if (count > out_messages.size()) {
+    return internal::fail_static(
+        kStage, ErrorCode::kLimitExceeded,
+        "committed session messages exceed caller buffer capacity");
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    out_messages[i] = state_->committed_messages[i];
+  }
+  return count;
 }
 
-std::vector<std::uint32_t> Session::committed_tokens() const {
+std::size_t Session::message_count() const {
   const std::scoped_lock lock(state_->mutex);
-  if (!state_->undo) return state_->prompt.token_ids;
-  const auto prefix =
-      std::span(state_->prompt.token_ids).first(state_->undo->keep_tokens);
-  const auto& tail = state_->undo->tail.token_ids;
-  std::vector<std::uint32_t> ids;
-  ids.reserve(prefix.size() + tail.size());
-  ids.insert(ids.end(), prefix.begin(), prefix.end());
-  ids.insert(ids.end(), tail.begin(), tail.end());
-  return ids;
+  return state_->committed_messages.size();
+}
+
+Result<std::size_t> Session::committed_tokens(
+    std::span<std::uint32_t> out_tokens) const {
+  const std::scoped_lock lock(state_->mutex);
+  if (!state_->has_active_undo) {
+    const std::size_t count = state_->prompt.token_ids.size();
+    if (count > out_tokens.size()) {
+      return internal::fail_static(
+          kStage, ErrorCode::kLimitExceeded,
+          "committed session tokens exceed caller buffer capacity");
+    }
+    if (count > 0) {
+      std::memcpy(out_tokens.data(), state_->prompt.token_ids.data(),
+                  count * sizeof(std::uint32_t));
+    }
+    return count;
+  }
+  const std::size_t prefix_len = state_->undo.keep_tokens;
+  const std::size_t tail_len = state_->undo.displaced_tokens.size();
+  const std::size_t total = prefix_len + tail_len;
+  if (total > out_tokens.size()) {
+    return internal::fail_static(
+        kStage, ErrorCode::kLimitExceeded,
+        "committed session tokens exceed caller buffer capacity");
+  }
+  if (prefix_len > 0) {
+    std::memcpy(out_tokens.data(), state_->prompt.token_ids.data(),
+                prefix_len * sizeof(std::uint32_t));
+  }
+  if (tail_len > 0) {
+    std::memcpy(out_tokens.data() + prefix_len,
+                state_->undo.displaced_tokens.data(),
+                tail_len * sizeof(std::uint32_t));
+  }
+  return total;
+}
+
+std::size_t Session::committed_token_count() const {
+  const std::scoped_lock lock(state_->mutex);
+  if (!state_->has_active_undo) {
+    return state_->prompt.token_ids.size();
+  }
+  return state_->undo.keep_tokens + state_->undo.displaced_tokens.size();
 }
 
 std::optional<std::uint64_t> Session::cache_handle_id() const {
   const std::scoped_lock lock(state_->mutex);
-  if (!state_->cache_handle) {
+  if (state_->cache_handle_id == 0) {
     return std::nullopt;
   }
-  return state_->cache_handle->handle_id;
+  return state_->cache_handle_id;
+}
+
+const SessionStorageRequirements& Session::storage_requirements() const {
+  return state_->storage_requirements;
 }
 
 bool Session::has_active_turn() const {
   const std::scoped_lock lock(state_->mutex);
-  return state_->active_request != nullptr;
+  return state_->active_slot != nullptr;
 }
 
 bool Session::is_closed() const {
@@ -840,6 +1978,10 @@ Result<std::shared_ptr<InferenceEngine>> InferenceEngine::create(
     return internal::fail(kStage, ErrorCode::kInvalidArgument,
                           "worker_limit must be at least 1");
   }
+  if (config.max_output_queue_bytes == 0) {
+    return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                          "max_output_queue_bytes must be at least 1");
+  }
   const std::uint64_t eff_context = config.max_context_tokens == 0
                                         ? config.model.max_context
                                         : config.max_context_tokens;
@@ -857,17 +1999,106 @@ Result<std::shared_ptr<InferenceEngine>> InferenceEngine::create(
                           "encode slots must fit the worker limit and workers "
                           "must fit the prepared plan");
   }
+  const std::size_t max_in_flight =
+      config.max_in_flight_requests == 0
+          ? std::max<std::size_t>(
+                static_cast<std::size_t>(config.worker_limit) * 2U, 4U)
+          : config.max_in_flight_requests;
+  if (max_in_flight < config.worker_limit) {
+    return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                          "max_in_flight_requests must be >= worker_limit");
+  }
+  const std::uint32_t eff_max_output =
+      static_cast<std::uint32_t>(std::min<std::uint64_t>(
+          config.max_output_tokens == 0 ? 4096ULL : config.max_output_tokens,
+          eff_context));
+  const std::size_t eff_max_text_bytes =
+      derive_output_text_bytes(config, eff_max_output);
   const std::size_t scratch_budget =
       config.tokenizer->resources().scratch_bytes_per_encode > 0
           ? static_cast<std::size_t>(
                 config.tokenizer->resources().scratch_bytes_per_encode)
           : tokenizer::EncodingScratch::kDefaultMaxScratchBytes;
-  auto st = std::make_shared<State>(
-      std::move(config), State::Init{.effective_context = eff_context,
-                                     .scratch_slots = scratch_slots,
-                                     .max_scratch_bytes = scratch_budget});
+  const std::size_t cache_cap =
+      config.cache_pool ? config.cache_pool->capacity() : 64U;
+
+  HostStorageSpec spec{
+      .tokenizer_resources = config.tokenizer->resources(),
+      .worker_limit = config.worker_limit,
+      .scratch_pool_size = scratch_slots,
+      .max_in_flight_requests = max_in_flight,
+      .max_context_tokens = eff_context,
+      .max_output_tokens = eff_max_output,
+      .max_output_text_bytes = eff_max_text_bytes,
+      .max_output_queue_bytes = config.max_output_queue_bytes,
+      .max_cache_entries = cache_cap,
+      .max_state_owners = count_state_owners(config.model),
+      .max_checkpoints_per_owner = 8,
+      .max_stop_strings = std::max<std::size_t>(1, config.max_stop_strings),
+      .max_stop_string_bytes =
+          std::max<std::size_t>(16, config.max_stop_string_bytes),
+      .max_stop_tokens = std::max<std::size_t>(
+          config.tokenizer->eos_tokens().size() + 8, config.max_stop_tokens)};
+  const HostStorageRequirements reqs = compute_host_storage_requirements(spec);
+
+  auto st =
+      std::make_shared<State>(std::move(config), spec, reqs, scratch_budget);
   return std::make_shared<InferenceEngine>(std::move(st));
 }
+
+namespace {
+
+// Shared sizing derivation used identically by both pre-open estimation
+// (`InferenceEngine::session_storage_requirements`) and session creation
+// (`InferenceEngine::open_session`).
+SessionStorageSpec derive_session_storage_spec(
+    const InferenceEngine::State& engine, const SessionOptions& options,
+    std::size_t* init_text_bytes_out = nullptr) {
+  const std::size_t init_msgs = options.initial_messages.size();
+  std::size_t init_text_bytes = 0;
+  for (const auto& m : options.initial_messages) {
+    init_text_bytes += m.content.size();
+    if (m.reasoning_content) init_text_bytes += m.reasoning_content->size();
+    if (m.tool_call_id) init_text_bytes += m.tool_call_id->size();
+    if (m.name) init_text_bytes += m.name->size();
+    for (const auto& tc : m.tool_calls) {
+      init_text_bytes +=
+          tc.id.size() + tc.name.size() + tc.arguments_json.size();
+    }
+  }
+  if (init_text_bytes_out != nullptr) {
+    *init_text_bytes_out = init_text_bytes;
+  }
+  std::size_t tool_text_bytes = 0;
+  for (const auto& t : options.prompt_options.tools) {
+    tool_text_bytes += t.name.size() + t.description.size() +
+                       t.parameters_json.size() + t.raw_json.size();
+  }
+  const std::size_t max_msgs =
+      options.max_history_messages > 0
+          ? options.max_history_messages
+          : std::clamp<std::size_t>(
+                static_cast<std::size_t>(engine.max_context_tokens / 4),
+                std::max<std::size_t>(init_msgs + 16, 64), 4096);
+  const std::size_t default_text_bytes = std::max<std::size_t>(
+      init_text_bytes + engine.storage_spec.max_output_text_bytes +
+          (64U << 10U),
+      std::clamp<std::size_t>(
+          static_cast<std::size_t>(engine.max_context_tokens * 8), 64U << 10U,
+          8U << 20U));
+  const std::size_t max_text_bytes = options.max_history_text_bytes > 0
+                                         ? options.max_history_text_bytes
+                                         : default_text_bytes;
+  return SessionStorageSpec{
+      .max_context_tokens = engine.max_context_tokens,
+      .max_history_messages = max_msgs,
+      .max_history_text_bytes = max_text_bytes,
+      .tool_count = options.prompt_options.tools.size(),
+      .retained_tool_text_bytes = tool_text_bytes,
+      .shared_prefix_scope_bytes = options.shared_prefix_scope.size()};
+}
+
+}  // namespace
 
 Result<std::shared_ptr<Session>> InferenceEngine::open_session(
     SessionOptions options) {
@@ -875,71 +2106,166 @@ Result<std::shared_ptr<Session>> InferenceEngine::open_session(
     return internal::fail(kStage, ErrorCode::kInvalidArgument,
                           "output queue must have nonzero capacity");
   }
-  auto st = std::make_shared<Session::State>(state_, std::move(options));
+  if (options.max_output_queue_bytes >
+      state_->storage_spec.max_output_queue_bytes) {
+    return internal::fail(
+        kStage, ErrorCode::kLimitExceeded,
+        "session max_output_queue_bytes exceeds engine preallocated bound");
+  }
+  std::size_t init_text_bytes = 0;
+  const SessionStorageSpec session_spec =
+      derive_session_storage_spec(*state_, options, &init_text_bytes);
+  if (options.initial_messages.size() > session_spec.max_history_messages) {
+    return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                          "initial_messages count exceeds session bound");
+  }
+  if (init_text_bytes > session_spec.max_history_text_bytes) {
+    return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                          "initial_messages text exceeds session arena bound");
+  }
+
+  const SessionStorageRequirements session_reqs =
+      compute_session_storage_requirements(session_spec);
+
+  auto st = std::make_shared<Session::State>(state_, options, session_spec,
+                                             session_reqs);
+  for (const auto& m : options.initial_messages) {
+    auto staged = st->stage_message_locked(m);
+    if (!staged) {
+      return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                            "initial_messages exceed session history arena");
+    }
+    st->committed_messages.push_back(*staged);
+  }
   return std::make_shared<Session>(std::move(st));
 }
 
-Result<std::shared_ptr<GenerationRequest>> InferenceEngine::generate(
+Result<GenerationRequest> InferenceEngine::generate(
     std::span<const tokenizer::PromptMessage> messages,
     const tokenizer::PromptOptions& prompt_options,
-    GenerationOptions gen_options,
-    std::optional<std::string> shared_prefix_scope) {
-  auto scratch_lease = state_->scratch_pool.acquire();
+    GenerationOptions gen_options, std::string_view shared_prefix_scope) {
+#ifdef METALLM_DIAGNOSTICS
+  const std::uint32_t diag_req_id = diag::allocate_request_id();
+  METALLM_DIAG_REQUEST(diag_req_id, kSubmit);
+#endif
+  auto& engine = state_;
+  const auto& spec = engine->storage_spec;
+  if (gen_options.max_output_tokens > spec.max_output_tokens) {
+    return internal::fail_static(
+        kStage, ErrorCode::kLimitExceeded,
+        "max_output_tokens exceeds engine preallocated bound");
+  }
+  if (gen_options.stop_strings.size() > spec.max_stop_strings) {
+    return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                                 "stop_strings count exceeds engine bound");
+  }
+  for (const std::string_view s : gen_options.stop_strings) {
+    if (s.size() > spec.max_stop_string_bytes) {
+      return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                                   "stop string length exceeds engine bound");
+    }
+  }
+
+  GenerationRequest::Slot* slot =
+      engine->request_pool->acquire(spec.max_output_queue_bytes);
+  if (slot == nullptr) {
+    return internal::fail_static(
+        kStage, ErrorCode::kBusy,
+        "all engine request slots are in use or retained by callers",
+        Retryability::kTransient);
+  }
+
+  auto abort_before_enqueue = [&]() noexcept {
+    slot->stateless_prompt_len = 0;
+    slot->base_cache_lease = SequenceCachePool::Lease{};
+    engine->request_pool->release_ref(slot);
+    engine->request_pool->release_ref(slot);
+  };
+
+  auto scratch_lease = engine->scratch_pool.acquire();
   if (!scratch_lease) {
+    abort_before_enqueue();
     return std::unexpected(scratch_lease.error());
   }
-  auto encoded = state_->tokenizer->encode_prompt(messages, prompt_options,
-                                                  **scratch_lease);
-  if (!encoded) {
-    return std::unexpected(encoded.error());
+
+  std::size_t prompt_len = 0;
+  {
+    METALLM_DIAG_PHASE(kFormatAndEncode);
+    const std::size_t max_tokens =
+        static_cast<std::size_t>(engine->max_context_tokens);
+    // `stateless_prompt_tokens` is sized once at slot construction to
+    // `max_context_tokens`; encode directly into its writable span without
+    // clearing or zero-initializing the unused tail.
+    auto encoded = engine->tokenizer->encode_prompt(
+        messages, prompt_options, **scratch_lease,
+        std::span<std::uint32_t>(slot->stateless_prompt_tokens.data(),
+                                 max_tokens));
+    if (!encoded) {
+      abort_before_enqueue();
+      return std::unexpected(encoded.error());
+    }
+    prompt_len = encoded->token_ids.size();
+    slot->stateless_prompt_len = prompt_len;
   }
-  if (auto ok = check_context_admission(encoded->token_ids.size(),
-                                        gen_options.max_output_tokens,
-                                        state_->max_context_tokens);
+
+  if (auto ok = check_context_admission(
+          {.prompt_tokens = prompt_len,
+           .max_output_tokens = gen_options.max_output_tokens,
+           .max_context_tokens = engine->max_context_tokens});
       !ok) {
+    abort_before_enqueue();
     return std::unexpected(ok.error());
   }
 
-  std::shared_ptr<const SequenceCacheHandle> chosen_cache;
-  SequenceCachePool::Pin chosen_pin;
-  ResumePlan resume_plan;
-  resume_plan.replay_tokens = encoded->token_ids.size();
-  resume_plan.full_recompute = true;
-
-  if (shared_prefix_scope && !shared_prefix_scope->empty()) {
-    auto shared = state_->cache_pool->find_shared_prefix(
-        state_->model, *shared_prefix_scope, encoded->token_ids,
-        state_->execution_identity);
-    if (shared) {
-      auto pin = state_->cache_pool->pin(shared->handle_id);
-      const ResumePlan sh_plan = select_resume_position(
-          state_->model, encoded->token_ids, shared.get());
-      if (sh_plan.resume_position > 0) {
-        resume_plan = sh_plan;
-        chosen_cache = std::move(shared);
-        chosen_pin = std::move(pin);
+  const std::span<const std::uint32_t> prompt_view(
+      slot->stateless_prompt_tokens.data(), prompt_len);
+  slot->resume_plan = ResumePlan{};
+  slot->resume_plan.replay_tokens = prompt_len;
+  slot->resume_plan.full_recompute = true;
+  {
+    METALLM_DIAG_PHASE(kCacheLookup);
+    if (!shared_prefix_scope.empty()) {
+      auto shared_lease = engine->cache_pool->find_shared_prefix(
+          engine->model, shared_prefix_scope, prompt_view,
+          engine->execution_identity, slot->resume_workspace);
+      if (shared_lease) {
+        const ResumePlan sh_plan = select_resume_position(
+            engine->model, prompt_view, &shared_lease.handle(),
+            slot->resume_workspace);
+        if (sh_plan.resume_position > 0) {
+          slot->resume_plan = sh_plan;
+          slot->base_cache_lease = std::move(shared_lease);
+        }
       }
     }
   }
 
-  auto req_state = std::make_shared<GenerationRequest::State>(64U << 10U);
-  auto request = std::make_shared<GenerationRequest>(req_state);
-  std::vector<std::uint32_t> stop_ids =
-      collect_stop_tokens(*state_->tokenizer, gen_options);
-  auto ctx = std::make_unique<TurnLaunchContext>(
-      TurnLaunchContext{.engine = state_,
-                        .session = nullptr,
-                        .request = req_state,
-                        .staged_user_message = {},
-                        .stateless_prompt = std::move(*encoded),
-                        .resume_plan = resume_plan,
-                        .base_cache = std::move(chosen_cache),
-                        .base_pin = std::move(chosen_pin),
-                        .gen_options = std::move(gen_options),
-                        .stop_token_ids = std::move(stop_ids)});
+  METALLM_DIAG_PHASE(kSchedule);
+  if (!collect_stop_tokens_into(*engine->tokenizer,
+                                gen_options.extra_stop_token_ids,
+                                slot->stop_token_ids, spec.max_stop_tokens)) {
+    abort_before_enqueue();
+    return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
+                                 "stop token count exceeds engine bound");
+  }
+  slot->active_stop_strings = 0;
+  slot->stop_string_views.clear();
+  for (const std::string_view s : gen_options.stop_strings) {
+    if (s.empty()) continue;
+    auto& dst = slot->stop_strings[slot->active_stop_strings++];
+    dst.assign(s.data(), s.size());
+    slot->stop_string_views.emplace_back(dst.data(), dst.size());
+  }
+  slot->max_output_tokens = gen_options.max_output_tokens;
+  slot->effective_max_output_text_bytes = spec.max_output_text_bytes;
+  slot->skip_special_tokens = gen_options.skip_special_tokens;
+  slot->session.reset();
+#ifdef METALLM_DIAGNOSTICS
+  slot->diag_ctx = diag::current_context();
+#endif
 
-  req_state->worker_thread = std::jthread(
-      [c = std::move(ctx)]() mutable { run_turn_worker(std::move(c)); });
+  GenerationRequest request(make_engine_owner(engine), slot);
+  engine->enqueue_slot(slot);
   return request;
 }
 
@@ -948,12 +2274,52 @@ std::uint32_t InferenceEngine::worker_limit() const {
 }
 
 std::uint32_t InferenceEngine::active_workers() const {
-  const std::scoped_lock lock(state_->worker_mutex);
+  const std::scoped_lock lock(state_->queue_mutex);
   return state_->active_workers;
 }
 
 std::uint64_t InferenceEngine::max_context_tokens() const {
   return state_->max_context_tokens;
+}
+
+const HostStorageRequirements& InferenceEngine::host_storage_requirements()
+    const {
+  return state_->storage_requirements;
+}
+
+SessionStorageRequirements InferenceEngine::session_storage_requirements(
+    const SessionOptions& options) const {
+  return compute_session_storage_requirements(
+      derive_session_storage_spec(*state_, options));
+}
+
+SessionStorageRequirements
+InferenceEngine::default_session_storage_requirements() const {
+  return session_storage_requirements({});
+}
+
+HostStorageMetrics InferenceEngine::host_storage_metrics() const {
+  HostStorageMetrics m;
+  m.scratch_capacity = state_->scratch_pool.max_concurrent();
+  m.scratch_in_use = m.scratch_capacity - state_->scratch_pool.available();
+  {
+    const std::scoped_lock lock(state_->request_pool->mutex);
+    m.request_slot_capacity = state_->request_pool->slots.size();
+    m.request_slots_in_use = state_->request_pool->in_use;
+#ifdef METALLM_DIAGNOSTICS
+    m.request_slots_peak_in_use = state_->request_pool->peak_in_use;
+#endif
+  }
+  m.cache_capacity = state_->cache_pool->capacity();
+  m.cache_live_entries = state_->cache_pool->live_count();
+#ifdef METALLM_DIAGNOSTICS
+  m.scratch_peak_in_use = state_->scratch_pool.peak_in_use();
+  m.scratch_peak_bytes = state_->scratch_pool.peak_scratch_bytes();
+  m.output_ring_peak_bytes = state_->request_pool->output_ring_peak_bytes.load(
+      std::memory_order_relaxed);
+  m.cache_peak_entries = state_->cache_pool->peak_live_count();
+#endif
+  return m;
 }
 
 const models::ResolvedModel& InferenceEngine::model() const {

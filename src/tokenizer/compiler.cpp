@@ -2252,7 +2252,7 @@ TokenizerReadiness inspect_compiled_tokenizer(
         .status = TokenizerReadiness::Status::kIncompatible,
         .derived_id = id,
         .asset = std::nullopt,
-        .detail = fd.error().detail};
+        .detail = fd.error().detail.str()};
   }
   const auto length = internal::file_length(*fd, kStage, bin_path.string());
   if (!length || *length < sizeof(detail::BinaryHeader)) {

@@ -1,14 +1,16 @@
 #ifndef METALLM_INFERENCE_SESSION_HPP_
 #define METALLM_INFERENCE_SESSION_HPP_
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
-#include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "metallm/core/error.hpp"
@@ -21,8 +23,8 @@ namespace metallm::inference {
 // ---------------------------------------------------------------------------
 // Sequence state checkpoints, resume selection and cache isolation.
 
-// Retained resumability metadata for one non-alias physical state owner in
-// models::ResolvedModel::state.
+// Non-owning retained resumability metadata for one non-alias physical state
+// owner in models::ResolvedModel::state.
 struct StateOwnerCheckpoint {
   std::uint32_t state_id = 0;  // Matches models::StateSpec::id.
   // Highest token position represented in this owner's retained state.
@@ -30,19 +32,27 @@ struct StateOwnerCheckpoint {
   // Exact saved checkpoint positions. Required for fixed-size recurrent,
   // convolutional and PLE n-gram states that cannot be arbitrarily truncated.
   // Optional for KV states (allows restoring earlier sliding-window states).
-  std::vector<std::uint64_t> checkpoint_positions;
+  std::span<const std::uint64_t> checkpoint_positions;
   // For sliding-window KV: the earliest token position whose KV entry is still
   // retained in the ring buffer (typically max(0, processed_position -
   // window)).
   std::uint64_t earliest_retained_position = 0;
-  friend bool operator==(const StateOwnerCheckpoint&,
-                         const StateOwnerCheckpoint&) = default;
+};
+
+// Non-owning sequence state snapshot supplied to `SequenceCachePool` and
+// `TurnExecutionSink::on_state_update()`.
+struct SequenceCacheUpdate {
+  std::span<const std::uint32_t> cached_tokens;
+  std::uint64_t processed_tokens = 0;
+  bool has_next_token_logits = false;
+  std::span<const StateOwnerCheckpoint> state_owners;
+  std::uint64_t storage_generation = 0;
 };
 
 // Compatible execution identity binding retained sequence cache state to the
 // model artifact, selected variant, tokenizer and prepared execution binding
 // that produced it. Shared cache entries match only when execution identities
-// are compatible.
+// are compatible. Constructed once during model/engine initialization.
 struct SequenceExecutionIdentity {
   models::ArtifactId artifact_id;
   models::ModelSelection selection;
@@ -62,8 +72,10 @@ SequenceExecutionIdentity make_execution_identity(
     const tokenizer::PreparedTokenizer* tokenizer = nullptr,
     const runtime::PreparedModel* prepared_model = nullptr);
 
-// Runtime handle to retained sequence state (either session-private or an
-// immutable shared prefix within an explicitly authorized scope).
+// Non-owning read-only view of retained sequence state (either session-private
+// or an immutable shared prefix within an explicitly authorized scope).
+// When obtained from `SequenceCachePool::Lease`, all referenced spans and
+// pointers remain valid and immutable while the `Lease` is held.
 // Invariants:
 //  - `processed_tokens <= cached_tokens.size()`: processed execution position
 //    is strictly separated from any last-sampled token ID not yet ingested.
@@ -76,17 +88,17 @@ struct SequenceCacheHandle {
   std::uint64_t handle_id = 0;
   // Empty means session-local private state (never shared across sessions).
   // Non-empty identifies an explicitly authorized shared prefix scope.
-  std::string sharing_scope;
-  SequenceExecutionIdentity execution_identity;
+  std::string_view sharing_scope;
+  const SequenceExecutionIdentity* execution_identity = nullptr;
   bool immutable_shared = false;
   bool evicted = false;
-  std::vector<std::uint32_t> cached_tokens;
+  std::span<const std::uint32_t> cached_tokens;
   std::uint64_t processed_tokens = 0;
   // True only when next-token logits at `processed_tokens` are also retained.
   // When false, or when a prompt ends before `processed_tokens`, a full
   // token-prefix hit must replay at least the final token.
   bool has_next_token_logits = false;
-  std::vector<StateOwnerCheckpoint> state_owners;
+  std::span<const StateOwnerCheckpoint> state_owners;
   // Opaque caller/runtime payload (e.g., private device buffer token). Shared
   // immutable prefixes are never mutated in place; continuations copy-on-write
   // into a new private handle.
@@ -105,8 +117,21 @@ struct ResumePlan {
   friend bool operator==(const ResumePlan&, const ResumePlan&) = default;
 };
 
+// Reusable scratch buffers for allocation-free resume-position selection and
+// sequence-cache lookup. Not thread-safe; one per worker/request slot.
+struct ResumeWorkspace {
+  std::vector<const models::StateSpec*> required_specs;
+  std::vector<std::pair<std::uint32_t, const StateOwnerCheckpoint*>>
+      owner_index;
+  std::vector<std::uint64_t> candidates;
+
+  void reserve(std::size_t max_state_owners,
+               std::size_t max_checkpoints_per_owner = 16);
+};
+
 // Selects the highest safe execution resume position for `prompt_tokens` from
-// `cache` (may be null) according to `model.state`:
+// `cache` (may be null) according to `model.state`, reusing caller-provided
+// `workspace` with zero heap allocations once `workspace` is reserved:
 //  - Only exact matching token prefixes within `cache->processed_tokens` are
 //    eligible.
 //  - Every non-alias state owner in `model.state` must be present and agree on
@@ -127,52 +152,103 @@ struct ResumePlan {
 //    highest mutually agreed position strictly less than `prompt_tokens.size()`
 //    so at least the final prompt token is replayed to produce next-token
 //    logits.
-//  - If `cache->execution_identity.artifact_id.hex` is non-empty and does not
-//    match `model`'s artifact identity, selection and family, returns full
-//    recompute.
+//  - If `cache->execution_identity` is non-null with a non-empty artifact ID
+//    that does not match `model`'s artifact identity, selection and family,
+//    returns full recompute.
 ResumePlan select_resume_position(const models::ResolvedModel& model,
                                   std::span<const std::uint32_t> prompt_tokens,
-                                  const SequenceCacheHandle* cache);
+                                  const SequenceCacheHandle* cache,
+                                  ResumeWorkspace& workspace);
 
-// Thread-safe pool tracking private and authorized shared sequence cache
-// entries, copy-on-write continuations and idle reclamation under pressure.
+// Thread-safe bounded pool tracking private and authorized shared sequence
+// cache entries, copy-on-write continuations and idle LRU reclamation under
+// pressure. All slot backing storage is preallocated at construction (or via
+// `reserve_storage()` during initialization). Steady-state publication,
+// storage, lookup, pinning and eviction perform zero heap allocations and never
+// fall back to heap growth on saturation.
 class SequenceCachePool {
  public:
+  struct Config {
+    std::size_t max_entries = 64;
+    std::size_t max_tokens_per_entry = 4096;
+    std::size_t max_state_owners = 64;
+    std::size_t max_checkpoints_per_owner = 8;
+  };
+
+  // Move-only RAII lease pinning one live slot in the pool. Prevents eviction
+  // or slot reuse until destroyed, and exposes a stable read-only
+  // `SequenceCacheHandle` viewing the pinned slot's backing storage.
+  class Lease {
+   public:
+    Lease() = default;
+    Lease(Lease&&) noexcept;
+    Lease& operator=(Lease&&) noexcept;
+    Lease(const Lease&) = delete;
+    Lease& operator=(const Lease&) = delete;
+    ~Lease();
+
+    explicit operator bool() const noexcept { return handle_ != nullptr; }
+    const SequenceCacheHandle& handle() const noexcept { return *handle_; }
+    const SequenceCacheHandle& operator*() const noexcept { return *handle_; }
+    const SequenceCacheHandle* operator->() const noexcept { return handle_; }
+    std::uint64_t handle_id() const noexcept { return id_; }
+
+   private:
+    friend class SequenceCachePool;
+    struct State;
+    Lease(std::shared_ptr<State> pool, std::size_t slot_index,
+          const SequenceCacheHandle* handle) noexcept;
+    void release() noexcept;
+    std::shared_ptr<State> pool_;
+    std::size_t slot_index_ = 0;
+    std::uint64_t id_ = 0;
+    const SequenceCacheHandle* handle_ = nullptr;
+  };
+
   explicit SequenceCachePool(std::size_t max_entries = 64);
+  explicit SequenceCachePool(Config config);
 
-  // Registers an immutable shared prefix for an explicitly authorized
-  // `sharing_scope` (must be non-empty). Callers should populate
-  // `handle.execution_identity` (or use the identity overload below) so
-  // shared lookups can verify model and execution compatibility.
-  Result<std::shared_ptr<const SequenceCacheHandle>> publish_shared_prefix(
-      std::string sharing_scope, SequenceCacheHandle handle);
+  // Pre-reserves per-slot backing storage up front (called at engine init) so
+  // steady-state lookups, private updates and shared publications perform zero
+  // heap allocations within these bounds.
+  void reserve_storage(std::size_t max_tokens_per_entry,
+                       std::size_t max_state_owners,
+                       std::size_t max_checkpoints_per_owner = 8);
 
-  // Registers an immutable shared prefix explicitly bound to `identity`.
-  Result<std::shared_ptr<const SequenceCacheHandle>> publish_shared_prefix(
-      std::string sharing_scope, SequenceExecutionIdentity identity,
-      SequenceCacheHandle handle);
+  // Registers an immutable shared prefix explicitly bound to `identity` for an
+  // explicitly authorized non-empty `sharing_scope`, returning the live handle
+  // ID (without pinning the slot). Evicts an unpinned idle slot if needed;
+  // returns ErrorCode::kLimitExceeded if all slots are pinned or `update`
+  // exceeds reserved bounds. Performs zero heap allocations on success.
+  Result<std::uint64_t> publish_shared_prefix(
+      std::string_view sharing_scope, const SequenceExecutionIdentity& identity,
+      const SequenceCacheUpdate& update);
 
-  // Stores or updates a private session handle, returning a new handle with a
-  // unique `handle_id` (copy-on-write: never mutates any shared handle).
-  std::shared_ptr<const SequenceCacheHandle> store_private(
-      SequenceCacheHandle handle);
+  // Stores or updates a private session entry (copy-on-write: never mutates
+  // any shared entry), returning the new live handle ID, or std::nullopt when
+  // every slot is pinned or reserved bounds are exceeded (expected cache
+  // pressure; never allocates an Error string). When
+  // `replaceable_private_handle_id != 0`, prefers reusing that superseded
+  // unpinned private slot before evicting another session's idle slot.
+  std::optional<std::uint64_t> store_private(
+      const SequenceExecutionIdentity& identity,
+      const SequenceCacheUpdate& update,
+      std::uint64_t replaceable_private_handle_id = 0);
 
-  // Finds the best non-evicted shared prefix in `sharing_scope` matching
-  // `prompt_tokens` and compatible with `model`'s identity (non-empty matching
-  // artifact ID, model selection and family). Returns nullptr when
+  // Atomically checks liveness of `handle_id` and pins it, returning a Lease
+  // (or an empty Lease if evicted or unknown). Performs zero heap allocations.
+  Lease pin(std::uint64_t handle_id) const;
+
+  // Atomically locates and pins the best compatible live shared prefix in
+  // `sharing_scope` matching `prompt_tokens` and `expected_identity`, reusing
+  // caller's preallocated `workspace`. Returns an empty Lease if
   // `sharing_scope` is empty or no compatible authorized entry matches.
-  std::shared_ptr<const SequenceCacheHandle> find_shared_prefix(
-      const models::ResolvedModel& model, std::string_view sharing_scope,
-      std::span<const std::uint32_t> prompt_tokens) const;
-
-  // Finds the best non-evicted shared prefix in `sharing_scope` matching
-  // `prompt_tokens` and matching `expected_identity` exactly (artifact ID,
-  // selection, family, tokenizer derived ID, execution implementation and
-  // device).
-  std::shared_ptr<const SequenceCacheHandle> find_shared_prefix(
-      const models::ResolvedModel& model, std::string_view sharing_scope,
-      std::span<const std::uint32_t> prompt_tokens,
-      const SequenceExecutionIdentity& expected_identity) const;
+  // Performs zero heap allocations.
+  Lease find_shared_prefix(const models::ResolvedModel& model,
+                           std::string_view sharing_scope,
+                           std::span<const std::uint32_t> prompt_tokens,
+                           const SequenceExecutionIdentity& expected_identity,
+                           ResumeWorkspace& workspace) const;
 
   // Marks all currently unpinned idle entries as evicted (simulating or
   // executing memory-pressure reclamation). Active pinned entries are
@@ -185,29 +261,14 @@ class SequenceCachePool {
   // True when `handle_id` is still live (not evicted) in this pool.
   bool is_live(std::uint64_t handle_id) const;
 
-  // RAII pin preventing eviction while a turn executes against `handle_id`.
-  class Pin {
-   public:
-    Pin() = default;
-    Pin(Pin&&) noexcept;
-    Pin& operator=(Pin&&) noexcept;
-    Pin(const Pin&) = delete;
-    Pin& operator=(const Pin&) = delete;
-    ~Pin();
-
-   private:
-    friend class SequenceCachePool;
-    struct State;
-    Pin(std::shared_ptr<State> pool, std::uint64_t id);
-    std::shared_ptr<State> pool_;
-    std::uint64_t id_ = 0;
-  };
-
-  Pin pin(std::uint64_t handle_id) const;
   std::size_t live_count() const;
+  // Diagnostic high-water mark; populated only when METALLM_DIAGNOSTICS is
+  // enabled (0 with zero tracking overhead in Release builds).
+  std::size_t peak_live_count() const;
+  std::size_t capacity() const;
 
  private:
-  std::shared_ptr<Pin::State> state_;
+  std::shared_ptr<Lease::State> state_;
 };
 
 // ---------------------------------------------------------------------------
@@ -219,10 +280,11 @@ struct TurnExecutionInput {
   std::shared_ptr<const runtime::PreparedModel> prepared_model;
   std::span<const std::uint32_t> prompt_tokens;
   ResumePlan resume_plan;
-  // Candidate retained cache handle chosen by the scheduler (null on full
-  // recompute). If `base_cache->immutable_shared` is true, execution must treat
-  // it as read-only and produce a private continuation handle.
-  std::shared_ptr<const SequenceCacheHandle> base_cache;
+  // Candidate retained cache handle chosen and pinned by the scheduler for the
+  // duration of `TurnExecutor::run_turn()` (null on full recompute). If
+  // `base_cache->immutable_shared` is true, execution must treat it as
+  // read-only and produce a private continuation update.
+  const SequenceCacheHandle* base_cache = nullptr;
   std::uint32_t max_output_tokens = 0;
   std::span<const std::uint32_t> stop_token_ids;
 };
@@ -242,8 +304,147 @@ class TurnExecutionSink {
   // token, text stop string, token limit, cancellation or error).
   virtual bool on_token(std::uint32_t token_id, bool processed_into_state) = 0;
 
-  // Delivers the updated private sequence state handle produced by execution.
-  virtual void on_state_update(SequenceCacheHandle updated_state) = 0;
+  // Delivers the updated private sequence state snapshot produced by execution.
+  // Non-owning spans in `update` need only remain valid for the duration of
+  // this callback; the engine stages them into preallocated slot storage.
+  virtual void on_state_update(const SequenceCacheUpdate& update) = 0;
+};
+
+// Lightweight, resettable, allocation-free cancellation token backed by a
+// leased request slot's inline atomic state. Supports sustained repeated
+// cancellation and slot reuse with zero heap allocations, both for polling
+// (`stop_requested()`) and condition-variable waits (`wait()` / `Callback`).
+class TurnCancellation {
+ public:
+  struct State;
+
+  // Stack-allocated intrusive cancellation callback (zero heap allocation).
+  // Destroying Callback blocks if the callback is currently executing on
+  // another thread so stack captures remain safe.
+  class Callback {
+   public:
+    using Fn = void (*)(void*) noexcept;
+    Callback(const TurnCancellation& token, Fn fn, void* ctx) noexcept;
+    Callback(const Callback&) = delete;
+    Callback& operator=(const Callback&) = delete;
+    ~Callback() noexcept;
+
+   private:
+    friend class TurnCancellation;
+    friend struct State;
+    struct DeferRegister {};
+    Callback(const TurnCancellation& token, Fn fn, void* ctx,
+             DeferRegister) noexcept;
+    bool try_register() noexcept;
+    bool try_unregister() noexcept;
+    void wait_for_callback_done() noexcept;
+
+    State* state_ = nullptr;
+    Fn fn_ = nullptr;
+    void* ctx_ = nullptr;
+    Callback* next_ = nullptr;
+    bool registered_ = false;
+  };
+
+  TurnCancellation() = default;
+  explicit TurnCancellation(State* state) noexcept : state_(state) {}
+
+  bool stop_possible() const noexcept { return state_ != nullptr; }
+  bool stop_requested() const noexcept;
+
+  // Blocks on `cv` under `lock` until `pred()` is true or `stop_requested()`
+  // becomes true, without heap allocation.
+  // Invariants:
+  //  - Caller must hold `lock` on entry; `lock` is guaranteed held on return
+  //    (normal return or exception).
+  //  - `pred()` is only evaluated while `lock` is held.
+  //  - Never invokes the wakeup callback inline while `lock` is held and never
+  //    blocks awaiting an in-flight callback while `lock` is held (avoiding
+  //    lock-order deadlock with concurrent cancellation).
+  //  - On a normal non-cancelled wakeup, `lock` is never released during
+  //    callback teardown.
+  //  - Returns `pred()` evaluated under `lock`.
+  template <typename Pred>
+  bool wait(std::condition_variable& cv, std::unique_lock<std::mutex>& lock,
+            Pred pred) const {
+    if (pred()) {
+      return true;
+    }
+    if (stop_requested() || state_ == nullptr) {
+      return false;
+    }
+    struct WaiterCtx {
+      std::mutex* mtx;
+      std::condition_variable* cv;
+    } ctx{lock.mutex(), &cv};
+
+    struct WaitRegistration {
+      Callback cb;
+      std::unique_lock<std::mutex>* lock;
+      bool* unlocked_during_teardown;
+      bool registered = false;
+
+      WaitRegistration(const TurnCancellation& tok, Callback::Fn fn,
+                       void* raw_ctx, std::unique_lock<std::mutex>& lk,
+                       bool* unlocked_flag) noexcept
+          : cb(tok, fn, raw_ctx, Callback::DeferRegister{}),
+            lock(&lk),
+            unlocked_during_teardown(unlocked_flag) {
+        registered = cb.try_register();
+      }
+      WaitRegistration(const WaitRegistration&) = delete;
+      WaitRegistration& operator=(const WaitRegistration&) = delete;
+      WaitRegistration(WaitRegistration&&) = delete;
+      WaitRegistration& operator=(WaitRegistration&&) = delete;
+
+      ~WaitRegistration() noexcept {
+        if (!registered) {
+          return;
+        }
+        if (cb.try_unregister()) {
+          return;
+        }
+        // Stop was requested concurrently and the wakeup callback is running on
+        // the cancelling thread (and may need `*lock->mutex()` to finish).
+        // Release `*lock` while awaiting callback completion, then re-acquire.
+        const bool was_locked = lock->owns_lock();
+        if (was_locked) {
+          *unlocked_during_teardown = true;
+          lock->unlock();
+        }
+        cb.wait_for_callback_done();
+        if (was_locked) {
+          lock->lock();
+        }
+      }
+    };
+
+    bool pred_result = false;
+    bool unlocked_during_teardown = false;
+    {
+      const WaitRegistration reg(
+          *this,
+          [](void* raw) noexcept {
+            auto* w = static_cast<WaiterCtx*>(raw);
+            {
+              const std::scoped_lock lk(*w->mtx);
+            }
+            w->cv->notify_all();
+          },
+          &ctx, lock, &unlocked_during_teardown);
+      if (!reg.registered) {
+        return false;
+      }
+      while (!(pred_result = pred()) && !stop_requested()) {
+        cv.wait(lock);
+      }
+    }
+    return unlocked_during_teardown ? pred() : pred_result;
+  }
+
+ private:
+  friend class Callback;
+  State* state_ = nullptr;
 };
 
 // Runtime execution contract consumed by InferenceEngine. Production builds
@@ -254,14 +455,112 @@ class TurnExecutionSink {
 class TurnExecutor {
  public:
   virtual ~TurnExecutor() = default;
+
   virtual Result<void> run_turn(const TurnExecutionInput& input,
                                 TurnExecutionSink& sink,
-                                const std::stop_token& stop) const = 0;
+                                const TurnCancellation& cancel) const = 0;
 };
 
 // Default production executor while ExecutionRegistry::production() is empty.
 // Always returns Stage::kInference / ErrorCode::kUnsupported.
 std::shared_ptr<const TurnExecutor> unavailable_turn_executor();
+
+// ---------------------------------------------------------------------------
+// Unified host storage requirements and pool telemetry.
+
+// Single specification of host storage needs derived from tokenizer
+// requirements, context/output limits, output queue bounds and concurrency.
+// Used at InferenceEngine creation to bind bounded host pools now, and reusable
+// directly by the persisted memory layout planner.
+struct HostStorageSpec {
+  tokenizer::TokenizerResourceRequirements tokenizer_resources;
+  std::uint32_t worker_limit = 1;
+  std::size_t scratch_pool_size = 1;
+  std::size_t max_in_flight_requests = 4;
+  std::uint64_t max_context_tokens = 0;
+  std::uint32_t max_output_tokens = 4096;
+  std::size_t max_output_text_bytes = 64U << 10U;
+  std::size_t max_output_queue_bytes = 64U << 10U;
+  std::size_t max_cache_entries = 64;
+  std::size_t max_state_owners = 0;
+  std::size_t max_checkpoints_per_owner = 8;
+  std::size_t max_stop_strings = 16;
+  std::size_t max_stop_string_bytes = 256;
+  std::size_t max_stop_tokens = 64;
+  friend bool operator==(const HostStorageSpec&,
+                         const HostStorageSpec&) = default;
+};
+
+struct HostStorageRequirements {
+  std::uint64_t tokenizer_resident_bytes = 0;
+  std::uint64_t tokenizer_runtime_binding_bytes = 0;
+  // Includes actual contiguous scratch arena backing overhead (allocator
+  // block-header headroom + alignment), not just logical payload limits.
+  std::uint64_t scratch_pool_bytes = 0;
+  std::uint64_t worker_decoder_bytes = 0;
+  std::uint64_t request_slot_bytes = 0;
+  std::uint64_t request_pool_bytes = 0;
+  std::uint64_t sequence_cache_bytes = 0;
+  std::uint64_t steady_state_pool_bytes = 0;
+  std::uint64_t total_host_bytes = 0;
+  friend bool operator==(const HostStorageRequirements&,
+                         const HostStorageRequirements&) = default;
+};
+
+// Per-session host storage specification and requirements, tracked separately
+// from engine worker/slot concurrency so planners scale sessions independently
+// of worker_limit. Accounts strictly for session-retained storage (charged
+// once per session); caller-owned buffers passed to `Session::messages()` or
+// `Session::committed_tokens()` are excluded.
+struct SessionStorageSpec {
+  std::uint64_t max_context_tokens = 0;
+  std::size_t max_history_messages = 0;
+  std::size_t max_history_text_bytes = 0;
+  // Session-retained tool definitions and sharing scope copied once at
+  // `open_session()`.
+  std::size_t tool_count = 0;
+  std::size_t retained_tool_text_bytes = 0;
+  std::size_t shared_prefix_scope_bytes = 0;
+  friend bool operator==(const SessionStorageSpec&,
+                         const SessionStorageSpec&) = default;
+};
+
+struct SessionStorageRequirements {
+  std::uint64_t history_text_bytes = 0;
+  std::uint64_t message_metadata_bytes = 0;
+  std::uint64_t prompt_buffer_bytes = 0;
+  std::uint64_t rollback_buffer_bytes = 0;
+  // Retained session configuration: tool descriptor view table, copied tool
+  // strings, and copied sharing scope (charged once per session).
+  std::uint64_t session_config_bytes = 0;
+  std::uint64_t total_session_bytes = 0;
+  friend bool operator==(const SessionStorageRequirements&,
+                         const SessionStorageRequirements&) = default;
+};
+
+// Operational capacity metrics are always populated. Diagnostic high-water
+// (`*_peak_*`) fields are tracked only when METALLM_DIAGNOSTICS is enabled and
+// compile completely out of Release builds (returning 0 with zero hot-path
+// instructions or atomics).
+struct HostStorageMetrics {
+  std::size_t scratch_capacity = 0;
+  std::size_t scratch_in_use = 0;
+  std::size_t scratch_peak_in_use = 0;
+  std::uint64_t scratch_peak_bytes = 0;
+  std::size_t request_slot_capacity = 0;
+  std::size_t request_slots_in_use = 0;
+  std::size_t request_slots_peak_in_use = 0;
+  std::size_t output_ring_peak_bytes = 0;
+  std::size_t cache_capacity = 0;
+  std::size_t cache_live_entries = 0;
+  std::size_t cache_peak_entries = 0;
+};
+
+HostStorageRequirements compute_host_storage_requirements(
+    const HostStorageSpec& spec);
+
+SessionStorageRequirements compute_session_storage_requirements(
+    const SessionStorageSpec& spec);
 
 // ---------------------------------------------------------------------------
 // Engine, sessions, stateless requests and generation results.
@@ -274,32 +573,51 @@ enum class FinishReason : std::uint8_t {
   kError,
 };
 
+// Non-owning per-turn generation options. Spans need only remain valid until
+// `Session::submit()` or `InferenceEngine::generate()` returns (copied into
+// preallocated slot storage during admission).
 struct GenerationOptions {
   std::uint32_t max_output_tokens = 256;
-  std::vector<std::string> stop_strings;
-  std::vector<std::uint32_t> extra_stop_token_ids;
+  std::span<const std::string_view> stop_strings;
+  std::span<const std::uint32_t> extra_stop_token_ids;
   bool skip_special_tokens = true;
 };
 
+// Terminal result backed by an owning GenerationRequest lease.
+// All string_view and span fields view the leased request slot's preallocated
+// storage and remain valid and immutable until the owning GenerationRequest is
+// destroyed (even while workers serve subsequent turns on other slots).
 struct GenerationResult {
   FinishReason finish_reason = FinishReason::kError;
-  std::optional<Error> error;  // Present when kError or kCancelled.
-  std::string assistant_text;
-  std::vector<std::uint32_t> generated_token_ids;
-  std::optional<std::string> matched_stop_string;
+  bool has_error = false;
+  Stage error_stage = Stage::kInference;
+  ErrorCode error_code = ErrorCode::kInconsistent;
+  Retryability error_retryability = Retryability::kPermanent;
+  std::string_view error_detail;
+  std::string_view assistant_text;
+  std::span<const std::uint32_t> generated_token_ids;
+  std::optional<std::string_view> matched_stop_string;
   ResumePlan resume_plan;
   std::size_t prompt_tokens = 0;
   bool turn_committed = false;
 };
 
+// Configuration passed to `InferenceEngine::open_session()` (initialization
+// boundary). All referenced spans/strings are copied into the Session's
+// preallocated storage before `open_session()` returns.
 struct SessionOptions {
   tokenizer::PromptOptions prompt_options;
-  // Absent (default): strictly session-local state; never shares KV/state
-  // across sessions. Present: explicitly authorized shared prefix scope.
-  std::optional<std::string> shared_prefix_scope;
-  // Positive byte limit. Four bytes accommodate any single UTF-8 scalar.
+  // Empty (default): strictly session-local state; never shares KV/state
+  // across sessions. Non-empty: explicitly authorized shared prefix scope.
+  std::string_view shared_prefix_scope;
+  // Positive byte limit <= engine max_output_queue_bytes. Four bytes
+  // accommodate any single UTF-8 scalar.
   std::size_t max_output_queue_bytes = 64U << 10U;
-  std::vector<tokenizer::PromptMessage> initial_messages;
+  // Optional bounded committed message and text arena capacities for this
+  // session. Zero derives bounded defaults from engine `max_context_tokens`.
+  std::size_t max_history_messages = 0;
+  std::size_t max_history_text_bytes = 0;
+  std::span<const tokenizer::PromptMessage> initial_messages;
 };
 
 struct EngineConfig {
@@ -312,6 +630,21 @@ struct EngineConfig {
   // Effective context limit; 0 uses `model.max_context`. Must not exceed
   // `model.max_context`.
   std::uint64_t max_context_tokens = 0;
+  // Upper bound on generated tokens per turn; capped to `max_context_tokens`.
+  std::uint32_t max_output_tokens = 4096;
+  // Upper bound on per-request output queue ring bytes.
+  std::size_t max_output_queue_bytes = 64U << 10U;
+  // Preallocated request slots in the engine pool (includes in-flight and
+  // caller-retained completed GenerationRequests). Zero defaults to
+  // max(worker_limit * 2, 4). When non-zero, must be >= worker_limit.
+  std::size_t max_in_flight_requests = 0;
+  // Upper bound on accumulated assistant text bytes per request slot. Zero
+  // derives a compact bound from max_output_queue_bytes and max_output_tokens.
+  std::size_t max_output_text_bytes = 0;
+  // Bounded per-turn stop configuration limits for preallocated slot storage.
+  std::size_t max_stop_strings = 16;
+  std::size_t max_stop_string_bytes = 256;
+  std::size_t max_stop_tokens = 64;
   // Encode slots cannot exceed worker_limit. Zero uses the worker limit.
   std::size_t scratch_pool_size = 0;
   std::shared_ptr<SequenceCachePool> cache_pool;
@@ -319,44 +652,62 @@ struct EngineConfig {
   std::shared_ptr<const TurnExecutor> executor;
 };
 
-// Handle to one submitted turn or stateless generation request. Thread-safe.
-// Guarantees exactly one terminal GenerationResult and retains all resources
-// required by in-flight execution until completion.
-// Unread chunks queued for `next_output()` are strictly bounded by the
-// configured `max_output_queue_bytes`:
-//  - Producers block under backpressure when the queue reaches its byte limit.
-//  - `cancel()` and `Session::close()` wake blocked producers/consumers and
-//    discard pending unread output.
-//  - `wait()` discards unread queued stream chunks when callers wait for the
-//    terminal result without consuming `next_output()`, preventing deadlock.
+class InferenceEngine;
+
+// Move-only RAII lease on one preallocated request slot from InferenceEngine.
+// Invariants:
+//  - Streaming (`next_output`), cancellation (`cancel`), terminal wait
+//    (`wait`), and inspection (`queued_output_bytes`, `done`) perform zero
+//    metallm heap allocations and are safe to call concurrently on the same
+//    live GenerationRequest from multiple threads.
+//  - Retaining a completed GenerationRequest keeps its leased slot pinned so
+//    the `GenerationResult` views returned by `wait()` remain valid while
+//    workers serve subsequent turns on other slots (without occupying an
+//    active worker).
+//  - Retains the owning engine through an aliasing shared_ptr so worker
+//    threads are always joined from caller teardown rather than self-joined.
+//  - Unread output is bounded by the configured `max_output_queue_bytes`:
+//    producers block under backpressure when full, `cancel()` discards unread
+//    output and wakes waiters, and `wait()` discards unread output to prevent
+//    deadlock when callers do not drain `next_output()`.
 class GenerationRequest {
  public:
-  ~GenerationRequest();
+  GenerationRequest() = default;
+  GenerationRequest(GenerationRequest&&) noexcept;
+  GenerationRequest& operator=(GenerationRequest&&) noexcept;
   GenerationRequest(const GenerationRequest&) = delete;
   GenerationRequest& operator=(const GenerationRequest&) = delete;
+  ~GenerationRequest();
 
-  // Blocks until the next visible UTF-8 output chunk is available, or returns
+  explicit operator bool() const noexcept { return slot_ != nullptr; }
+
+  // Blocks until valid UTF-8 output bytes are available in the bounded output
+  // ring, copies up to `dst.size()` bytes (preserving UTF-8 scalar boundaries
+  // when `dst.size() >= 4`), and returns the number of bytes written. Returns
   // std::nullopt once output has ended or been cancelled/discarded.
-  std::optional<std::string> next_output();
+  std::optional<std::size_t> next_output(std::span<char> dst);
 
-  // Requests cancellation of this turn, wakes blocked stream waiters and
-  // discards pending unread output. Safe to call from any thread and
-  // idempotent.
+  // Requests cancellation, wakes blocked waiters, and discards pending unread
+  // output. Safe to call from any thread and idempotent.
   void cancel();
 
-  // Blocks until the request reaches its single terminal state and returns it.
-  // If unread chunks remain in the stream queue, they are discarded so the
-  // worker is not blocked waiting for a consumer.
+  // Blocks until the turn reaches its terminal state, discarding any unread
+  // output ring bytes to prevent deadlock, and returns a result whose views
+  // remain valid until this GenerationRequest is destroyed.
   const GenerationResult& wait();
 
   std::size_t queued_output_bytes() const;
   bool done() const;
 
-  struct State;
-  explicit GenerationRequest(std::shared_ptr<State> state);
+  struct Slot;
+  struct Pool;
+  struct EngineOwner;
+  GenerationRequest(std::shared_ptr<EngineOwner> engine, Slot* slot) noexcept;
 
  private:
-  std::shared_ptr<State> state_;
+  void release() noexcept;
+  std::shared_ptr<EngineOwner> engine_;
+  Slot* slot_ = nullptr;
 };
 
 // Stateful multi-turn conversation bound to one InferenceEngine.
@@ -364,26 +715,56 @@ class GenerationRequest {
 //  - At most one turn may be active at a time; overlapping submit() returns
 //    ErrorCode::kBusy without mutating committed history.
 //  - Idle sessions hold no worker slot.
+//  - Admission reserves worst-case reply text commit capacity before execution
+//    begins so a streamed response cannot fail at commit due to predictable
+//    history capacity exhaustion.
 //  - Committed messages, token segments and sequence cache references advance
 //    atomically only on normal stop (kEosToken, kStopString) or kTokenLimit.
 //    Rejected, cancelled or failed turns leave committed history unchanged.
-//  - close() cancels any active turn and prevents future submits.
+//  - Committed text and tool-call storage inside a Session is append-only and
+//    immutable; views returned by `messages()` remain valid across subsequent
+//    turns and `close()` for as long as the `Session` remains alive.
+//  - `messages()`, `message_count()`, `committed_tokens()`, and
+//    `committed_token_count()` are safe to call concurrently with `submit()`,
+//    completion, rollback, and `close()`, and perform zero heap allocations.
+//  - `close()` cancels any active turn, rejects future submits, and drops idle
+//    session cache handle references.
 class Session {
  public:
   ~Session();
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
 
-  Result<std::shared_ptr<GenerationRequest>> submit(
-      tokenizer::PromptMessage user_message, GenerationOptions options = {});
+  // Submits one turn and returns a move-only GenerationRequest lease.
+  // Returns ErrorCode::kBusy when another turn is active on this session or
+  // all engine request slots are occupied, or ErrorCode::kLimitExceeded when
+  // context, option, or reserved session history bounds (including worst-case
+  // reply commit capacity) are exceeded. Performs zero metallm heap
+  // allocations in steady state.
+  Result<GenerationRequest> submit(tokenizer::PromptMessage user_message,
+                                   GenerationOptions options = {});
 
   // Cancels any in-flight turn, marks the session closed so future submits are
   // rejected, and drops idle session cache references.
   void close();
 
-  std::vector<tokenizer::PromptMessage> messages() const;
-  std::vector<std::uint32_t> committed_tokens() const;
+  // Copies views of committed messages into caller-supplied `out_messages` and
+  // returns the count written (or ErrorCode::kLimitExceeded if `out_messages`
+  // is too small). Returned views point into this Session's immutable
+  // committed arena and remain valid for the lifetime of this Session.
+  Result<std::size_t> messages(
+      std::span<tokenizer::PromptMessage> out_messages) const;
+  std::size_t message_count() const;
+
+  // Copies committed prompt token IDs into caller-supplied `out_tokens` and
+  // returns the count written (or ErrorCode::kLimitExceeded if `out_tokens` is
+  // too small).
+  Result<std::size_t> committed_tokens(
+      std::span<std::uint32_t> out_tokens) const;
+  std::size_t committed_token_count() const;
+
   std::optional<std::uint64_t> cache_handle_id() const;
+  const SessionStorageRequirements& storage_requirements() const;
   bool has_active_turn() const;
   bool is_closed() const;
 
@@ -407,16 +788,26 @@ class InferenceEngine : public std::enable_shared_from_this<InferenceEngine> {
   Result<std::shared_ptr<Session>> open_session(SessionOptions options = {});
 
   // Stateless one-shot generation sharing the same admission, worker pool,
-  // tokenizer and runtime handoff without retaining session state.
-  Result<std::shared_ptr<GenerationRequest>> generate(
+  // tokenizer and runtime handoff without retaining session state. Returns a
+  // move-only GenerationRequest lease; performs zero metallm heap allocations
+  // in steady state.
+  Result<GenerationRequest> generate(
       std::span<const tokenizer::PromptMessage> messages,
       const tokenizer::PromptOptions& prompt_options = {},
       GenerationOptions gen_options = {},
-      std::optional<std::string> shared_prefix_scope = std::nullopt);
+      std::string_view shared_prefix_scope = {});
 
   std::uint32_t worker_limit() const;
   std::uint32_t active_workers() const;
   std::uint64_t max_context_tokens() const;
+  const HostStorageRequirements& host_storage_requirements() const;
+  // Estimates the exact per-session host storage budget for `options` using
+  // the same sizing logic as `open_session()` (charging retained tool
+  // descriptors/strings and sharing scope once per session).
+  SessionStorageRequirements session_storage_requirements(
+      const SessionOptions& options = {}) const;
+  SessionStorageRequirements default_session_storage_requirements() const;
+  HostStorageMetrics host_storage_metrics() const;
   const models::ResolvedModel& model() const;
   const std::shared_ptr<const tokenizer::PreparedTokenizer>& tokenizer() const;
   const std::shared_ptr<SequenceCachePool>& cache_pool() const;

@@ -439,7 +439,7 @@ Result<void> reconcile(
       context.manifest().selection, Stage::kInspection);
   if (!parsed_selection) {
     return context.error(parsed_selection.error().code,
-                         parsed_selection.error().detail, index_file);
+                         parsed_selection.error().detail.str(), index_file);
   }
   std::set<std::string> allowed_omitted_shards;
   if (present_shards.size() < shards.size() && parsed_selection->has_value()) {

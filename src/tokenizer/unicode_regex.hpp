@@ -27,11 +27,21 @@ class CompiledRegex {
   CompiledRegex(const CompiledRegex&) = delete;
   CompiledRegex& operator=(const CompiledRegex&) = delete;
 
+  // Non-allocating visitor callback across the Objective-C++ boundary.
+  using PieceFn = Result<void> (*)(void* ctx, std::string_view piece);
+
   // Visit each match and intervening gap in input order without buffering
-  // an offset map or match list. Returning an error stops enumeration.
-  Result<void> for_each_piece(
-      std::string_view text,
-      const std::function<Result<void>(std::string_view)>& visit) const;
+  // an offset map or match list, and without std::function heap allocation.
+  Result<void> for_each_piece(std::string_view text, PieceFn fn,
+                              void* ctx) const;
+
+  template <typename Fn>
+  Result<void> for_each_piece(std::string_view text, Fn&& visit) const {
+    auto thunk = [](void* raw, std::string_view piece) -> Result<void> {
+      return (*static_cast<std::remove_reference_t<Fn>*>(raw))(piece);
+    };
+    return for_each_piece(text, thunk, std::addressof(visit));
+  }
 
   std::uint64_t approx_bytes() const;
 

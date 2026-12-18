@@ -16,6 +16,7 @@ set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_OBJCXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(METALLM_SANITIZERS "Enable host AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(METALLM_DIAGNOSTICS "Enable local diagnostic allocation counting (excluded from Release)" OFF)
 option(METALLM_INTEGRATION_TESTS "Build local toolchain and integration checks" ON)
 option(METALLM_GPU_TESTS "Register tests that require a working Metal device" OFF)
 
@@ -29,7 +30,14 @@ target_include_directories(metallm
     PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(metallm PUBLIC metal_cpp PRIVATE metallm_build_options)
 target_compile_features(metallm PUBLIC cxx_std_23)
+if(METALLM_DIAGNOSTICS)
+    target_compile_definitions(metallm PUBLIC METALLM_DIAGNOSTICS=1)
+endif()
 add_subdirectory(src)
+
+if(METALLM_DIAGNOSTICS)
+    add_subdirectory(tools/alloc_diag)
+endif()
 
 option(METALLM_APPS "Build the command-line application" ON)
 if(METALLM_APPS)

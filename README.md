@@ -10,8 +10,7 @@ Requires an Apple silicon Mac, full Xcode with the Metal toolchain, and Homebrew
 
 ```sh
 ./scripts/bootstrap.sh
-./scripts/check.sh debug
-ctest --preset gpu-debug
+./scripts/check.sh edit
 ./scripts/check-mcp.sh
 ```
 
@@ -19,7 +18,8 @@ The bootstrap installs missing CMake, Ninja, LLVM 22 tooling, and Python via
 Homebrew. Normal builds use Xcode's Apple Clang and libc++; LLVM 22 supplies
 clang-tidy, clang-format, clangd, and the separate sanitizer compiler. CMake
 fetches a pinned, checksum-verified metal-cpp archive.
-See [development setup](docs/development/README.md) for commands and limitations.
+See [verification](docs/development/README.md#verification) for focused tests,
+diagnostics and pre-push GPU and oracle checks.
 
 ## Layout
 

@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -43,6 +45,58 @@ using models::MetadataValue;
 using models::ModelCatalog;
 using models::ModelStore;
 using models::ParseLimits;
+
+Result<std::vector<std::uint32_t>> encode_ordinary_vec(
+    const PreparedTokenizer& tok, std::string_view text,
+    EncodingScratch& scratch, bool add_bos = false) {
+  std::vector<std::uint32_t> buf(std::max<std::size_t>(text.size() + 16, 256));
+  auto n = tok.encode_ordinary(text, scratch, buf, add_bos);
+  if (!n) return std::unexpected(n.error());
+  buf.resize(*n);
+  return buf;
+}
+
+Result<std::string> decode_all_str(const PreparedTokenizer& tok,
+                                   std::span<const std::uint32_t> ids,
+                                   bool skip_special = false) {
+  std::vector<char> buf(std::max<std::size_t>(ids.size() * 16 + 64, 1024));
+  auto n = tok.decode_all(ids, buf, skip_special);
+  if (!n) return std::unexpected(n.error());
+  return std::string(buf.data(), *n);
+}
+
+struct OwnedPromptBuf {
+  std::vector<std::uint32_t> token_ids = std::vector<std::uint32_t>(4096);
+  std::vector<PromptSegment> segments = std::vector<PromptSegment>(128);
+  EncodedPrompt view;
+
+  Result<EncodedPrompt> encode(
+      const PreparedTokenizer& tok, std::span<const PromptMessage> messages,
+      const PromptOptions& options, EncodingScratch& scratch,
+      const EncodedPrompt* previous = nullptr,
+      std::span<const PromptMessage> previous_messages = {},
+      const PromptOptions* previous_options = nullptr) {
+    auto res =
+        tok.encode_prompt(messages, options, scratch, token_ids, segments,
+                          previous, previous_messages, previous_options);
+    if (!res) return std::unexpected(res.error());
+    view = *res;
+    return view;
+  }
+
+  Result<EncodedPrompt> append(const PreparedTokenizer& tok,
+                               const EncodedPrompt& previous,
+                               std::span<const PromptMessage> committed,
+                               std::span<const PromptMessage> appended,
+                               const PromptOptions& options,
+                               EncodingScratch& scratch) {
+    auto res = tok.encode_prompt_append(previous, committed, appended, options,
+                                        scratch, token_ids, segments);
+    if (!res) return std::unexpected(res.error());
+    view = *res;
+    return view;
+  }
+};
 using models::ResolvedModel;
 using models::SourceIdentity;
 using models::TokenizerSpec;
@@ -450,11 +504,12 @@ TEST(TokenizerCompileTest,
   PromptMessage user_msg;
   user_msg.role = MessageRole::kUser;
   user_msg.content = "hi <think>";
-  const std::vector<PromptMessage> msgs = {user_msg};
+  const std::array<PromptMessage, 1> msgs = {user_msg};
   PromptOptions popts;
   popts.add_generation_prompt = true;
   popts.reasoning_effort = ReasoningEffort::kHigh;
-  auto enc = (*tok)->encode_prompt(msgs, popts, scratch);
+  OwnedPromptBuf enc_buf;
+  auto enc = enc_buf.encode(**tok, msgs, popts, scratch);
   ASSERT_TRUE(enc) << enc.error().detail;
   ASSERT_FALSE(enc->token_ids.empty());
   EXPECT_EQ(enc->token_ids.back(), 260U);  // Trailing protocol <think>
@@ -468,7 +523,7 @@ TEST(TokenizerCompileTest,
   PromptOptions bad_opts;
   bad_opts.enable_thinking = false;
   bad_opts.reasoning_effort = ReasoningEffort::kHigh;
-  auto bad_enc = (*tok)->encode_prompt(msgs, bad_opts, scratch);
+  auto bad_enc = enc_buf.encode(**tok, msgs, bad_opts, scratch);
   ASSERT_FALSE(bad_enc.has_value());
   EXPECT_EQ(bad_enc.error().code, ErrorCode::kInvalidArgument);
 
@@ -504,10 +559,10 @@ TEST(TokenizerSourceFormatsTest, SupportsSplitVocabMergesGgufAndSentencePiece) {
         std::nullopt, std::nullopt, {}, std::nullopt, std::nullopt);
     auto tok = PreparedTokenizer::load(*store, m);
     ASSERT_TRUE(tok) << tok.error().detail;
-    auto ids = (*tok)->encode_ordinary("Hello", scratch);
+    auto ids = encode_ordinary_vec(**tok, "Hello", scratch);
     ASSERT_TRUE(ids) << ids.error().detail;
     EXPECT_EQ(*ids, (std::vector<std::uint32_t>{7}));
-    auto dec = (*tok)->decode_all(*ids);
+    auto dec = decode_all_str(**tok, *ids);
     ASSERT_TRUE(dec);
     EXPECT_EQ(*dec, "Hello");
   }
@@ -548,7 +603,7 @@ TEST(TokenizerSourceFormatsTest, SupportsSplitVocabMergesGgufAndSentencePiece) {
                       .file_index = 0});
     auto tok = PreparedTokenizer::load(*store, m);
     ASSERT_TRUE(tok) << tok.error().detail;
-    auto ids = (*tok)->encode_ordinary("Hello", scratch);
+    auto ids = encode_ordinary_vec(**tok, "Hello", scratch);
     ASSERT_TRUE(ids) << ids.error().detail;
     EXPECT_EQ(*ids, (std::vector<std::uint32_t>{7}));
   }
@@ -566,10 +621,10 @@ TEST(TokenizerSourceFormatsTest, SupportsSplitVocabMergesGgufAndSentencePiece) {
         1, std::nullopt, {2}, std::nullopt, std::nullopt);
     auto tok_uni = PreparedTokenizer::load(*store, sp_uni_m);
     ASSERT_TRUE(tok_uni) << tok_uni.error().detail;
-    auto ids = (*tok_uni)->encode_ordinary("ab", scratch);
+    auto ids = encode_ordinary_vec(**tok_uni, "ab", scratch);
     ASSERT_TRUE(ids) << ids.error().detail;
     EXPECT_EQ(*ids, (std::vector<std::uint32_t>{7}));  // "▁ab"
-    auto dec = (*tok_uni)->decode_all(*ids);
+    auto dec = decode_all_str(**tok_uni, *ids);
     ASSERT_TRUE(dec);
     EXPECT_EQ(*dec, "ab");
 
@@ -583,7 +638,7 @@ TEST(TokenizerSourceFormatsTest, SupportsSplitVocabMergesGgufAndSentencePiece) {
         1, std::nullopt, {2}, std::nullopt, std::nullopt);
     auto tok_bpe = PreparedTokenizer::load(*store, sp_bpe_m);
     ASSERT_TRUE(tok_bpe) << tok_bpe.error().detail;
-    auto bpe_ids = (*tok_bpe)->encode_ordinary("ab", scratch);
+    auto bpe_ids = encode_ordinary_vec(**tok_bpe, "ab", scratch);
     ASSERT_TRUE(bpe_ids) << bpe_ids.error().detail;
     EXPECT_EQ(*bpe_ids, (std::vector<std::uint32_t>{7}));
 
@@ -620,43 +675,45 @@ TEST(DecodeStreamTest,
   auto tok = PreparedTokenizer::load(*store, model);
   ASSERT_TRUE(tok) << tok.error().detail;
 
+  std::array<char, 256> out_buf{};
   // 1. Multi-ID 4-byte UTF-8 emoji 🫠 (F0 9F AB A0) split across single-byte
   // tokens: holds incomplete bytes until the 4th byte arrives.
   {
     auto stream = (*tok)->create_decode_stream();
+    ASSERT_TRUE(stream->reset());
     const std::vector<std::uint32_t> emoji_bytes = {0xF0, 0x9F, 0xAB, 0xA0};
     for (std::size_t i = 0; i < 3; ++i) {
-      auto step = stream->advance(emoji_bytes[i]);
+      auto step = stream->advance(emoji_bytes[i], out_buf);
       ASSERT_TRUE(step) << step.error().detail;
       EXPECT_TRUE(step->emitted_text.empty());
     }
-    auto last = stream->advance(emoji_bytes[3]);
+    auto last = stream->advance(emoji_bytes[3], out_buf);
     ASSERT_TRUE(last);
     EXPECT_EQ(last->emitted_text, "🫠");
-    auto tail = stream->finalize(TerminationReason::kEosToken);
+    auto tail = stream->finalize(TerminationReason::kEosToken, out_buf);
     ASSERT_TRUE(tail);
-    EXPECT_TRUE(tail->empty());
+    EXPECT_EQ(*tail, 0U);
   }
 
   // 2. Stop string split across tokens ("E" + "N" + "D") + trailing text in
   // same fragment suppressed cleanly.
   {
-    DecodeStreamOptions opts;
-    opts.stop_strings = {"END"};
-    auto stream = (*tok)->create_decode_stream(std::move(opts));
+    const std::array<std::string_view, 1> stops{"END"};
+    auto stream = (*tok)->create_decode_stream();
+    ASSERT_TRUE(stream->reset(DecodeStreamOptions{.stop_strings = stops}));
     std::string visible;
-    auto s1 = stream->advance(259);  // "Hello"
+    auto s1 = stream->advance(259, out_buf);  // "Hello"
     ASSERT_TRUE(s1);
     visible.append(s1->emitted_text);
     EXPECT_EQ(visible, "Hello");
 
-    auto s2 = stream->advance(260);  // "EN" -> held as stop prefix!
+    auto s2 = stream->advance(260, out_buf);  // "EN" -> held as stop prefix!
     ASSERT_TRUE(s2);
     EXPECT_TRUE(s2->emitted_text.empty());
     EXPECT_FALSE(s2->stopped_by_text);
 
-    auto s3 =
-        stream->advance(static_cast<std::uint32_t>('D'));  // completes END
+    auto s3 = stream->advance(static_cast<std::uint32_t>('D'),
+                              out_buf);  // completes END
     ASSERT_TRUE(s3);
     EXPECT_TRUE(s3->stopped_by_text);
     EXPECT_EQ(s3->matched_stop_string, "END");
@@ -666,53 +723,56 @@ TEST(DecodeStreamTest,
   // 3. False stop-string prefix ("EN") flushes on normal EOS/limit, discarded
   // on cancel.
   {
-    DecodeStreamOptions opts;
-    opts.stop_strings = {"END"};
-    auto s_eos = (*tok)->create_decode_stream(opts);
-    ASSERT_TRUE(s_eos->advance(260));  // "EN" held
-    auto tail = s_eos->finalize(TerminationReason::kTokenLimit);
+    const std::array<std::string_view, 1> stops{"END"};
+    auto s_eos = (*tok)->create_decode_stream();
+    ASSERT_TRUE(s_eos->reset(DecodeStreamOptions{.stop_strings = stops}));
+    ASSERT_TRUE(s_eos->advance(260, out_buf));  // "EN" held
+    auto tail = s_eos->finalize(TerminationReason::kTokenLimit, out_buf);
     ASSERT_TRUE(tail);
-    EXPECT_EQ(*tail, "EN");
+    EXPECT_EQ(std::string_view(out_buf.data(), *tail), "EN");
 
-    auto s_cancel = (*tok)->create_decode_stream(opts);
-    ASSERT_TRUE(s_cancel->advance(260));  // "EN" held
-    auto ctail = s_cancel->finalize(TerminationReason::kCancelled);
+    auto s_cancel = (*tok)->create_decode_stream();
+    ASSERT_TRUE(s_cancel->reset(DecodeStreamOptions{.stop_strings = stops}));
+    ASSERT_TRUE(s_cancel->advance(260, out_buf));  // "EN" held
+    auto ctail = s_cancel->finalize(TerminationReason::kCancelled, out_buf);
     ASSERT_TRUE(ctail);
-    EXPECT_TRUE(ctail->empty());
+    EXPECT_EQ(*ctail, 0U);
   }
 
   // 4. Incomplete trailing UTF-8 at EOS: U+FFFD under kReplace, kMalformed
   // under kError, empty on cancel.
   {
-    DecodeStreamOptions rep;
-    rep.incomplete_tail_policy = InvalidUtf8Policy::kReplace;
-    auto s_rep = (*tok)->create_decode_stream(rep);
-    ASSERT_TRUE(s_rep->advance(0xF0));
-    ASSERT_TRUE(s_rep->advance(0x9F));
-    auto tail = s_rep->finalize(TerminationReason::kEosToken);
+    auto s_rep = (*tok)->create_decode_stream();
+    DecodeStreamOptions rep_opts;
+    rep_opts.incomplete_tail_policy = InvalidUtf8Policy::kReplace;
+    ASSERT_TRUE(s_rep->reset(rep_opts));
+    ASSERT_TRUE(s_rep->advance(0xF0, out_buf));
+    ASSERT_TRUE(s_rep->advance(0x9F, out_buf));
+    auto tail = s_rep->finalize(TerminationReason::kEosToken, out_buf);
     ASSERT_TRUE(tail);
-    EXPECT_EQ(*tail, "\xEF\xBF\xBD");
+    EXPECT_EQ(std::string_view(out_buf.data(), *tail), "\xEF\xBF\xBD");
 
+    auto s_err = (*tok)->create_decode_stream();
     DecodeStreamOptions err_opts;
     err_opts.incomplete_tail_policy = InvalidUtf8Policy::kError;
-    auto s_err = (*tok)->create_decode_stream(err_opts);
-    ASSERT_TRUE(s_err->advance(0xF0));
-    auto etail = s_err->finalize(TerminationReason::kEosToken);
+    ASSERT_TRUE(s_err->reset(err_opts));
+    ASSERT_TRUE(s_err->advance(0xF0, out_buf));
+    auto etail = s_err->finalize(TerminationReason::kEosToken, out_buf);
     ASSERT_FALSE(etail.has_value());
     EXPECT_EQ(etail.error().code, ErrorCode::kMalformed);
   }
 
-  // 5. Out-of-range ID (>= defined_vocab_size) rejected; bounded output queue
-  // enforces max_buffered_output_bytes.
+  // 5. Out-of-range ID (>= defined_vocab_size) rejected; undersized caller
+  // output buffer rejected with kLimitExceeded.
   {
-    DecodeStreamOptions bounded;
-    bounded.max_buffered_output_bytes = 4;
-    auto stream = (*tok)->create_decode_stream(bounded);
-    auto bad_id = stream->advance(400);  // < model_vocab (512) but >= 270!
+    auto stream = (*tok)->create_decode_stream();
+    ASSERT_TRUE(stream->reset());
+    auto bad_id = stream->advance(400, out_buf);  // < 512 but >= 270!
     ASSERT_FALSE(bad_id.has_value());
     EXPECT_EQ(bad_id.error().code, ErrorCode::kInvalidArgument);
 
-    auto overflow = stream->advance(259);  // "Hello" (5 bytes > 4 byte cap)
+    std::array<char, 4> tiny_buf{};
+    auto overflow = stream->advance(259, tiny_buf);  // "Hello" (5B > 4B)
     ASSERT_FALSE(overflow.has_value());
     EXPECT_EQ(overflow.error().code, ErrorCode::kLimitExceeded);
   }
@@ -741,19 +801,20 @@ TEST(TokenizerMultiTurnTest,
   opts.add_generation_prompt = true;
   opts.enable_thinking = true;
 
-  auto make_msg = [](MessageRole role, std::string content,
-                     std::optional<std::string> reasoning = std::nullopt) {
+  auto make_msg = [](MessageRole role, std::string_view content,
+                     std::optional<std::string_view> reasoning = std::nullopt) {
     PromptMessage m;
     m.role = role;
-    m.content = std::move(content);
-    m.reasoning_content = std::move(reasoning);
+    m.content = content;
+    m.reasoning_content = reasoning;
     return m;
   };
   const std::vector<PromptMessage> turn1 = {
       make_msg(MessageRole::kSystem, "Hello"),
       make_msg(MessageRole::kUser, "a"),
   };
-  auto enc1 = (*tok)->encode_prompt(turn1, opts, scratch);
+  OwnedPromptBuf buf1;
+  auto enc1 = buf1.encode(**tok, turn1, opts, scratch);
   ASSERT_TRUE(enc1) << enc1.error().detail;
 
   const std::vector<PromptMessage> turn2 = {
@@ -762,11 +823,13 @@ TEST(TokenizerMultiTurnTest,
       make_msg(MessageRole::kAssistant, "b", "thought"),
       make_msg(MessageRole::kUser, "c"),
   };
-  auto inc2 = (*tok)->encode_prompt(turn2, opts, scratch, &*enc1);
+  OwnedPromptBuf buf_inc2;
+  auto inc2 = buf_inc2.encode(**tok, turn2, opts, scratch, &*enc1);
   ASSERT_TRUE(inc2) << inc2.error().detail;
-  auto fresh2 = (*tok)->encode_prompt(turn2, opts, scratch, nullptr);
+  OwnedPromptBuf buf_fresh2;
+  auto fresh2 = buf_fresh2.encode(**tok, turn2, opts, scratch, nullptr);
   ASSERT_TRUE(fresh2) << fresh2.error().detail;
-  EXPECT_EQ(inc2->token_ids, fresh2->token_ids);
+  EXPECT_TRUE(std::ranges::equal(inc2->token_ids, fresh2->token_ids));
   EXPECT_TRUE(inc2->reused_segments);
   EXPECT_EQ(inc2->reused_prefix_tokens, enc1->token_ids.size());
 
@@ -781,9 +844,9 @@ TEST(TokenizerMultiTurnTest,
       for (int i = 0; i < 10; ++i) {
         auto lease = pool.acquire();
         ASSERT_TRUE(lease.has_value());
-        auto ids = (*tok)->encode_ordinary("Hello 🫠", **lease);
+        auto ids = encode_ordinary_vec(**tok, "Hello 🫠", **lease);
         ASSERT_TRUE(ids.has_value());
-        auto dec = (*tok)->decode_all(*ids);
+        auto dec = decode_all_str(**tok, *ids);
         ASSERT_TRUE(dec.has_value());
         EXPECT_EQ(*dec, "Hello 🫠");
         ++ok_count;
@@ -1023,8 +1086,9 @@ TEST(TokenizerReviewContractsTest,
   PromptMessage msg;
   msg.role = MessageRole::kUser;
   msg.content = "\nHi<|im_end|>";
-  const std::vector<PromptMessage> msgs = {msg};
-  auto enc = (*tok)->encode_prompt(msgs, opts, scratch);
+  const std::array<PromptMessage, 1> msgs = {msg};
+  OwnedPromptBuf enc_buf;
+  auto enc = enc_buf.encode(**tok, msgs, opts, scratch);
   ASSERT_TRUE(enc) << enc.error().detail;
 
   // Header "\n" + leading content "\n" must merge into token 270 ("\n\n").
@@ -1067,13 +1131,15 @@ TEST(TokenizerReviewContractsTest,
   PromptMessage hello_msg;
   hello_msg.role = MessageRole::kUser;
   hello_msg.content = "Hello";
-  const std::vector<PromptMessage> msgs = {hello_msg};
-  auto base_enc = (*base_tok)->encode_prompt(msgs, {}, scratch);
-  auto alt_enc = (*alt_tok)->encode_prompt(msgs, {}, scratch);
+  const std::array<PromptMessage, 1> msgs = {hello_msg};
+  OwnedPromptBuf base_buf;
+  OwnedPromptBuf alt_buf;
+  auto base_enc = base_buf.encode(**base_tok, msgs, {}, scratch);
+  auto alt_enc = alt_buf.encode(**alt_tok, msgs, {}, scratch);
   ASSERT_TRUE(base_enc);
   ASSERT_TRUE(alt_enc);
-  EXPECT_NE(base_enc->token_ids, alt_enc->token_ids);
-  auto decoded = (*alt_tok)->decode_all(alt_enc->token_ids);
+  EXPECT_FALSE(std::ranges::equal(base_enc->token_ids, alt_enc->token_ids));
+  auto decoded = decode_all_str(**alt_tok, alt_enc->token_ids);
   ASSERT_TRUE(decoded);
   EXPECT_NE(decoded->find("Reply in JSON: "), std::string::npos);
 
@@ -1175,31 +1241,35 @@ TEST(TokenizerReviewContractsTest,
   ASSERT_TRUE(tok) << tok.error().detail;
 
   EncodingScratch scratch = (*tok)->create_scratch();
-  PromptOptions opts;
-  opts.tools = {ToolDefinition{
+  const std::array<ToolDefinition, 1> tools = {ToolDefinition{
       .name = "get_build",
       .description = "Get build status",
       .parameters_json =
           R"({"type":"object","properties":{"branch":{"type":"string","description":"Git branch"},"a_id":{"type":"integer"}},"required":["branch"]})",
       .raw_json = {}}};
+  PromptOptions opts;
+  opts.tools = tools;
 
   PromptMessage u_msg;
   u_msg.role = MessageRole::kUser;
   u_msg.content = "What is the build status?";
+  const std::array<ToolCall, 1> good_calls = {
+      ToolCall{.id = "c1",
+               .name = "get_build",
+               .arguments_json = R"({"z":"main","a":42})"}};
   PromptMessage a_msg;
   a_msg.role = MessageRole::kAssistant;
-  a_msg.tool_calls = {{.id = "c1",
-                       .name = "get_build",
-                       .arguments_json = R"({"z":"main","a":42})"}};
+  a_msg.tool_calls = good_calls;
   PromptMessage t_msg;
   t_msg.role = MessageRole::kTool;
   t_msg.content = "passed";
   t_msg.tool_call_id = "c1";
   t_msg.name = "get_build";
   const std::vector<PromptMessage> passed_msgs = {u_msg, a_msg, t_msg};
-  auto passed_enc = (*tok)->encode_prompt(passed_msgs, opts, scratch);
+  OwnedPromptBuf passed_buf;
+  auto passed_enc = passed_buf.encode(**tok, passed_msgs, opts, scratch);
   ASSERT_TRUE(passed_enc) << passed_enc.error().detail;
-  auto passed_text = (*tok)->decode_all(passed_enc->token_ids);
+  auto passed_text = decode_all_str(**tok, passed_enc->token_ids);
   ASSERT_TRUE(passed_text);
   // Tool declaration sorted keys & uppercased types.
   EXPECT_NE(passed_text->find(
@@ -1220,14 +1290,19 @@ TEST(TokenizerReviewContractsTest,
 
   auto failed_msgs = passed_msgs;
   failed_msgs[2].content = "failed";
-  auto failed_enc = (*tok)->encode_prompt(failed_msgs, opts, scratch);
+  OwnedPromptBuf failed_buf;
+  auto failed_enc = failed_buf.encode(**tok, failed_msgs, opts, scratch);
   ASSERT_TRUE(failed_enc) << failed_enc.error().detail;
-  EXPECT_NE(passed_enc->token_ids, failed_enc->token_ids);
+  EXPECT_FALSE(
+      std::ranges::equal(passed_enc->token_ids, failed_enc->token_ids));
 
   // Non-object tool arguments must be rejected explicitly.
+  const std::array<ToolCall, 1> bad_calls = {ToolCall{
+      .id = "c1", .name = "get_build", .arguments_json = R"("not-an-object")"}};
   auto bad_args_msgs = passed_msgs;
-  bad_args_msgs[1].tool_calls[0].arguments_json = R"("not-an-object")";
-  auto bad_args = (*tok)->encode_prompt(bad_args_msgs, opts, scratch);
+  bad_args_msgs[1].tool_calls = bad_calls;
+  OwnedPromptBuf bad_buf;
+  auto bad_args = bad_buf.encode(**tok, bad_args_msgs, opts, scratch);
   ASSERT_FALSE(bad_args.has_value());
   EXPECT_EQ(bad_args.error().code, ErrorCode::kInvalidArgument);
 
@@ -1239,7 +1314,7 @@ TEST(TokenizerReviewContractsTest,
   orphan_t.role = MessageRole::kTool;
   orphan_t.content = "orphan";
   const std::vector<PromptMessage> orphan_tool = {orphan_u, orphan_t};
-  auto orphan_res = (*tok)->encode_prompt(orphan_tool, opts, scratch);
+  auto orphan_res = bad_buf.encode(**tok, orphan_tool, opts, scratch);
   ASSERT_FALSE(orphan_res.has_value());
   EXPECT_EQ(orphan_res.error().code, ErrorCode::kInvalidArgument);
 }
@@ -1270,7 +1345,7 @@ TEST(TokenizerReviewContractsTest,
   for (int i = 0; i < 500; ++i) {
     code.append("Hello and after END\n");
   }
-  auto big_enc = (*tok)->encode_ordinary(code, scratch);
+  auto big_enc = encode_ordinary_vec(**tok, code, scratch);
   ASSERT_TRUE(big_enc) << big_enc.error().detail;
   scratch.clear();
   EXPECT_LE(scratch.allocated_bytes(),
@@ -1280,28 +1355,29 @@ TEST(TokenizerReviewContractsTest,
   const auto mixed = "🛠️ café\n" + code;
   EncodingScratch bounded(
       EncodingScratch::Config{.max_scratch_bytes = 16U << 10U});
-  auto unicode_ids = (*tok)->encode_ordinary(mixed, bounded);
+  auto unicode_ids = encode_ordinary_vec(**tok, mixed, bounded);
   ASSERT_TRUE(unicode_ids) << unicode_ids.error().detail;
-  EXPECT_EQ((*tok)->decode_all(*unicode_ids).value(), mixed);
+  EXPECT_EQ(decode_all_str(**tok, *unicode_ids).value(), mixed);
   EXPECT_LE(bounded.allocated_bytes(), bounded.max_scratch_bytes());
 
   // A tightly bounded scratch rejects oversized allocations with
   // kLimitExceeded and frees oversized buffers back within budget.
   EncodingScratch tight(EncodingScratch::Config{.max_input_bytes = 64U << 10U,
                                                 .max_scratch_bytes = 256});
-  auto over = (*tok)->encode_ordinary(code, tight);
+  auto over = encode_ordinary_vec(**tok, code, tight);
   ASSERT_FALSE(over.has_value());
   EXPECT_EQ(over.error().code, ErrorCode::kLimitExceeded);
   EXPECT_LE(tight.allocated_bytes(), tight.max_scratch_bytes());
 
   // 2. Incremental encode_prompt_append matches fresh full encode across
-  // normal appends and Qwen3 thinking-strip rewrites.
-  auto make_msg = [](MessageRole role, std::string content,
-                     std::optional<std::string> reasoning = std::nullopt) {
+  // normal appends and Qwen3 thinking-strip rewrites (including in-place
+  // buffer aliasing).
+  auto make_msg = [](MessageRole role, std::string_view content,
+                     std::optional<std::string_view> reasoning = std::nullopt) {
     PromptMessage m;
     m.role = role;
-    m.content = std::move(content);
-    m.reasoning_content = std::move(reasoning);
+    m.content = content;
+    m.reasoning_content = reasoning;
     return m;
   };
   PromptOptions opts;
@@ -1310,39 +1386,41 @@ TEST(TokenizerReviewContractsTest,
       make_msg(MessageRole::kSystem, "Be concise."),
       make_msg(MessageRole::kUser, "Hello"),
   };
-  auto enc1 = (*tok)->encode_prompt(history, opts, scratch);
+  OwnedPromptBuf inc_buf;
+  auto enc1 = inc_buf.encode(**tok, history, opts, scratch);
   ASSERT_TRUE(enc1);
 
-  // Append an assistant reply with reasoning + next user turn; prior reasoning
-  // must be stripped on the new turn and match fresh encode bit-for-bit.
+  // Append an assistant reply with reasoning + next user turn in-place; prior
+  // reasoning must be stripped on the new turn and match fresh encode.
   const std::vector<PromptMessage> turn2_append = {
       make_msg(MessageRole::kAssistant, "Hello", "internal thought"),
       make_msg(MessageRole::kUser, "and after")};
   auto inc2 =
-      (*tok)->encode_prompt_append(*enc1, history, turn2_append, opts, scratch);
+      inc_buf.append(**tok, *enc1, history, turn2_append, opts, scratch);
   ASSERT_TRUE(inc2) << inc2.error().detail;
   EXPECT_TRUE(inc2->reused_segments);
 
   std::vector<PromptMessage> full2 = history;
   full2.insert(full2.end(), turn2_append.begin(), turn2_append.end());
-  auto fresh2 = (*tok)->encode_prompt(full2, opts, scratch);
+  OwnedPromptBuf fresh2_buf;
+  auto fresh2 = fresh2_buf.encode(**tok, full2, opts, scratch);
   ASSERT_TRUE(fresh2);
-  EXPECT_EQ(inc2->token_ids, fresh2->token_ids);
+  EXPECT_TRUE(std::ranges::equal(inc2->token_ids, fresh2->token_ids));
 
-  // Third turn append reuses all earlier segments without revisiting turn 1.
+  // Third turn append reuses all earlier segments in place.
   const std::vector<PromptMessage> turn3_append = {
       make_msg(MessageRole::kAssistant, "END"),
       make_msg(MessageRole::kUser, "Hello")};
-  auto inc3 =
-      (*tok)->encode_prompt_append(*inc2, full2, turn3_append, opts, scratch);
+  auto inc3 = inc_buf.append(**tok, *inc2, full2, turn3_append, opts, scratch);
   ASSERT_TRUE(inc3) << inc3.error().detail;
   EXPECT_TRUE(inc3->reused_segments);
 
   std::vector<PromptMessage> full3 = full2;
   full3.insert(full3.end(), turn3_append.begin(), turn3_append.end());
-  auto fresh3 = (*tok)->encode_prompt(full3, opts, scratch);
+  OwnedPromptBuf fresh3_buf;
+  auto fresh3 = fresh3_buf.encode(**tok, full3, opts, scratch);
   ASSERT_TRUE(fresh3);
-  EXPECT_EQ(inc3->token_ids, fresh3->token_ids);
+  EXPECT_TRUE(std::ranges::equal(inc3->token_ids, fresh3->token_ids));
 }
 
 TEST(TokenizerReviewContractsTest,
@@ -1422,20 +1500,252 @@ TEST(TokenizerReviewContractsTest,
   PromptMessage hello_msg;
   hello_msg.role = MessageRole::kUser;
   hello_msg.content = "Hello";
-  const std::vector<PromptMessage> msgs = {hello_msg};
-  auto p_enc = (*primary)->encode_prompt(msgs, {}, scratch);
+  const std::array<PromptMessage, 1> msgs = {hello_msg};
+  OwnedPromptBuf p_buf;
+  auto p_enc = p_buf.encode(**primary, msgs, {}, scratch);
   ASSERT_TRUE(p_enc) << p_enc.error().detail;
-  auto p_text = (*primary)->decode_all(p_enc->token_ids);
+  auto p_text = decode_all_str(**primary, p_enc->token_ids);
   ASSERT_TRUE(p_text);
   EXPECT_NE(p_text->find("Reasoning effort is set to high."),
             std::string::npos);
 
-  auto c_enc = (*compat)->encode_prompt(msgs, {}, scratch);
+  OwnedPromptBuf c_buf;
+  auto c_enc = c_buf.encode(**compat, msgs, {}, scratch);
   ASSERT_TRUE(c_enc) << c_enc.error().detail;
-  auto c_text = (*compat)->decode_all(c_enc->token_ids);
+  auto c_text = decode_all_str(**compat, c_enc->token_ids);
   ASSERT_TRUE(c_text);
   EXPECT_NE(c_text->find("Reasoning effort is set to high."),
             std::string::npos);
+}
+
+TEST(TokenizerReviewContractsTest,
+     CanonicalAllocationFreeEncodeDecodeAndStreamBounds) {
+  testing::TempDir dir;
+  auto store = ModelStore::open({.model_directory = dir.path(), .limits = {}});
+  ASSERT_TRUE(store);
+  auto handle = publish_assets(
+      *store, "alloc-free-canonical",
+      {{"tokenizer.json", FileRole::kTokenizer, make_qwen3_tokenizer_json()},
+       {"tokenizer_config.json", FileRole::kTokenizer,
+        make_qwen3_tokenizer_config()}});
+  const ResolvedModel model = make_resolved_from_handle(
+      handle, "qwen3", TokenizerSpec::Source::kTokenizerJson, 280, {0, 1}, {},
+      std::nullopt, 265, {267, 265}, 1, "tokenizer_config.json:chat_template");
+  auto tok_res = PreparedTokenizer::load(*store, model);
+  ASSERT_TRUE(tok_res) << tok_res.error().detail;
+  const auto& tok = *tok_res;
+
+  // 1. encode_ordinary / encode_with_specials / decode_all round-trip cleanly,
+  // reject undersized caller spans, and bound scratch exhaustion without
+  // corrupting subsequent encodes.
+  EncodingScratch scratch = tok->create_scratch();
+  const std::string sample = "Hello <|im_start|> world! 🚀 €";
+
+  std::vector<std::uint32_t> ord_buf(64, 0);
+  auto n_ord = tok->encode_ordinary(sample, scratch, ord_buf);
+  ASSERT_TRUE(n_ord) << n_ord.error().detail;
+  const auto ord_span = std::span(ord_buf).first(*n_ord);
+  // Anti-injection: literal "<|im_start|>" must not become special token 266.
+  EXPECT_EQ(std::count(ord_span.begin(), ord_span.end(), 266U), 0);
+  EXPECT_EQ(decode_all_str(*tok, ord_span).value(), sample);
+
+  std::vector<std::uint32_t> spec_buf(64, 0);
+  auto n_spec = tok->encode_with_specials(sample, scratch, spec_buf);
+  ASSERT_TRUE(n_spec) << n_spec.error().detail;
+  const auto spec_span = std::span(spec_buf).first(*n_spec);
+  EXPECT_EQ(std::count(spec_span.begin(), spec_span.end(), 266U), 1);
+  EXPECT_EQ(decode_all_str(*tok, spec_span).value(), sample);
+
+  // Undersized decode_all output span fails cleanly with kLimitExceeded.
+  std::array<char, 4> tiny_text{};
+  auto dec_over = tok->decode_all(ord_span, tiny_text);
+  ASSERT_FALSE(dec_over.has_value());
+  EXPECT_EQ(dec_over.error().code, ErrorCode::kLimitExceeded);
+
+  EXPECT_EQ(scratch.backing_bytes(),
+            scratch_arena_backing_bytes(scratch.max_scratch_bytes()));
+  EXPECT_GT(scratch.backing_bytes(), scratch.max_scratch_bytes());
+#ifdef METALLM_DIAGNOSTICS
+  EXPECT_GT(scratch.peak_allocated_bytes(), 0U);
+  EXPECT_LE(scratch.peak_allocated_bytes(), scratch.max_scratch_bytes());
+#else
+  EXPECT_EQ(scratch.peak_allocated_bytes(), 0U);
+#endif
+
+  // Undersized encode output span fails cleanly with kLimitExceeded.
+  std::vector<std::uint32_t> tiny(1, 0);
+  auto overflow = tok->encode_ordinary(sample, scratch, tiny);
+  ASSERT_FALSE(overflow.has_value());
+  EXPECT_EQ(overflow.error().code, ErrorCode::kLimitExceeded);
+
+  // Exhausting a tight contiguous scratch fails cleanly and leaves scratch
+  // usable for smaller inputs.
+  EncodingScratch tight(EncodingScratch::Config{.max_input_bytes = 64U << 10U,
+                                                .max_scratch_bytes = 256});
+  auto fail_big = tok->encode_ordinary(std::string(512, 'a'), tight, ord_buf);
+  ASSERT_FALSE(fail_big.has_value());
+  EXPECT_EQ(fail_big.error().code, ErrorCode::kLimitExceeded);
+  tight.clear();
+  auto ok_small = tok->encode_ordinary("hi", tight, ord_buf);
+  ASSERT_TRUE(ok_small) << ok_small.error().detail;
+  EXPECT_GT(*ok_small, 0U);
+
+  // 2. DecodeStream reset + advance + finalize handles UTF-8 splits, stop
+  // strings, and preallocated stop bounds.
+  auto stream = tok->create_decode_stream(
+      DecodeStreamConfig{.max_stop_strings = 4, .max_stop_string_bytes = 32});
+  ASSERT_NE(stream, nullptr);
+  const std::array<std::string_view, 1> stops{"<STOP>"};
+  ASSERT_TRUE(stream->reset(DecodeStreamOptions{
+      .skip_special_tokens = true,
+      .stop_strings = stops,
+      .incomplete_tail_policy = InvalidUtf8Policy::kReplace}));
+
+  const std::string payload = "hi € 🚀 <STX> ok <STOP> trailing";
+  auto payload_ids = encode_ordinary_vec(*tok, payload, scratch);
+  ASSERT_TRUE(payload_ids);
+  std::array<char, 256> step_buf{};
+  std::string decoded;
+  bool stopped_by_text = false;
+  std::string matched_stop;
+  for (const std::uint32_t id : *payload_ids) {
+    auto step = stream->advance(id, step_buf);
+    ASSERT_TRUE(step) << step.error().detail;
+    decoded.append(step->emitted_text);
+    if (step->stopped_by_text) {
+      stopped_by_text = true;
+      matched_stop = std::string(step->matched_stop_string);
+      break;
+    }
+  }
+  auto tail = stream->finalize(TerminationReason::kStopString, step_buf);
+  ASSERT_TRUE(tail);
+  decoded.append(step_buf.data(), *tail);
+  EXPECT_TRUE(stopped_by_text);
+  EXPECT_EQ(matched_stop, "<STOP>");
+  EXPECT_EQ(decoded, "hi € 🚀 <STX> ok ");
+
+  // Resetting with a stop string exceeding preallocated byte bound fails.
+  const std::string too_long(64, 'x');
+  const std::array<std::string_view, 1> bad_stops{too_long};
+  auto bad_reset =
+      stream->reset(DecodeStreamOptions{.stop_strings = bad_stops});
+  ASSERT_FALSE(bad_reset.has_value());
+  EXPECT_EQ(bad_reset.error().code, ErrorCode::kLimitExceeded);
+}
+
+TEST(DecodeStreamTest,
+     CapacityRefusalsPreserveStateForRetryOnAdvanceFinalizeAndSplitUtf8) {
+  const testing::TempDir dir;
+  auto store = ModelStore::open({.model_directory = dir.path(), .limits = {}});
+  ASSERT_TRUE(store);
+
+  auto handle = publish_assets(*store, "qwen3-decode-retry",
+                               {{.path = "tokenizer.json",
+                                 .role = FileRole::kTokenizer,
+                                 .content = make_qwen3_tokenizer_json()},
+                                {.path = "tokenizer_config.json",
+                                 .role = FileRole::kTokenizer,
+                                 .content = make_qwen3_tokenizer_config()}});
+  const ResolvedModel model = make_resolved_from_handle(
+      handle, "qwen3", TokenizerSpec::Source::kTokenizerJson, 512, {0, 1}, {},
+      std::nullopt, 265, {267, 265}, 1, "tokenizer_config.json:chat_template");
+  auto tok = PreparedTokenizer::load(*store, model);
+  ASSERT_TRUE(tok) << tok.error().detail;
+
+  std::array<char, 2> tiny2{};
+  std::array<char, 3> small3{};
+  std::array<char, 64> big{};
+
+  // 1. Single multi-char token ("Hello", id 259) refused on 3-byte destination
+  // must emit "Hello" once (not "HelloHello") when retried with room.
+  {
+    auto stream = (*tok)->create_decode_stream();
+    ASSERT_TRUE(stream->reset());
+    auto first = stream->advance(259, small3);
+    ASSERT_FALSE(first.has_value());
+    EXPECT_EQ(first.error().code, ErrorCode::kLimitExceeded);
+
+    auto retry = stream->advance(259, big);
+    ASSERT_TRUE(retry) << retry.error().detail;
+    EXPECT_EQ(retry->emitted_text, "Hello");
+
+    auto tail = stream->finalize(TerminationReason::kEosToken, big);
+    ASSERT_TRUE(tail);
+    EXPECT_EQ(*tail, 0U);
+    EXPECT_TRUE(stream->finalized());
+  }
+
+  // 2. Held stop-string prefix ("Hello" held for stop "Hello!") at finalize:
+  // kLimitExceeded leaves finalized() false and held text intact for retry.
+  {
+    const std::array<std::string_view, 1> stops{"Hello!"};
+    auto stream = (*tok)->create_decode_stream();
+    ASSERT_TRUE(stream->reset(DecodeStreamOptions{.stop_strings = stops}));
+
+    auto held = stream->advance(259, big);
+    ASSERT_TRUE(held) << held.error().detail;
+    EXPECT_TRUE(held->emitted_text.empty());
+    EXPECT_FALSE(held->stopped_by_text);
+
+    auto fail_fin = stream->finalize(TerminationReason::kEosToken, small3);
+    ASSERT_FALSE(fail_fin.has_value());
+    EXPECT_EQ(fail_fin.error().code, ErrorCode::kLimitExceeded);
+    EXPECT_FALSE(stream->finalized());
+
+    auto ok_fin = stream->finalize(TerminationReason::kEosToken, big);
+    ASSERT_TRUE(ok_fin) << ok_fin.error().detail;
+    EXPECT_EQ(*ok_fin, 5U);
+    EXPECT_EQ(std::string_view(big.data(), *ok_fin), "Hello");
+    EXPECT_TRUE(stream->finalized());
+  }
+
+  // 3. Split 4-byte UTF-8 emoji 🫠 (F0 9F AB A0): refusing the completing 4th
+  // byte into a 2-byte buffer preserves the 3 pending raw bytes so retrying the
+  // 4th byte with room emits the exact 4-byte emoji once.
+  {
+    auto stream = (*tok)->create_decode_stream();
+    ASSERT_TRUE(stream->reset());
+    const std::array<std::uint32_t, 4> emoji = {0xF0, 0x9F, 0xAB, 0xA0};
+    for (std::size_t i = 0; i < 3; ++i) {
+      auto step = stream->advance(emoji[i], big);
+      ASSERT_TRUE(step) << step.error().detail;
+      EXPECT_TRUE(step->emitted_text.empty());
+    }
+
+    auto fail_last = stream->advance(emoji[3], tiny2);
+    ASSERT_FALSE(fail_last.has_value());
+    EXPECT_EQ(fail_last.error().code, ErrorCode::kLimitExceeded);
+
+    auto ok_last = stream->advance(emoji[3], big);
+    ASSERT_TRUE(ok_last) << ok_last.error().detail;
+    EXPECT_EQ(ok_last->emitted_text, "🫠");
+
+    auto tail = stream->finalize(TerminationReason::kEosToken, big);
+    ASSERT_TRUE(tail);
+    EXPECT_EQ(*tail, 0U);
+  }
+
+  // 4. Incomplete trailing UTF-8 at finalize under kReplace: kLimitExceeded on
+  // 2-byte buffer leaves pending raw bytes and finalized() false so retry emits
+  // U+FFFD once.
+  {
+    auto stream = (*tok)->create_decode_stream();
+    ASSERT_TRUE(stream->reset());
+    ASSERT_TRUE(stream->advance(0xF0, big));
+    ASSERT_TRUE(stream->advance(0x9F, big));
+
+    auto fail_fin = stream->finalize(TerminationReason::kEosToken, tiny2);
+    ASSERT_FALSE(fail_fin.has_value());
+    EXPECT_EQ(fail_fin.error().code, ErrorCode::kLimitExceeded);
+    EXPECT_FALSE(stream->finalized());
+
+    auto ok_fin = stream->finalize(TerminationReason::kEosToken, big);
+    ASSERT_TRUE(ok_fin) << ok_fin.error().detail;
+    EXPECT_EQ(*ok_fin, 3U);
+    EXPECT_EQ(std::string_view(big.data(), *ok_fin), "\xEF\xBF\xBD");
+    EXPECT_TRUE(stream->finalized());
+  }
 }
 
 }  // namespace

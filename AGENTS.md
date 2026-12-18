@@ -29,8 +29,10 @@ reading the application's setup instructions. Claude and Gemini import this file
   short; use diagrams and tables where they clarify the system. Plans and working
   notes belong in ignored `research-raw/`; git history records changes.
 - Do not commit, push, merge, or publish without the user's instruction.
-- Before pushing, complete the GPU and external-oracle checks locally. CI runs
-  unit tests only; follow [testing](agents/testing.md) for the push requirements.
+- Follow the [three verification levels](agents/testing.md#verification-levels).
+  Run affected contracts while editing, check the assignment once at completion,
+  and include local GPU and external-oracle checks before pushing. CI runs unit
+  tests only.
 
 ## Recurring mistakes
 

@@ -14,11 +14,11 @@ request supplies its complete input and uses the same scheduler for one turn.
 
 | Operation | Result and responsibility |
 | --- | --- |
-| `open_session(model, options)` | Return an idle `Session` bound to the prepared model, prompt options and sharing scope. |
-| `Session.submit(messages, generation)` | Stage new messages against the last completed turn. Return a request handle with an output stream and one terminal result. |
-| `Request.cancel()` | Stop scheduling the turn and discard its staged changes. The session remains usable. |
-| `Session.close()` | Reject new turns, cancel outstanding work and release the session's history and cache references. |
-| `generate(model, input, generation)` | Run a stateless request and return the same stream and terminal result. |
+| `open_session(options)` | Return an idle `Session` bound to the prepared model, copied prompt options and sharing scope. |
+| `Session.submit(message, generation)` | Stage new message against the last completed turn and reserve commit capacity. Return a move-only `GenerationRequest` lease providing bounded `next_output(span)` streaming and one terminal `GenerationResult`. |
+| `GenerationRequest.cancel()` | Stop scheduling the turn and discard its staged changes and unread output. The session remains usable. |
+| `Session.close()` | Reject new turns, cancel outstanding work and drop idle cache handle references. |
+| `generate(messages, prompt_options, generation)` | Run a stateless request and return the same move-only `GenerationRequest` lease. |
 
 Each session accepts one outstanding turn, including time in the queue.
 Overlapping submissions return a busy result. Different sessions can run
@@ -77,13 +77,17 @@ keeps its resources alive through completion.
 | Sequence cache, runtime | KV pages, sliding windows, recurrent checkpoints, indexer and auxiliary state. | Active use or budgeted idle retention |
 
 Model configuration sizes the [host pools](memory-management.md#steady-state-storage)
-for the installed Mac. Turn submission borrows a request record and bounded
-storage for prompt IDs, output IDs, response bytes and resume lookup.
-Admission reserves capacity for the committed exchange. The scheduler
-assigns a prepared worker and decoder slot. A slow reader applies
-backpressure to its own byte ring. Unread output keeps that ring alive
-independently of the worker. Commit transfers the exchange into reserved
-session storage. Cancellation returns provisional storage after its last use.
+for the installed Mac. Turn submission borrows a move-only `GenerationRequest`
+slot lease with bounded storage for prompt IDs, output IDs, response bytes and
+resume lookup. Admission reserves commit capacity for the exchange before
+execution begins. The scheduler assigns a prepared worker and preallocated
+decoder slot. A slow reader applies backpressure to its own byte ring.
+Retaining a completed `GenerationRequest` keeps its `GenerationResult` views
+and unread ring bytes alive independently of the worker until the lease is
+destroyed. Commit transfers the exchange into append-only, immutable reserved
+session storage whose views remain valid across subsequent turns for the
+lifetime of the `Session`. Cancellation returns provisional storage after its
+last use.
 
 Generated IDs and visible text are distinct. A stop marker may be hidden and
 the last sampled ID may still await its forward pass. The runtime advances the

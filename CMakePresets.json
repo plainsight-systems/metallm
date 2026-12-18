@@ -35,6 +35,15 @@
       }
     },
     {
+      "name": "diagnostic",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "METALLM_DIAGNOSTICS": "ON",
+        "METALLM_APPS": "OFF"
+      }
+    },
+    {
       "name": "sanitize",
       "inherits": "base",
       "cacheVariables": {
@@ -64,6 +73,10 @@
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "diagnostic",
+      "configurePreset": "diagnostic"
     },
     {
       "name": "sanitize",

@@ -1,6 +1,7 @@
 #ifndef METALLM_TOKENIZER_TOKENIZER_HPP_
 #define METALLM_TOKENIZER_TOKENIZER_HPP_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -10,7 +11,6 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "metallm/core/error.hpp"
 #include "metallm/models/adapter.hpp"
@@ -23,6 +23,7 @@ struct PromptAppend;
 
 // ---------------------------------------------------------------------------
 // Compilation, identity, readiness and resource requirements.
+// (Initialization / configuration boundary.)
 
 // Selects which tokenizer asset set declared on models::TokenizerSpec to
 // compile or load. Selecting kCompatibility requires compat_file_indices to be
@@ -115,11 +116,18 @@ Result<CompiledTokenizerAsset> compile_tokenizer(
 // ---------------------------------------------------------------------------
 // Bounded encoding scratch and concurrency pool.
 
+// Returns the actual contiguous backing buffer size (including arena allocator
+// metadata headroom and alignment) allocated for one EncodingScratch with
+// `logical_scratch_bytes` logical limit. Used by both ScratchBudget and host
+// storage accounting so estimates match actual allocations.
+std::size_t scratch_arena_backing_bytes(
+    std::size_t logical_scratch_bytes) noexcept;
+
 // Reusable mutable scratch buffers for one encoding call. Not thread-safe;
 // each concurrent encode holds its own instance (typically via
-// EncodingScratchPool). Capacity is bounded: inputs exceeding
-// `max_input_bytes` or scratch allocations exceeding `max_scratch_bytes`
-// return ErrorCode::kLimitExceeded rather than growing without bound.
+// EncodingScratchPool). Backing storage is allocated once at construction.
+// Inputs exceeding `max_input_bytes` or scratch usage exceeding
+// `max_scratch_bytes` return ErrorCode::kLimitExceeded without heap fallback.
 class EncodingScratch {
  public:
   static constexpr std::size_t kDefaultMaxInputBytes = 4U << 20U;    // 4 MiB.
@@ -140,7 +148,11 @@ class EncodingScratch {
 
   std::size_t max_input_bytes() const;
   std::size_t max_scratch_bytes() const;
+  std::size_t backing_bytes() const;
   std::uint64_t allocated_bytes() const;
+  // Diagnostic high-water mark; populated only when METALLM_DIAGNOSTICS is
+  // enabled (0 with zero tracking overhead in Release builds).
+  std::uint64_t peak_allocated_bytes() const;
   void clear() noexcept;
 
   struct State;
@@ -188,6 +200,10 @@ class EncodingScratchPool {
 
   std::size_t max_concurrent() const;
   std::size_t available() const;
+  // Diagnostic high-water marks; populated only when METALLM_DIAGNOSTICS is
+  // enabled (0 with zero tracking overhead in Release builds).
+  std::size_t peak_in_use() const;
+  std::uint64_t peak_scratch_bytes() const;
 
   // Blocks until a scratch slot is available or `stop` is requested.
   Result<Lease> acquire(const std::stop_token& stop = {}) const;
@@ -199,7 +215,7 @@ class EncodingScratchPool {
 };
 
 // ---------------------------------------------------------------------------
-// Prompt messages, tool definitions and multi-turn encoded segments.
+// Non-owning prompt messages, tool definitions and encoded prompt views.
 
 enum class MessageRole : std::uint8_t {
   kSystem,
@@ -209,34 +225,51 @@ enum class MessageRole : std::uint8_t {
   kTool,
 };
 
+// Non-owning tool schema descriptor. Referenced character data must remain
+// valid for the duration of the formatting/submission call (or until
+// `InferenceEngine::open_session()` returns).
 struct ToolDefinition {
-  std::string name;
-  std::string description;
+  std::string_view name;
+  std::string_view description;
   // JSON object string describing tool parameters schema (may be empty).
-  std::string parameters_json;
+  std::string_view parameters_json;
   // Optional complete JSON tool object; when non-empty, used verbatim for
   // schemas that carry custom fields beyond name/description/parameters.
-  std::string raw_json;
+  std::string_view raw_json;
   friend bool operator==(const ToolDefinition&,
                          const ToolDefinition&) = default;
 };
 
+// Non-owning assistant tool invocation descriptor.
 struct ToolCall {
-  std::string id;
-  std::string name;
+  std::string_view id;
+  std::string_view name;
   // JSON object string for arguments (or empty for no arguments).
-  std::string arguments_json;
+  std::string_view arguments_json;
   friend bool operator==(const ToolCall&, const ToolCall&) = default;
 };
 
+// Non-owning conversation message. When passed to `encode_prompt()`,
+// `Session::submit()`, `InferenceEngine::generate()`, or `open_session()`,
+// referenced bytes and `tool_calls` spans must stay valid until that call
+// returns. When returned by `Session::messages()`, views reference immutable
+// committed storage inside the Session and remain valid for the Session's
+// lifetime.
 struct PromptMessage {
   MessageRole role = MessageRole::kUser;
-  std::string content;
-  std::optional<std::string> reasoning_content;
-  std::vector<ToolCall> tool_calls;
-  std::optional<std::string> tool_call_id;
-  std::optional<std::string> name;
-  friend bool operator==(const PromptMessage&, const PromptMessage&) = default;
+  std::string_view content;
+  std::optional<std::string_view> reasoning_content;
+  std::span<const ToolCall> tool_calls;
+  std::optional<std::string_view> tool_call_id;
+  std::optional<std::string_view> name;
+
+  friend bool operator==(const PromptMessage& a,
+                         const PromptMessage& b) noexcept {
+    return a.role == b.role && a.content == b.content &&
+           a.reasoning_content == b.reasoning_content &&
+           a.tool_call_id == b.tool_call_id && a.name == b.name &&
+           std::ranges::equal(a.tool_calls, b.tool_calls);
+  }
 };
 
 enum class ReasoningEffort : std::uint8_t {
@@ -247,6 +280,8 @@ enum class ReasoningEffort : std::uint8_t {
   kXHigh,
 };
 
+// Non-owning prompt formatting options. `tools` must remain valid for the
+// duration of the call (copied into session storage during `open_session()`).
 struct PromptOptions {
   bool add_generation_prompt = true;
   // Optional explicit thinking toggle. Absent uses the model template's
@@ -255,8 +290,16 @@ struct PromptOptions {
   ReasoningEffort reasoning_effort = ReasoningEffort::kDefault;
   // Optional explicit preservation of prior assistant reasoning turns.
   std::optional<bool> preserve_thinking;
-  std::vector<ToolDefinition> tools;
-  friend bool operator==(const PromptOptions&, const PromptOptions&) = default;
+  std::span<const ToolDefinition> tools;
+
+  friend bool operator==(const PromptOptions& a,
+                         const PromptOptions& b) noexcept {
+    return a.add_generation_prompt == b.add_generation_prompt &&
+           a.enable_thinking == b.enable_thinking &&
+           a.reasoning_effort == b.reasoning_effort &&
+           a.preserve_thinking == b.preserve_thinking &&
+           std::ranges::equal(a.tools, b.tools);
+  }
 };
 
 // One contiguous token segment emitted by prompt formatting. Segments record
@@ -274,16 +317,18 @@ struct PromptSegment {
   friend bool operator==(const PromptSegment&, const PromptSegment&) = default;
 };
 
-// Exact encoded prompt token sequence plus reusable segment boundaries.
+// Non-owning view over caller-supplied token and segment buffers populated by
+// `PreparedTokenizer::encode_prompt()` or `encode_prompt_append()`.
+// `token_ids` and `segments` view prefixes of the caller's output spans and
+// remain valid while those caller buffers remain alive and unmodified.
 struct EncodedPrompt {
-  std::vector<std::uint32_t> token_ids;
-  std::vector<PromptSegment> segments;
-  // Exact common token prefix length shared with the previous EncodedPrompt
-  // passed to encode_prompt() (0 when encoded fresh).
+  std::span<const std::uint32_t> token_ids;
+  std::span<const PromptSegment> segments;
+  // Exact common token prefix length shared with the prior prompt passed to
+  // encode_prompt() / encode_prompt_append() (0 when encoded fresh).
   std::size_t reused_prefix_tokens = 0;
   // True when at least one prefix segment was reused without re-encoding.
   bool reused_segments = false;
-  friend bool operator==(const EncodedPrompt&, const EncodedPrompt&) = default;
 };
 
 // ---------------------------------------------------------------------------
@@ -302,26 +347,37 @@ enum class TerminationReason : std::uint8_t {
   kError,
 };
 
+// Preallocation limits for `PreparedTokenizer::create_decode_stream()`.
+struct DecodeStreamConfig {
+  std::size_t max_stop_strings = 16;
+  std::size_t max_stop_string_bytes = 256;
+};
+
+// Non-owning per-request decode options passed to `DecodeStream::reset()`.
 struct DecodeStreamOptions {
   bool skip_special_tokens = false;
-  std::vector<std::string> stop_strings;
-  // Upper bound on buffered pending output bytes inside the stream.
-  std::size_t max_buffered_output_bytes = 64U << 10U;
+  std::span<const std::string_view> stop_strings;
   InvalidUtf8Policy incomplete_tail_policy = InvalidUtf8Policy::kReplace;
 };
 
+// Non-owning result of `DecodeStream::advance()`.
+//  - `emitted_text` views the valid UTF-8 prefix written into the caller's
+//    `out_buf` and remains valid while `out_buf` is unchanged.
+//  - `matched_stop_string` views the stream's preallocated stop-string storage
+//    and remains valid until the next `reset()` or stream destruction.
 struct DecodeStep {
-  // Newly committed valid UTF-8 safe to emit immediately (no incomplete UTF-8
-  // tail and no held stop-string prefix). Also appended to the stream's bounded
-  // output queue if caller drains separately; `advance()` returns the delta.
-  std::string emitted_text;
+  std::string_view emitted_text;
   bool stopped_by_text = false;
-  std::optional<std::string> matched_stop_string;
+  std::optional<std::size_t> matched_stop_index;
+  std::string_view matched_stop_string;
 };
 
-// Per-request contextual incremental decoder. Holds only the active request's
-// pending UTF-8 bytes, stop-string prefix holdback and bounded output queue;
-// never shared across requests and never re-decodes full history.
+// Preallocated, reusable per-request incremental decoder. Holds only the active
+// request's pending UTF-8 bytes and stop-string holdback in fixed-capacity
+// buffers allocated once in `PreparedTokenizer::create_decode_stream()`.
+// `reset()`, `advance()`, and `finalize()` perform zero heap allocations;
+// exceeding configured bounds or caller output capacity returns
+// ErrorCode::kLimitExceeded without heap fallback.
 class DecodeStream {
  public:
   DecodeStream(DecodeStream&&) noexcept;
@@ -330,20 +386,32 @@ class DecodeStream {
   DecodeStream& operator=(const DecodeStream&) = delete;
   ~DecodeStream();
 
-  // Feeds one generated token ID. Rejects out-of-range IDs (>=
-  // defined_vocab_size) or calls after finalize() with kInvalidArgument.
-  // Returns kLimitExceeded if the bounded internal output queue would overflow.
-  Result<DecodeStep> advance(std::uint32_t token_id);
+  // Resets stream state in place for a new request without heap allocation
+  // within configured stop-string bounds. Returns ErrorCode::kLimitExceeded if
+  // `options.stop_strings` exceeds configured count or byte limits.
+  Result<void> reset(DecodeStreamOptions options = {});
 
-  // Ends the stream. On kEosToken, kStopString or kTokenLimit, flushes held
-  // non-matching stop prefixes and resolves any incomplete trailing UTF-8 bytes
-  // according to `incomplete_tail_policy`. On kCancelled or kError, discards
-  // held tail bytes and returns an empty string.
-  Result<std::string> finalize(TerminationReason reason);
+  // Decodes one generated token ID, writing newly committed valid UTF-8
+  // directly into caller-supplied `out_buf`. Rejects out-of-range IDs
+  // (>= defined_vocab_size) or calls after finalize() with kInvalidArgument.
+  // Returns kLimitExceeded (without heap allocation) if `out_buf` is too small
+  // for the emitted delta; on kLimitExceeded, stream state (pending UTF-8
+  // bytes, stop-string holdback, leading-space state, and stop status) is
+  // preserved unchanged so retrying the same `token_id` with a larger `out_buf`
+  // yields the exact result of one successful call.
+  Result<DecodeStep> advance(std::uint32_t token_id, std::span<char> out_buf);
 
-  // Drains buffered emitted bytes from the bounded output queue.
-  std::string drain_output();
-  std::size_t buffered_output_bytes() const;
+  // Ends the stream, writing flushed valid UTF-8 directly into `out_buf` and
+  // returning the byte count written. On kEosToken, kStopString, or
+  // kTokenLimit, flushes held non-matching stop prefixes and resolves any
+  // incomplete trailing UTF-8 bytes according to `incomplete_tail_policy`.
+  // On kCancelled or kError, discards held tail bytes and returns 0.
+  // Returns kLimitExceeded (without heap allocation) if `out_buf` is too small
+  // for the flushed tail, leaving `finalized()` false and all held bytes
+  // preserved so finalize() can be retried with a larger `out_buf`.
+  Result<std::size_t> finalize(TerminationReason reason,
+                               std::span<char> out_buf);
+
   bool finalized() const;
 
   struct State;
@@ -388,53 +456,77 @@ class PreparedTokenizer
   std::span<const std::uint32_t> eos_tokens() const;
   bool is_special_token(std::uint32_t id) const;
   std::optional<std::uint32_t> token_id(std::string_view token) const;
+  // Upper bound on valid UTF-8 bytes a single decoded token can emit (including
+  // U+FFFD replacement when a byte-fallback token decodes an incomplete byte).
+  // Used by session admission to reserve worst-case commit text capacity.
+  std::size_t max_decoded_bytes_per_token(
+      bool skip_special_tokens = true) const noexcept;
 
   // Encodes ordinary text without matching special/control token strings
-  // (anti-injection). Optionally prepends `bos_token()` when `add_bos` is true
-  // and a BOS token is configured.
-  Result<std::vector<std::uint32_t>> encode_ordinary(
-      std::string_view text, EncodingScratch& scratch,
-      bool add_bos = false) const;
+  // (anti-injection) into caller-supplied `out_ids`. Optionally prepends
+  // `bos_token()` when `add_bos` is true and a BOS token is configured.
+  // Returns the token count written, or ErrorCode::kLimitExceeded if `out_ids`
+  // or `scratch` capacity is exceeded. Performs zero metallm heap allocations.
+  Result<std::size_t> encode_ordinary(std::string_view text,
+                                      EncodingScratch& scratch,
+                                      std::span<std::uint32_t> out_ids,
+                                      bool add_bos = false) const;
 
-  // Encodes text while recognizing registered special/control token strings.
-  Result<std::vector<std::uint32_t>> encode_with_specials(
-      std::string_view text, EncodingScratch& scratch,
-      bool add_bos = false) const;
+  // Encodes text while recognizing registered special/control token strings
+  // into caller-supplied `out_ids`. Returns the token count written, or
+  // ErrorCode::kLimitExceeded if `out_ids` or `scratch` capacity is exceeded.
+  // Performs zero metallm heap allocations.
+  Result<std::size_t> encode_with_specials(std::string_view text,
+                                           EncodingScratch& scratch,
+                                           std::span<std::uint32_t> out_ids,
+                                           bool add_bos = false) const;
 
-  // Formats and encodes a conversation into exact model token IDs and reusable
-  // PromptSegments. When `previous`, `previous_messages` and `previous_options`
-  // are supplied, unchanged segments with matching formatting dependencies are
-  // reused without re-encoding, and `reused_prefix_tokens` reports the exact
-  // common token prefix with `previous->token_ids`. The resulting token IDs are
-  // guaranteed to match a fresh full encode identically.
+  // Formats and encodes a conversation into caller-supplied `out_tokens` and
+  // optional `out_segments`, returning non-owning spans into those buffers.
+  // When `out_segments` is empty, segment metadata is omitted; when non-empty,
+  // returns ErrorCode::kLimitExceeded if insufficient for the emitted segments.
+  // When `previous` is supplied, unchanged prefix segments with matching
+  // formatting dependencies are reused without re-encoding, and
+  // `reused_prefix_tokens` reports the exact common token prefix with
+  // `previous->token_ids`. Performs zero metallm heap allocations.
   Result<EncodedPrompt> encode_prompt(
       std::span<const PromptMessage> messages, const PromptOptions& options,
-      EncodingScratch& scratch, const EncodedPrompt* previous = nullptr,
+      EncodingScratch& scratch, std::span<std::uint32_t> out_tokens,
+      std::span<PromptSegment> out_segments = {},
+      const EncodedPrompt* previous = nullptr,
       std::span<const PromptMessage> previous_messages = {},
       const PromptOptions* previous_options = nullptr) const;
 
-  // Incrementally formats and encodes `appended_messages` onto an immutable
-  // prior prompt `previous` covering `committed_messages` under the same
-  // `options`. Reuses unaffected prefix segments directly without reading,
-  // formatting or hashing their message text, revisiting only the suffix
-  // affected by template dependencies. Produces token IDs identical to a fresh
-  // encode_prompt() over `committed_messages` followed by `appended_messages`.
+  // Incrementally formats and encodes `appended_messages` onto a prior encoded
+  // prompt `previous` covering `committed_messages` under the same `options`,
+  // writing the resulting prompt into caller-supplied `out_tokens` and
+  // `out_segments`. `out_tokens` and `out_segments` may safely alias
+  // `previous`'s underlying buffers for in-place suffix updates without copying
+  // the reused prefix. Revisits only the affected suffix and performs zero
+  // metallm heap allocations.
   Result<EncodedPrompt> encode_prompt_append(
       const EncodedPrompt& previous,
       std::span<const PromptMessage> committed_messages,
       std::span<const PromptMessage> appended_messages,
-      const PromptOptions& options, EncodingScratch& scratch) const;
+      const PromptOptions& options, EncodingScratch& scratch,
+      std::span<std::uint32_t> out_tokens,
+      std::span<PromptSegment> out_segments) const;
 
   // Creates an EncodingScratch bounded to this tokenizer's advertised
-  // `resources().scratch_bytes_per_encode`.
+  // `resources().scratch_bytes_per_encode` (initialization boundary).
   EncodingScratch create_scratch() const;
 
-  // Creates a fresh independent incremental decode stream for one request.
+  // Creates a preallocated reusable incremental DecodeStream bounded by
+  // `config` (initialization boundary). Subsequent `reset()`, `advance()`, and
+  // `finalize()` perform zero heap allocations.
   std::unique_ptr<DecodeStream> create_decode_stream(
-      DecodeStreamOptions options = {}) const;
+      DecodeStreamConfig config = {}) const;
 
-  // Convenience batch decode implemented on top of DecodeStream.
-  Result<std::string> decode_all(std::span<const std::uint32_t> token_ids,
+  // Batch-decodes `token_ids` directly into caller-supplied `out_text`,
+  // returning the UTF-8 byte count written or ErrorCode::kLimitExceeded if
+  // `out_text` is too small. Performs zero heap allocations.
+  Result<std::size_t> decode_all(std::span<const std::uint32_t> token_ids,
+                                 std::span<char> out_text,
                                  bool skip_special_tokens = false) const;
 
   struct State;
