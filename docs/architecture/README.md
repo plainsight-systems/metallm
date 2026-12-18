@@ -18,6 +18,14 @@ See [model-semantics-and-resources](model-semantics-and-resources.md) for
 heterogeneous layers, component selection, tensor bindings and state capacity
 across dense, recurrent and mixture-of-experts models.
 
+See [execution-planning](execution-planning.md) for configuration during
+download, [ANE prefill controls](execution-planning.md#ane-prefill-policy),
+phase schedules, accelerator handoffs and the
+[allocation-counting harness](execution-planning.md#allocation-counting).
+
+See [memory-management](memory-management.md) for allocation layouts, load
+reservations, turn admission and buffer reuse across concurrent submissions.
+
 | Boundary | Responsibility |
 | --- | --- |
 | `include/metallm/`, `src/` | Native C++23 library interface, inference, and execution |

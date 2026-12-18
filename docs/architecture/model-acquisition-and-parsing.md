@@ -2,10 +2,10 @@
 
 metallm acquires model files into an immutable local artifact store, reads them
 through format-specific readers, and exposes a common model description to the
-catalog and resource planner. Downloads and imports compile the resolved
-tokenizer ahead of time. The original payload encoding is preserved through
-inspection. Execution preparation produces the representations required by the
-chosen kernels or framework runtime.
+catalog and resource planner. Downloads and imports apply the model
+configuration for the installed Mac. The derived store holds the compiled
+tokenizer, logical graph, execution plan, memory layout and prepared
+representations alongside the immutable source artifact.
 
 ## Workflow and execution locations
 
@@ -21,8 +21,8 @@ flowchart TB
         adapter["Model adapter<br/>Architecture, tensor roles, tokenizer, state"]
         compiler["Tokenizer compiler"]
         catalog["Model catalog<br/>Availability, compatibility, load eligibility"]
-        planner["Resource planner"]
-        prepare["Execution preparation"]
+        planner["Model configuration<br/>and load assessment"]
+        prepare["Load and bind"]
         runtime["Prepared model and execution runtime"]
     end
     remote["Remote source<br/>Hugging Face / HTTPS"]
@@ -31,7 +31,7 @@ flowchart TB
         staging["Private staging area"]
         store["Immutable artifact store"]
         tokenizer["Compiled tokenizer"]
-        derived["Derived execution assets"]
+        derived["Logical graphs, execution plans<br/>and prepared assets"]
         index["Model index<br/>Recorded descriptions"]
     end
     accelerators["GPU / optional ANE"]
@@ -51,22 +51,24 @@ flowchart TB
     index --> adapter
     adapter -->|"TokenizerSpec"| compiler
     compiler -->|"Publish once"| tokenizer
+    tokenizer -->|"Text storage requirements"| planner
     tokenizer -->|"Map read-only"| prepare
     adapter -->|"Resolved model description"| planner
+    planner <--> derived
     planner -->|"Eligibility and memory estimate"| catalog
     cli <--> catalog
     server <--> catalog
     planner -->|"Accepted reservation plan"| prepare
     store -->|"Lease and mapped weights"| prepare
-    prepare <--> derived
+    derived -->|"Prepared weights, programs and layout"| prepare
     prepare --> runtime
-    prepare <-->|"Conversion or compilation work"| accelerators
+    planner <-->|"Pack weights and compile programs"| accelerators
     runtime <--> accelerators
 ```
 
 Acquisition, parsing, model resolution, tokenizer compilation and planning run
-on the CPU. Execution preparation coordinates CPU and accelerator work. The CLI
-and server use the same library operations; the web UI sends selections and
+on the CPU. Configuration coordinates CPU and accelerator work. The CLI
+and server use the same library operations. The web UI sends selections and
 renders progress, inspection results, and eligibility reasons.
 
 ### Model directory configuration
@@ -90,10 +92,10 @@ original location.
 
 ### Model loading and validation
 
-New downloads and imports start in staging and prepare the tokenizer after
-resolution. Loading a published artifact starts at the model index. A matching
-index record lets the loader reuse the inspection result without repeating
-transfer verification or parsing the weights.
+New downloads and imports start in staging. The selected configuration
+determines which assets to prepare. A load starts with the saved plan and
+its dependencies. Matching records reuse the inspection result and prepared
+assets without repeating transfer verification or parsing the weights.
 
 ```mermaid
 flowchart TD
@@ -101,26 +103,32 @@ flowchart TD
     integrity -->|No| unpublished["Acquisition error<br/>No publication"]
     integrity -->|Yes| publish["Publish complete artifact"]
     publish --> index["Read the model index"]
-    local["Load existing artifact"] --> index
+    local["Load configured model"] --> match{"Plan and assets current?"}
+    match -->|Yes| fit
+    match -->|No| index
     index -->|Missing or stale| inspect["Check format, ranges<br/>and shard consistency<br/>Record the result"]
     index -->|Current| valid{"Inspection passed?"}
     inspect --> valid
     valid -->|Yes| resolve{"Architecture, tensors and<br/>tokenizer resolve?"}
     valid -->|No| invalid["Return inspection error"]
-    resolve -->|Yes| tokenizer["Reuse compiled tokenizer<br/>or build from local assets"]
+    resolve -->|Yes| assets["Reuse or build the tokenizer<br/>and logical graph independently"]
     resolve -->|No| unsupported["Model resolution error"]
-    tokenizer -->|Failure| unavailable["Report tokenizer error<br/>Keep published artifact"]
-    tokenizer -->|On load| execution{"Compatible execution<br/>on this device?"}
-    tokenizer -->|Download or import| stored["Tokenizer ready on disk"]
+    assets -->|Failure| unavailable["Report configuration error<br/>Keep artifact and prior plan"]
+    assets --> execution{"Compatible execution<br/>on the installed Mac?"}
     execution -->|None registered| incomplete["Incomplete assessment"]
-    execution -->|Yes| fit{"Workload and peak<br/>memory fit limits?"}
+    execution -->|Yes| policy{"Can the configured ANE prefill<br/>policy be satisfied?"}
+    policy -->|Enabled unavailable| unavailable
+    policy -->|Yes| schedule["Compute schedules and memory layout<br/>Reuse or build packed weights and programs"]
+    schedule -->|Failure| unavailable
+    schedule --> stored["Publish configuration and plan"]
+    stored -->|Load requested| fit{"Workload and peak<br/>memory fit limits?"}
     execution -->|Incompatible| incompatible["Ineligible on this device"]
     fit -->|No| ineligible["Report eligibility reasons"]
     fit -->|Yes| plan["Create immutable LoadPlan"]
     plan --> reserve{"Reserve peak against<br/>current capacity?"}
-    reserve -->|Yes| prepare["Check plan, reservation<br/>and live device"]
+    reserve -->|Yes| prepare["Check plan and reservation<br/>against the installation profile"]
     reserve -->|No| busy["Insufficient capacity<br/>No new reservation"]
-    prepare -->|Pass| weights["Lease artifact<br/>Map compiled tokenizer<br/>Map or transform weights<br/>Create device resources"]
+    prepare -->|Pass| weights["Lease artifact and prepared assets<br/>Map tables and weights<br/>Allocate pools and bind resources"]
     prepare -->|Fail| release["Release full reservation"]
     weights -->|Failure or cancellation| cleanup["Wait for submitted work<br/>Free resources and lease"]
     cleanup --> release
@@ -184,30 +192,33 @@ incompatible asset is rebuilt from the published files before loading.
 
 ### Prepare for loading
 
-1. The resource planner reads host memory requirements from the compiled
-   tokenizer header. It combines these with the resolved model, execution
-   capabilities, cache budget, worker limit, context limits and current
-   reservations. It accounts for startup peaks, resident tokenizer tables,
-   concurrent encoding scratch, prepared weights and per-request state.
-2. On load, admission revalidates capacity against the immutable assessed
-   `LoadPlan` and acquires a reservation bound to that plan covering steady and
-   transient preparation capacity. Preparation verifies model, selection,
-   implementation and device compatibility, leases the artifact and maps the
-   compiled tokenizer read-only. It maps weights from the described storage
-   ranges, performs required transformations and establishes device resources.
-3. Once preparation finishes its temporary work, the reservation releases
-   transient preparation capacity and retains steady capacity for the
-   `PreparedModel`'s lifetime. A `PreparedModel` then becomes available for
-   admission. Its requests share one immutable `PreparedTokenizer`. The model
-   retains source mappings and derived assets through their last use. Failure
-   or cancellation unwinds partial resources before releasing the entire
-   reservation.
+1. **Configure during acquisition.** The graph compiler records operations
+   and dependencies. [Execution planning](execution-planning.md) combines the
+   installation profile, tokenizer requirements, workload limits and
+   [ANE prefill policy](execution-planning.md#ane-prefill-policy). New
+   selections default to Auto. The catalog keeps the caller's choice and
+   the planner's recommendation with the configuration.
+   The backend packs weights and compiles reusable programs. The planner
+   persists their identities, phase schedules, [memory layout](memory-management.md)
+   and load costs. A settings change rebuilds only affected parts from local
+   inputs. The catalog reports configuration readiness separately from the
+   capacity available to load the model now.
+2. **Load a configured model.** The resource planner assesses the saved
+   requirements against live capacity. Admission reserves the peak against
+   the resulting immutable `LoadPlan`. The runtime leases the artifact and
+   derived assets, maps tokenizer tables and prepared weights, creates the
+   pools and binds process-local device resources.
+3. **Publish the loaded model.** After initialization finishes, the runtime
+   releases temporary capacity. The `PreparedModel` retains the steady
+   reservation, source mappings and derived assets through final use.
+   Requests share one immutable `PreparedTokenizer`. Failure or cancellation
+   unwinds partial resources before releasing the entire reservation.
 
 ## Common model artifact
 
 `ArtifactDescription` is an immutable, lease-free description with a common
 envelope and typed representations; `ModelArtifact` binds one to its lease and
-storage views. A package can expose several representations; preparation
+storage views. A package can expose several representations. Configuration
 selects the compatible representation explicitly.
 
 | Part | Contents and invariant |
@@ -230,8 +241,8 @@ The model adapter produces a `ResolvedModel` from these descriptions. It owns
 semantic tensor-name mapping, cross-tensor shape checks, tied-weight relationships,
 graph interpretation, and tokenizer/configuration consistency. It also establishes
 the generation bindings: prefill/decode inputs, persistent state, and logits for
-GPU sampling. Execution preparation owns layout conversion and compiled-resource
-creation.
+GPU sampling. Configuration owns layout conversion and program compilation.
+Loading instantiates the resources that use those assets.
 
 [Model semantics and resources](model-semantics-and-resources.md) defines the
 resolved layer, component, binding and state contracts. Adapters preserve nested
@@ -248,7 +259,7 @@ architecture and execution compatibility remain separate catalog results.
 | Safetensors package | Selected tensor files, shard index, model/quantization configuration and tokenizer assets | Validate JSON directories and payload extents; reconcile shard index and actual tensors. Produce a `TensorSet` while preserving packing carriers and auxiliary tensors. |
 | PyTorch checkpoint | Selected checkpoint shards, storage records, model configuration and tokenizer assets | Interpret the supported declarative state-dictionary serialization: tensor reconstruction records, storage IDs, offsets, dimensions and strides. Produce a `TensorSet` preserving storage sharing. Unsupported serialized objects receive a typed compatibility error. |
 | ONNX | Graph file and its external-data dependencies | Parse graph/operator versions, nested graphs, attributes, input/output shapes and initializers. Produce a `GraphProgram` with embedded or external tensor bindings. |
-| Core ML | Model specification/package, referenced weights and functions, or compiled package | Produce a `FrameworkProgram` with model type, metadata and bindings. Inspectable graph forms also expose a `GraphProgram`. Preparation compiles source packages or loads compatible compiled packages. |
+| Core ML | Model specification/package, referenced weights and functions, or compiled package | Produce a `FrameworkProgram` with model type, metadata and bindings. Inspectable graph forms also expose a `GraphProgram`. Configuration compiles source packages or selects compatible compiled packages. |
 
 PyTorch inspection uses a restricted declarative state-dictionary reader. Its
 accepted profile specifies archive layouts/compression, serialization opcodes,
@@ -287,8 +298,9 @@ These operations define the logical library interfaces and their results.
 | Model index | Store, artifact ID, parsing limits → manifest and `ArtifactDescription` or inspection error | Record each artifact's inspection outcome under `index/` and serve it without a lease. Rebuild records that are missing, damaged, foreign, or from another inspector version or limits. Failures of the attempt, such as an unreadable file, are returned but not recorded. |
 | Model adapter | `ArtifactDescription`, model selection → `ResolvedModel` | Own model semantics and select tokenizer assets through `TokenizerSpec`. |
 | Tokenizer compiler | `TokenizerSpec` and leased inputs → compiled tokenizer asset | Build and publish reusable tables and formatting instructions during download or import. |
-| Resource planner | `ResolvedModel`, tokenizer requirements, capabilities, user settings, current usage → eligibility and immutable `LoadPlan` | Own memory estimates, reservations and admission limits. Plans are constructed only by assessment and expose read-only access to their artifact, selection, settings, requirements and estimates. |
-| Execution preparation | Artifact lease, compiled tokenizer, immutable `LoadPlan` and bound reservation → `PreparedModel` | Bind the shared tokenizer, map or transform weights, compile framework programs and create device resources. |
+| Resource planner | `ResolvedModel`, execution plan, tokenizer requirements, capabilities, settings and current usage → eligibility and immutable `LoadPlan` | Own memory estimates, reservations and admission limits. Only assessment constructs a `LoadPlan`. |
+| Model configuration | Resolved selection, installation profile, workload and ANE prefill policy → stored `ExecutionPlan` and derived assets | Recommend and select placement, compute the layout and schedules, prepare weight representations and compile programs. |
+| Load preparation | Leased assets, immutable `LoadPlan` and bound reservation → `PreparedModel` | Map the shared tokenizer and weights, allocate pools and bind runtime resources. |
 | Model catalog | Source/artifact IDs → availability, inspection, tokenizer readiness, compatibility, eligibility and operation progress | Combine indexed inspection results with derived asset status and assessment. Entries hold no lease. Return reasons alongside each decision. |
 
 ### Identity, locks and leases
@@ -338,8 +350,8 @@ planner reservations are tracked separately.
   requirements. A load requires a complete, accepted resource plan.
 - **Cancellation has one terminal result.** Before publication, cancellation
   ends acquisition with resumable staging retained according to disk policy.
-  Publication completes acquisition. Cancelling tokenizer compilation removes
-  temporary output and preserves the published artifact.
+  Publication completes acquisition. Cancelling configuration discards
+  unfinished output and preserves the published artifact and prior plan.
   During preparation, submitted accelerator work retains its resources until
   completion, then releases reservations. Errors identify stage, artifact/file,
   cause and retryability.

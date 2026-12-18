@@ -35,13 +35,15 @@ flowchart LR
     selection["Model selection<br/>Entry point and components"]
     resolve["CPU: model adapter<br/>Typed semantics and dependency closure"]
     requirements["CPU: execution implementation<br/>Bindings, storage, transforms, scratch"]
-    planner["CPU: resource planner<br/>Eligibility, capacity, reservations"]
-    prepare["Runtime: preparation<br/>Leases, mappings, accelerator resources"]
+    schedule["Configuration on the installed Mac<br/>Schedules, memory layout and prepared assets"]
+    planner["CPU: load assessment<br/>Eligibility, capacity, reservations"]
+    prepare["Runtime: load<br/>Leases, mappings, pools and bindings"]
     run["GPU kernels / optional ANE subgraphs"]
     artifact --> resolve
     selection --> resolve
     resolve --> requirements
-    requirements --> planner
+    requirements --> schedule
+    schedule --> planner
     planner --> prepare
     prepare --> run
 ```
@@ -66,6 +68,7 @@ tokenizer while preserving the identities of other components in the artifact.
 | Source description | Format reader: physical shapes, encodings, storage extents, aliases, typed metadata and asset identities. |
 | Resolved model | Model adapter: selected components, ordered layer semantics, tensor bindings, state identities, tokenizer and generation configuration. |
 | Execution requirements | Execution implementation: supported semantic operations, device constraints, physical layouts, transformations, state storage and workload-dependent scratch. |
+| [Execution plan](execution-planning.md) | Execution planner: immutable phase schedules, buffer assignments and cross-device dependencies for a model configuration. |
 | Load plan | Planner: immutable, assessment-constructed plan carrying checked byte estimates, effective limits, allocation ownership and execution requirements for one model selection and workload. |
 | Prepared model | Runtime: leased inputs, derived assets and executable resources retained through their final consumers. |
 
@@ -131,23 +134,21 @@ placement requirements. Mapped file length, resident working set and reserved
 capacity are distinct quantities; CPU and GPU views of one unified allocation
 share one physical owner.
 
-Preparation consumes named sets of inputs, including quantization auxiliaries,
-and produces explicit output allocations and views. Derived-asset identity covers
+During download or import, configuration consumes named sets of inputs,
+including quantization auxiliaries, and persists packed outputs and their
+views for the installed Mac. Derived-asset identity covers
 all input content, semantic parameters affecting the transformation, selection,
 encoding, transformation version/options and device compatibility. Multiple
 bindings may use the same prepared owner.
 
-Admission atomically reserves steady capacity plus temporary preparation peak
-against an immutable assessed `LoadPlan` and binds the resulting reservation to
-that plan. Preparation consumes the authoritative assessed plan and its active
-reservation, verifying model, selection, implementation and device compatibility
-before mapping or transforming weights. Preparation releases temporary capacity
-only after its resources and asynchronous work finish; the prepared owner
-retains steady capacity through final use. Scratch reuse follows non-overlapping
-resource lifetimes and completion dependencies within the planned workload.
+Load admission atomically reserves steady capacity plus the temporary load
+peak against the assessed `LoadPlan`. The runtime binds that plan's prepared
+weights and [preallocated pools](memory-management.md#steady-state-storage).
+It releases temporary capacity after initialization and asynchronous work
+finish. The prepared owner retains steady capacity through final use.
 
 GPU kernel contracts consume resolved operations and prepared bindings, declare
-state reads/writes and scratch, and signal completion. Numerical computation and
-sampling run on the GPU. Optional ANE implementations declare supported subgraphs,
-handoff representations and their complete resource costs through the same
-execution boundary.
+state reads/writes and scratch, and signal completion. The GPU runs output
+projection, sampling and decode. The [prefill schedule](execution-planning.md#prefill-and-decode)
+selects Metal or a compatible ANE implementation and accounts for all state
+transfers, weight representations and working storage.

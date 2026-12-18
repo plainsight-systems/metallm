@@ -34,7 +34,7 @@ sequenceDiagram
     participant R as Scheduler and cache
     participant G as Metal GPU
     App->>S: Submit new messages
-    S->>T: Prior segments and proposed conversation
+    S->>T: Borrow encoding scratch for the proposed turn
     T-->>S: Reused IDs and newly encoded suffix
     S->>R: Full logical prompt and generation limits
     R->>R: Pin state and reserve growth
@@ -44,7 +44,7 @@ sequenceDiagram
         R-->>S: Processed position and sampled ID
         S->>T: Decode for this request
         T-->>S: Stable text and text-stop signal
-        S-->>App: Queue visible text
+        S-->>App: Publish visible bytes through the stream ring
         opt Generation continues
             R->>G: Decode with selected ID
         end
@@ -75,6 +75,15 @@ keeps its resources alive through completion.
 | [Tokenizer](tokenization.md#multi-turn-encoding), CPU | Shared immutable tables, borrowed encoding scratch and a private decoder per request. | Model, encode operation and request respectively |
 | Scheduler, CPU | Admission, request-to-state mappings, sampling state, progress and cancellation. | Outstanding turn |
 | Sequence cache, runtime | KV pages, sliding windows, recurrent checkpoints, indexer and auxiliary state. | Active use or budgeted idle retention |
+
+Model configuration sizes the [host pools](memory-management.md#steady-state-storage)
+for the installed Mac. Turn submission borrows a request record and bounded
+storage for prompt IDs, output IDs, response bytes and resume lookup.
+Admission reserves capacity for the committed exchange. The scheduler
+assigns a prepared worker and decoder slot. A slow reader applies
+backpressure to its own byte ring. Unread output keeps that ring alive
+independently of the worker. Commit transfers the exchange into reserved
+session storage. Cancellation returns provisional storage after its last use.
 
 Generated IDs and visible text are distinct. A stop marker may be hidden and
 the last sampled ID may still await its forward pass. The runtime advances the

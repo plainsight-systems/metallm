@@ -10,14 +10,14 @@ their own decoding state. The CLI, server and library use the same text path.
 ```mermaid
 flowchart TD
     acquire["Download or import<br/>Publish and inspect"] --> spec["Resolve TokenizerSpec"]
-    load["Load an existing model"] --> spec
+    load["Load configured model"] --> asset
     spec --> lookup{"Matching tokenizer.bin<br/>in the derived store?"}
     lookup -->|Yes| asset["Ready on disk"]
     lookup -->|Missing or incompatible| compile["CPU compiler<br/>Read leased local assets<br/>Build and validate tables"]
     compile -->|Success| publish["Publish by atomic rename"]
     publish --> asset
     compile -->|Error or cancellation| failure["Discard temporary output<br/>Keep source artifact"]
-    asset -->|On load| bind["Map read-only and bind views<br/>Initialize process-local state"]
+    asset -->|On load| bind["Map tables, bind views<br/>and initialize text pools"]
     bind --> shared["PreparedTokenizer<br/>Shared across requests"]
 ```
 
@@ -163,11 +163,17 @@ state once its users finish.
 
 ## Memory ownership
 
-The [resource planner](model-semantics-and-resources.md#persistent-state-and-capacity)
-reads the asset's resource requirements before mapping the tables. It accounts
-for resident tables and runtime bindings once per loaded model. The number
-of concurrent encodes bounds the scratch pool. The active request limit
-bounds decoder state. An encoder returns scratch before prefill.
-Sessions retain committed IDs. Stateless requests own their prompt IDs through
-completion. Queued output owns its storage through its last consumer.
-The scratch pool can serve another prompt while earlier requests generate.
+During download or import the compiler records table sizes, encoding scratch
+requirements and decoded piece bounds. Configuration combines these with
+input, output, stop-string and concurrency limits to size the
+[text pools](memory-management.md#steady-state-storage). Load maps the shared
+tables, binds runtime objects and allocates bounded arenas for concurrent
+encodes and decoder slots for active requests.
+
+Formatting and encoding use borrowed scratch. Prompt IDs and segment
+boundaries live in turn or session storage before the encoder returns its
+arena for reuse. Each decoder resets its slot at the start of a turn.
+It holds incomplete UTF-8 and stop prefixes in reusable buffers and writes
+stable bytes into the request's output ring. The ring retains unread bytes
+through consumption. Encoding, decoding and streaming use these buffers
+without growing containers or allocating a string for each fragment.

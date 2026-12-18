@@ -1,0 +1,206 @@
+# Memory management
+
+Download or import computes the storage layout for the installed Mac and
+the selected model configuration. Loading allocates and binds the pools.
+Each turn borrows space and returns it after the last consumer finishes.
+**Steady-state inference makes zero general-purpose heap allocations in
+metallm**, including text processing, scheduling and stream delivery.
+
+Two decisions control admission. Loading a model reserves capacity against
+the other models on the Mac. Starting a turn reserves space **within** the
+loaded model's pools. All workers share the prepared weights.
+
+## From configuration to a loaded model
+
+```mermaid
+flowchart TD
+    inputs["Download, import or reconfigure<br/>Installed Mac and workload limits"] --> state["Size each sequence and derive the worker limit"]
+    state --> schedule["Apply ANE prefill policy to eligible schedules<br/>and determine permitted overlap"]
+    schedule --> layout["Assign storage, views and aligned offsets"]
+    layout --> plan["Persist pool sizes, offsets and costs<br/>with the immutable ExecutionPlan"]
+    plan -->|Load requested| assess["Assess against current capacity"]
+    assess -->|Incomplete or ineligible| report["Return reasons to the caller"]
+    assess -->|Eligible LoadPlan| reserve["Reserve the load peak atomically"]
+    reserve -->|Capacity changed| report
+    reserve -->|Reserved| bind["Map prepared assets, allocate pools<br/>and bind resources"]
+    bind -->|Failure or cancellation| unwind["Drain submitted work and release resources and reservation"]
+    bind -->|Preparation complete| ready["Release temporary capacity and publish PreparedModel"]
+```
+
+The [execution planner](execution-planning.md#configuration-and-reuse)
+computes a layout for each candidate schedule. It records allocation
+identities, sizes, alignment, access requirements and lifetimes. Each
+tensor view names its backing, byte range, encoding, shape and strides.
+The runtime resolves those identities to mappings, buffers and framework
+objects at load. The same plan can bind at different addresses on each load.
+Configuration budgets its own temporary workspace for compilation and
+packing. The persisted load estimate covers only work repeated at load.
+
+### Interfaces and responsibilities
+
+| Interface | Owner | Contract |
+| --- | --- | --- |
+| `ExecutionImplementation::requirements` and `scratch_bytes` | Backend | Describe weight sources and transforms, state owners, supported layouts, preparation costs and workspace for the admitted shapes. |
+| Memory layout in `ExecutionPlan` | Execution planner | Assign offsets and pool sizes from the schedule, including synchronization and storage for each allowed overlap. |
+| `assess(...)` → `Assessment` | Resource planner | Combine the layout, tokenizer, workload and live capacity. Return the estimate, effective limits and reasons. Only eligible assessments issue an immutable `LoadPlan`. |
+| `ReservationLedger::reserve(plan)` → `Reservation` | Runtime | Recheck available capacity and charge the peak in one operation. The reservation belongs to that exact assessed plan. |
+| `prepare(...)` → `PreparedModel` | Runtime and backend | Acquire backing, retain source leases, bind views and initialize pools. Hold the steady reservation through final use. |
+| Turn admission and cache pins | Scheduler and sequence cache | Pin a compatible prefix, reserve writable growth and acquire a worker. Retain committed state within the cache budget. |
+| Submission and completion | Scheduler and backend | Borrow a compatible scratch slot, bind the active sequence ranges and retain each resource until its last use completes. |
+
+## Capacity and placement
+
+The CLI, library and web server supply the same `WorkloadSettings`. For each
+candidate, the planner sums the [distinct state owners](model-semantics-and-resources.md#persistent-state-and-capacity)
+at maximum context, including alignment, block rounding, window overlap and
+metadata. For a nonzero per-sequence cost, the effective worker count is
+the smaller of the worker limit and the number of whole sequences that fit
+the cache budget. A model with zero persistent state uses the worker limit.
+
+For example, at 512 MiB per sequence a 2 GiB cache budget and six requested
+workers admit four. If the schedule permits one prefill and one decode
+batch in flight, the runtime needs storage for those two concurrent
+submissions.
+
+The [ANE prefill preview](execution-planning.md#ane-prefill-policy) compares
+steady and load peak bytes against Metal alone at the same workload limits.
+It includes additional weight representations, framework state, scratch,
+transfer slots and any retained Metal fallback. Only the selected plan
+draws a reservation on load. Disabled leaves cached ANE assets on disk and
+reserves no ANE storage. A policy change reports any required reload and
+accounts for the old plan while its users finish.
+
+| `MemoryEstimate` category | Storage and lifetime |
+| --- | --- |
+| Source weights | Map the used file ranges and bind compatible shared Metal buffers. Retain the mappings and artifact lease through the last buffer use. |
+| Derived weights | Bind each distinct representation prepared during configuration. Charge compiled ANE and Metal representations separately unless they share verified backing. |
+| Sequence state | Reserve the effective worker count times the per-sequence cost. Active state, retained prefixes and checkpoints draw from this pool. |
+| Scratch | Preallocate aligned activation storage, staging and handoff slots for the permitted concurrent submissions. |
+| Host overhead | Budget tokenizer tables and scratch, bounded session history, request and decoder state, submission records and stream queues. |
+| Preparation peak | Add temporary staging, device initialization and framework workspace live only during load. |
+
+**Steady bytes** sum the first five categories. **Load peak** adds temporary
+preparation bytes. Each allocation counts once, including padding. Views
+into it add no payload. For mapped weights the planner counts the union
+of page-aligned buffer ranges per file, including gaps spanned by a single
+binding. A conversion that keeps two representations live charges both.
+The backend includes framework-owned storage in the applicable category.
+A missing cost makes that candidate's assessment incomplete.
+
+Metal-only scratch and state default to private buffers. CPU-visible
+submission inputs and selected IDs use shared buffers. The backend splits
+large allocations at device limits and preserves the alignment of each
+binding. [Metal storage modes](https://developer.apple.com/documentation/metal/choosing-a-resource-storage-mode-for-apple-gpus)
+govern access to unified memory.
+
+The ledger charges the full load peak against the unified memory budget,
+leaving headroom for other users of the Mac. The planner separately compares
+the combined working set of live Metal resources and heaps with the device's
+[recommended working set](https://developer.apple.com/documentation/metal/mtldevice/recommendedmaxworkingsetsize).
+A shared Metal buffer appears in both checks and costs one allocation.
+For opaque framework allocations, the backend supplies a measured allowance
+for the model, device, OS and supported shapes.
+
+A reservation accounts for capacity. macOS controls physical residency.
+Under pressure the runtime can pause new loads. Reclaiming a loaded
+model's fixed pools requires draining their users and releasing the backing.
+The [diagnostic build](execution-planning.md#diagnostics-and-measurement)
+reports pool usage, Metal allocations and process footprint separately
+because those measurements can cover the same bytes.
+
+## Steady-state storage
+
+Configuration sizes the following storage from the tokenizer's declared
+requirements and the model's context, output, queue and concurrency limits.
+Load creates the backing and initializes reusable workers. Each turn resets
+cursors and borrows only the slots it needs.
+
+| Work | Reusable storage |
+| --- | --- |
+| Prompt formatting and encoding | A bounded arena per concurrent encode. Transfer retained IDs and boundaries to turn storage before resetting the arena. |
+| Admission and session resume | Request records, block tables, checkpoint search scratch and private write slots. |
+| Generation | Fixed-capacity token ID and response buffers, decoder state and stop matching workspace per active request. |
+| Prefill and decode | Submission records, bindings, scratch slots and handoff buffers sized by concurrent work. |
+| Streaming and commit | A bounded byte ring per stream and reserved session history. Preserve unread bytes until consumed and transfer committed data before releasing turn storage. |
+
+The [diagnostic harness](execution-planning.md#allocation-counting) counts
+allocations across these stages, including asynchronous completion. A pool
+can return a capacity error or apply backpressure. It has no heap fallback.
+
+## Turn admission and reuse
+
+```mermaid
+sequenceDiagram
+    participant S as Scheduler
+    participant C as Sequence cache
+    participant P as Submission pools
+    participant D as Metal or ANE
+    S->>C: Pin the resume position and reserve growth
+    C-->>S: Retained ranges and private write capacity
+    loop Each ready prefill chunk or decode batch
+        S->>P: Borrow slots for the prepared variant
+        P-->>S: Bound ranges and completion dependencies
+        S->>D: Submit with retained owners
+        D-->>S: Completion and outcome
+        S->>P: Return slots whose last use finished
+    end
+    alt Turn committed
+        S->>C: Retain eligible state and return unused capacity
+    else Cancelled or failed
+        S->>C: Discard provisional writes after final use
+    end
+    S->>C: Release active pins
+```
+
+Admission checks the full prompt and output allowance. Block tables map
+token positions to pool blocks for full-history and sliding-window state.
+Fixed-size recurrent state uses dedicated slots. A prefix hit pins the
+matching blocks. The cache reserves space for new blocks and any private
+copies needed to modify a shared partial page or checkpoint. Each
+continuation owns its writes. Idle, unpinned prefixes yield space first.
+Eviction returns blocks to the model's pool. The model keeps its steady
+reservation.
+
+A request outside the configured limits is rejected. A temporary shortage
+of workers or state places the request in the bounded queue without holding
+a partial reservation. Admission rechecks the [resume position](sessions.md#finding-the-resume-position)
+when it retries. If a submission slot is busy, the scheduler can advance
+other ready work. Pool exhaustion never triggers heap growth.
+
+### Scratch and accelerator handoffs
+
+The planner places larger temporaries first into the smallest compatible
+aligned gap. Bindings that require a whole buffer get dedicated slots.
+A submission selects a preallocated slot and applies the stored offsets.
+Two temporaries may reuse bytes only when the schedule
+orders every previous access before the next writer. The writer initializes
+each range before use. A view extends the backing's lifetime through its
+own last consumer. Independent queues can overlap even when the CPU
+submits their work in order.
+
+For example, mutually exclusive 64 MiB prefill and 16 MiB decode workspaces
+can share 64 MiB. If both are live together they need 80 MiB, plus any
+separate handoff storage. The [overlap policy](execution-planning.md#diagnostics-and-measurement)
+also accounts for the effect of concurrent prefill on active decode latency.
+
+At the [ANE-to-Metal handoff](execution-planning.md#state-handoff), the
+runtime retains the final hidden row through projection and every state
+range through its last reader. For direct reuse, the cache supplies writable
+storage for the output and retains it as sequence state. This keeps idle
+prefixes from occupying submission slots. If the backend returns different
+backing, the runtime uses a budgeted copy path or restarts from a compatible
+checkpoint on Metal. Staging becomes reusable when the import finishes.
+One ANE prediction at a time can still require two output slots if Metal
+reads the previous result while the ANE writes the next one.
+
+On a resumed turn, the plan accounts for any prefix import back to the ANE.
+When Metal retains the matching prefix, a compatible ANE graph can export
+just the changed ranges.
+
+### Cancellation and unload
+
+Cancellation stops new submissions. The runtime drains outstanding uses
+before recycling their ranges. The session keeps its committed history and
+can replay it if private state was overwritten. Unloading stops admission.
+The last model owner releases device resources, mappings and leases before
+returning steady capacity to the ledger.
