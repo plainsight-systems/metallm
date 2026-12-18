@@ -478,6 +478,13 @@ Result<TokenizerSpec> hf_tokenizer(const ArtifactDescription& artifact,
         "missing required tokenizer payload for Qwen3 text generation "
         "(expected tokenizer.json, vocab.json+merges.txt, or tokenizer.model)");
   }
+  if (has_tokenizer_json) {
+    spec.source = TokenizerSpec::Source::kTokenizerJson;
+  } else if (has_vocab && has_merges) {
+    spec.source = TokenizerSpec::Source::kVocabAndMerges;
+  } else {
+    spec.source = TokenizerSpec::Source::kSentencePiece;
+  }
   if (!spec.chat_template_file) {
     if (const MetadataEntry* t =
             m.json("tokenizer_config.json", "chat_template")) {

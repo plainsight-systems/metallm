@@ -30,6 +30,7 @@ struct LoadPlan::Data {
   std::uint64_t device_registry_id = 0;
   ExecutionRequirements requirements;
   MemoryEstimate estimate;
+  std::optional<tokenizer::TokenizerResourceRequirements> tokenizer_resources;
   std::uint32_t max_sequences = 0;
   std::uint64_t max_context_tokens = 0;
 };
@@ -229,8 +230,9 @@ struct ValidatedEstimate {
 Result<ValidatedEstimate> validate_and_estimate(
     const models::ResolvedModel& model, const DeviceCapabilities& device,
     const ExecutionImplementation& implementation,
-    const WorkloadSettings& settings,
-    const ExecutionRequirements& requirements) {
+    const WorkloadSettings& settings, const ExecutionRequirements& requirements,
+    const std::optional<tokenizer::TokenizerResourceRequirements>&
+        tokenizer_resources) {
   const auto fail = [](ErrorCode code, std::string message) {
     return internal::fail(Stage::kPlanning, code, std::move(message));
   };
@@ -556,12 +558,42 @@ Result<ValidatedEstimate> validate_and_estimate(
     return fail(scratch.error().code, scratch.error().detail);
   }
 
+  std::optional<std::uint64_t> host_overhead = requirements.host_overhead_bytes;
+  if (tokenizer_resources) {
+    const auto shared = checked_add(tokenizer_resources->resident_mapped_bytes,
+                                    tokenizer_resources->runtime_binding_bytes);
+    const auto encode_scratch =
+        checked_mul(tokenizer_resources->scratch_bytes_per_encode, sequences);
+    const auto decode_streams =
+        checked_mul(tokenizer_resources->decoder_bytes_per_stream, sequences);
+    const auto per_seq_history =
+        checked_mul(settings.max_context_tokens, sizeof(std::uint32_t));
+    const auto history_bytes = per_seq_history
+                                   ? checked_mul(*per_seq_history, sequences)
+                                   : std::nullopt;
+    auto tok_total = shared && encode_scratch
+                         ? checked_add(*shared, *encode_scratch)
+                         : std::nullopt;
+    tok_total = tok_total && decode_streams
+                    ? checked_add(*tok_total, *decode_streams)
+                    : std::nullopt;
+    tok_total = tok_total && history_bytes
+                    ? checked_add(*tok_total, *history_bytes)
+                    : std::nullopt;
+    host_overhead = host_overhead && tok_total
+                        ? checked_add(*host_overhead, *tok_total)
+                        : std::nullopt;
+  }
+  if (!host_overhead) {
+    return fail(ErrorCode::kLimitExceeded, "byte accounting overflows");
+  }
+
   MemoryEstimate estimate;
   estimate.source_weight_bytes = *source;
   estimate.derived_weight_bytes = *derived;
   estimate.state_bytes = state.value_or(0);
   estimate.scratch_bytes = *scratch;
-  estimate.host_overhead_bytes = requirements.host_overhead_bytes;
+  estimate.host_overhead_bytes = *host_overhead;
   estimate.preparation_peak_bytes = requirements.transient_preparation_bytes;
 
   const auto steady = state ? checked_steady(estimate) : std::nullopt;
@@ -583,11 +615,12 @@ struct Candidate {
   std::vector<AssessmentReason> reasons;
 };
 
-Candidate evaluate(const ExecutionImplementation& implementation,
-                   const models::ResolvedModel& model,
-                   const DeviceCapabilities& device,
-                   const WorkloadSettings& settings,
-                   const ReservationLedger& ledger) {
+Candidate evaluate(
+    const ExecutionImplementation& implementation,
+    const models::ResolvedModel& model, const DeviceCapabilities& device,
+    const WorkloadSettings& settings, const ReservationLedger& ledger,
+    const std::optional<tokenizer::TokenizerResourceRequirements>&
+        tokenizer_resources) {
   Candidate candidate;
   const std::string label = std::string(implementation.id()) + " v" +
                             std::to_string(implementation.version());
@@ -599,8 +632,9 @@ Candidate evaluate(const ExecutionImplementation& implementation,
   if (!requirements) {
     return fail(requirements.error().code, requirements.error().detail);
   }
-  auto validated = validate_and_estimate(model, device, implementation,
-                                         settings, *requirements);
+  auto validated =
+      validate_and_estimate(model, device, implementation, settings,
+                            *requirements, tokenizer_resources);
   if (!validated) {
     return fail(validated.error().code, validated.error().detail);
   }
@@ -630,6 +664,7 @@ Candidate evaluate(const ExecutionImplementation& implementation,
                      .device_registry_id = device.registry_id,
                      .requirements = std::move(*requirements),
                      .estimate = estimate,
+                     .tokenizer_resources = tokenizer_resources,
                      .max_sequences = validated->max_sequences,
                      .max_context_tokens = settings.max_context_tokens});
   return candidate;
@@ -672,6 +707,10 @@ const ExecutionRequirements& LoadPlan::requirements() const {
   return data_->requirements;
 }
 const MemoryEstimate& LoadPlan::estimate() const { return data_->estimate; }
+const std::optional<tokenizer::TokenizerResourceRequirements>&
+LoadPlan::tokenizer_resources() const {
+  return data_->tokenizer_resources;
+}
 std::uint32_t LoadPlan::max_sequences() const { return data_->max_sequences; }
 std::uint64_t LoadPlan::max_context_tokens() const {
   return data_->max_context_tokens;
@@ -776,7 +815,9 @@ Assessment assess(const models::ResolvedModel& model,
                   const DeviceCapabilities& device,
                   const ExecutionRegistry& registry,
                   const WorkloadSettings& settings,
-                  const ReservationLedger& ledger) {
+                  const ReservationLedger& ledger,
+                  std::optional<tokenizer::TokenizerResourceRequirements>
+                      tokenizer_resources) {
   if (auto reasons = validate_settings(model, settings); !reasons.empty()) {
     return reject(Assessment::Status::kIneligible, std::move(reasons));
   }
@@ -791,8 +832,8 @@ Assessment assess(const models::ResolvedModel& model,
   std::vector<AssessmentReason> reasons;
   std::optional<MemoryEstimate> estimate;
   for (const auto& implementation : registry.implementations()) {
-    Candidate candidate =
-        evaluate(*implementation, model, device, settings, ledger);
+    Candidate candidate = evaluate(*implementation, model, device, settings,
+                                   ledger, tokenizer_resources);
     if (candidate.data != nullptr) {
       return Assessment{.status = Assessment::Status::kEligible,
                         .reasons = {},

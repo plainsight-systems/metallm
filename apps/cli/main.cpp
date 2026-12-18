@@ -221,30 +221,38 @@ std::string format_name(models::ContainerFormat format) {
   return "unknown";
 }
 
-// Prints the published artifact's ID on stdout and records its model index
-// entry now, so listing and loading read the recorded description. The
-// inspection outcome goes to stderr; an artifact that fails inspection is
-// still published, and the exit status says so; an artifact no adapter
-// resolves is noted but succeeds.
-int finish_acquisition(const models::ModelCatalog& catalog,
-                       const Result<models::ArtifactHandle>& handle) {
+// Prints the published artifact's ID on stdout, records its model index entry,
+// resolves it, and compiles its primary tokenizer asset via the shared library
+// helper. Publication is independent: an artifact that fails inspection or
+// tokenizer compilation remains published, and stderr reports the
+// stage-specific outcome distinctly.
+int finish_acquisition(const models::ModelStore& store,
+                       const models::ModelCatalog& catalog,
+                       const Result<models::ArtifactHandle>& handle,
+                       const std::stop_token& stop) {
   if (!handle) {
     return report(handle.error());
   }
   const models::ArtifactId id = handle->manifest().id;
   std::cout << id.hex << '\n';
-  auto entry = catalog.entry(id);
-  if (!entry) {
-    return report(entry.error());
+  auto outcome =
+      models::prepare_acquired_artifact(store, catalog, *handle, stop);
+  if (!outcome) {
+    return report(outcome.error());
   }
-  if (!entry->inspection) {
+  if (!outcome->inspection) {
     std::cerr << "published, but inspection failed\n";
-    return report(entry->inspection.error());
+    return report(outcome->inspection.error());
   }
-  if (entry->resolution && !*entry->resolution) {
+  if (outcome->resolution && !*outcome->resolution) {
     // A valid artifact no adapter claims is still a successful acquisition.
     std::cerr << "note: no model adapter resolved it: "
-              << entry->resolution->error().detail << '\n';
+              << outcome->resolution->error().detail << '\n';
+    return 0;
+  }
+  if (outcome->tokenizer && !*outcome->tokenizer) {
+    std::cerr << "published, but tokenizer compilation failed\n";
+    return report(outcome->tokenizer->error());
   }
   return 0;
 }
@@ -299,7 +307,8 @@ int acquire(const models::ModelStore& store,
   if (!plan) {
     return report(plan.error());
   }
-  return finish_acquisition(catalog, service.acquire(*plan, &progress, stop));
+  return finish_acquisition(store, catalog,
+                            service.acquire(*plan, &progress, stop), stop);
 }
 
 int import_local(const models::ModelStore& store,
@@ -323,7 +332,8 @@ int import_local(const models::ModelStore& store,
   if (!plan) {
     return report(plan.error());
   }
-  return finish_acquisition(catalog, service.acquire(*plan, &progress, stop));
+  return finish_acquisition(store, catalog,
+                            service.acquire(*plan, &progress, stop), stop);
 }
 
 void print_entry(const models::CatalogEntry& entry, bool detailed) {
@@ -341,6 +351,21 @@ void print_entry(const models::CatalogEntry& entry, bool detailed) {
   std::cout << "  " << format_name(artifact.format);
   if (entry.resolution && *entry.resolution) {
     std::cout << "  " << (*entry.resolution)->family;
+    if (entry.tokenizer) {
+      using Status = tokenizer::TokenizerReadiness::Status;
+      std::cout << "  tokenizer:";
+      switch (entry.tokenizer->status) {
+        case Status::kReady:
+          std::cout << "ready";
+          break;
+        case Status::kMissing:
+          std::cout << "missing";
+          break;
+        case Status::kIncompatible:
+          std::cout << "incompatible";
+          break;
+      }
+    }
   } else if (entry.resolution) {
     std::cout << "  unresolved: "
               << metallm::error_code_name(entry.resolution->error().code);

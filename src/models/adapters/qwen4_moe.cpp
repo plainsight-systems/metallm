@@ -686,6 +686,7 @@ Result<TokenizerSpec> build_tokenizer(
       root_template = static_cast<std::uint32_t>(i);
     } else if (is_compat && base == "chat_template.jinja") {
       compat_template = static_cast<std::uint32_t>(i);
+      compat_files.push_back(static_cast<std::uint32_t>(i));
     }
   }
 
@@ -705,38 +706,48 @@ Result<TokenizerSpec> build_tokenizer(
   std::string model_name;
   std::vector<std::uint32_t> active_files;
   std::vector<std::uint32_t> secondary_compat;
+  std::optional<std::uint32_t> selected_template;
+  bool compat_promoted_to_primary = false;
   if (has_tiktoken) {
     source = TokenizerSpec::Source::kTiktokenCustom;
     model_name = root_cls.value_or("Qwen4Tokenizer");
     active_files = std::move(primary_files);
     secondary_compat = std::move(compat_files);
+    // Native tiktoken protocol must never silently borrow the compatibility
+    // Jinja template from tokenizer-compat/.
+    selected_template = root_template;
   } else if (has_root_alt) {
-    source = TokenizerSpec::Source::kTokenizerJson;
+    source = has_root_tok_json ? TokenizerSpec::Source::kTokenizerJson
+                               : TokenizerSpec::Source::kVocabAndMerges;
     model_name = root_cls.value_or(compat_cls.value_or("Qwen4Tokenizer"));
     active_files = std::move(primary_files);
     secondary_compat = std::move(compat_files);
+    selected_template = root_template;
   } else {
-    // Complete alternate tokenizer-compat path used as primary.
-    source = TokenizerSpec::Source::kTokenizerJson;
+    // Complete alternate tokenizer-compat path promoted to primary.
+    source = has_compat_tok_json ? TokenizerSpec::Source::kTokenizerJson
+                                 : TokenizerSpec::Source::kVocabAndMerges;
     model_name = compat_cls.value_or(root_cls.value_or("Qwen2Tokenizer"));
     active_files = std::move(compat_files);
+    selected_template = compat_template;
+    compat_promoted_to_primary = true;
   }
 
-  TokenizerSpec spec{
-      .source = source,
-      .model = std::move(model_name),
-      .vocabulary_size = c.vocab_size,
-      .file_indices = std::move(active_files),
-      .compat_file_indices = std::move(secondary_compat),
-      .bos_token = std::nullopt,
-      .pad_token = std::nullopt,
-      .eos_tokens = {},
-      .chat_template_file = root_template ? root_template : compat_template,
-      .chat_template_key = std::nullopt};
+  TokenizerSpec spec{.source = source,
+                     .model = std::move(model_name),
+                     .vocabulary_size = c.vocab_size,
+                     .file_indices = std::move(active_files),
+                     .compat_file_indices = std::move(secondary_compat),
+                     .bos_token = std::nullopt,
+                     .pad_token = std::nullopt,
+                     .eos_tokens = {},
+                     .chat_template_file = selected_template,
+                     .chat_template_key = std::nullopt};
 
   if (!spec.chat_template_file) {
-    if (const MetadataEntry* t = m.json("tokenizer_config.json",
-                                        "chat_template", /*root_only=*/true)) {
+    if (const MetadataEntry* t =
+            m.json("tokenizer_config.json", "chat_template",
+                   /*root_only=*/!compat_promoted_to_primary)) {
       spec.chat_template_file = t->file_index;
       spec.chat_template_key = t->key;
     }

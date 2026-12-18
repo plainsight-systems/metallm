@@ -15,17 +15,33 @@
 #include "metallm/models/store.hpp"
 #include "metallm/runtime/execution.hpp"
 #include "metallm/runtime/planner.hpp"
+#include "metallm/tokenizer/tokenizer.hpp"
 
 namespace metallm::models {
 
 // The application-facing view of one published artifact. Each question has
 // its own result so a complete download with a parse error, a valid file of
-// an unsupported family and an ineligible model stay distinguishable. Plain
-// data: it holds no lease.
+// an unsupported family, tokenizer readiness and an ineligible model stay
+// distinguishable. Plain data: it holds no lease and never compiles derived
+// assets.
 struct CatalogEntry {
   ArtifactManifest manifest;
   Result<ArtifactDescription> inspection;
   std::optional<Result<ResolvedModel>> resolution;  // Absent if not inspected.
+  // Absent if not resolved; lease-free status of the primary compiled
+  // tokenizer binary.
+  std::optional<tokenizer::TokenizerReadiness> tokenizer;
+};
+
+// Result of post-acquisition indexing, resolution and ahead-of-time tokenizer
+// compilation for one already-published artifact. Publication is independent:
+// compilation failure or cancellation removes temporary output, preserves the
+// published artifact and is reported in `tokenizer`.
+struct PostAcquisitionOutcome {
+  ArtifactId artifact_id;
+  Result<ArtifactDescription> inspection;
+  std::optional<Result<ResolvedModel>> resolution;
+  std::optional<Result<tokenizer::CompiledTokenizerAsset>> tokenizer;
 };
 
 // Progress and terminal result of one acquisition, observable from any
@@ -92,6 +108,17 @@ class ModelCatalog {
   struct State;
   std::shared_ptr<State> state_;
 };
+
+// Shared library orchestration invoked after artifact publication (download or
+// local import): records the model index entry, resolves the model, and
+// compiles its primary tokenizer asset while holding `handle`'s lease.
+// Publication is already complete before this call; tokenizer compilation
+// failure or cancellation cleans up temporary output and preserves the
+// published artifact.
+Result<PostAcquisitionOutcome> prepare_acquired_artifact(
+    const ModelStore& store, const ModelCatalog& catalog,
+    const ArtifactHandle& handle, const std::stop_token& stop = {},
+    const ModelSelection& selection = {});
 
 }  // namespace metallm::models
 

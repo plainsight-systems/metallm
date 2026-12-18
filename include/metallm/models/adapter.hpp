@@ -518,6 +518,8 @@ struct TokenizerSpec {
   enum class Source : std::uint8_t {
     kGgufMetadata,
     kTokenizerJson,
+    kVocabAndMerges,
+    kSentencePiece,
     kTiktokenCustom,
   };
   Source source;

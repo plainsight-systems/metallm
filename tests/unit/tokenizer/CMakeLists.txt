@@ -1,0 +1,1 @@
+metallm_add_unit_test(metallm_tokenizer_tests tokenizer_test.cpp)

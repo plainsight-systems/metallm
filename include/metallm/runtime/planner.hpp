@@ -11,6 +11,7 @@
 #include "metallm/core/error.hpp"
 #include "metallm/models/adapter.hpp"
 #include "metallm/runtime/execution.hpp"
+#include "metallm/tokenizer/tokenizer.hpp"
 
 namespace metallm::runtime {
 
@@ -62,6 +63,8 @@ class LoadPlan {
   std::uint64_t device_registry_id() const;
   const ExecutionRequirements& requirements() const;
   const MemoryEstimate& estimate() const;
+  const std::optional<tokenizer::TokenizerResourceRequirements>&
+  tokenizer_resources() const;
   std::uint32_t max_sequences() const;  // Effective concurrent sequences.
   std::uint64_t max_context_tokens() const;
 
@@ -75,11 +78,12 @@ class LoadPlan {
  private:
   friend class Reservation;
   friend class ReservationLedger;
-  friend Assessment assess(const models::ResolvedModel& model,
-                           const DeviceCapabilities& device,
-                           const ExecutionRegistry& registry,
-                           const WorkloadSettings& settings,
-                           const ReservationLedger& ledger);
+  friend Assessment assess(
+      const models::ResolvedModel& model, const DeviceCapabilities& device,
+      const ExecutionRegistry& registry, const WorkloadSettings& settings,
+      const ReservationLedger& ledger,
+      std::optional<tokenizer::TokenizerResourceRequirements>
+          tokenizer_resources);
   explicit LoadPlan(std::shared_ptr<const Data> data);
 
   std::shared_ptr<const Data> data_;
@@ -177,13 +181,19 @@ class ReservationLedger {
 };
 
 // Combines a resolved model, device facts, registered implementations, user
-// settings and current reservations into an assessment. Deterministic: the
-// same inputs give the same assessment.
+// settings, current reservations and optional compiled tokenizer resource
+// requirements into an assessment. When `tokenizer_resources` is supplied,
+// `MemoryEstimate::host_overhead_bytes` includes resident mapped tokenizer
+// tables and runtime bindings (once per model), bounded encode scratch,
+// per-active-worker decode state and session host token history before mapping.
+// Deterministic: the same inputs give the same assessment.
 Assessment assess(const models::ResolvedModel& model,
                   const DeviceCapabilities& device,
                   const ExecutionRegistry& registry,
                   const WorkloadSettings& settings,
-                  const ReservationLedger& ledger);
+                  const ReservationLedger& ledger,
+                  std::optional<tokenizer::TokenizerResourceRequirements>
+                      tokenizer_resources = std::nullopt);
 
 }  // namespace metallm::runtime
 

@@ -446,7 +446,8 @@ Result<TokenizerSpec> build_tokenizer(
       .chat_template_file = std::nullopt,
       .chat_template_key = std::nullopt};
 
-  bool has_payload = false;
+  bool has_tokenizer_json = false;
+  bool has_tokenizer_model = false;
   const auto& files = artifact.manifest.files;
   for (std::size_t i = 0; i < files.size(); ++i) {
     const std::string& path = files[i].path;
@@ -455,8 +456,10 @@ Result<TokenizerSpec> build_tokenizer(
         slash == std::string_view::npos
             ? std::string_view(path)
             : std::string_view(path).substr(slash + 1);
-    if (base == "tokenizer.json" || base == "tokenizer.model") {
-      has_payload = true;
+    if (base == "tokenizer.json") {
+      has_tokenizer_json = true;
+    } else if (base == "tokenizer.model") {
+      has_tokenizer_model = true;
     }
     if (files[i].role == FileRole::kTokenizer) {
       spec.file_indices.push_back(static_cast<std::uint32_t>(i));
@@ -465,12 +468,14 @@ Result<TokenizerSpec> build_tokenizer(
       spec.chat_template_file = static_cast<std::uint32_t>(i);
     }
   }
-  if (!has_payload) {
+  if (!has_tokenizer_json && !has_tokenizer_model) {
     return adaptation_error(
         artifact, ErrorCode::kInconsistent,
         "missing required tokenizer payload for Gemma 4 text generation "
         "(expected tokenizer.json or tokenizer.model)");
   }
+  spec.source = has_tokenizer_json ? TokenizerSpec::Source::kTokenizerJson
+                                   : TokenizerSpec::Source::kSentencePiece;
   if (!spec.chat_template_file) {
     if (const MetadataEntry* t =
             m.json("tokenizer_config.json", "chat_template")) {

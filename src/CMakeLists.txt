@@ -6,7 +6,9 @@ add_subdirectory(models/formats)
 add_subdirectory(models/acquisition)
 add_subdirectory(models/adapters)
 add_subdirectory(models/catalog)
+add_subdirectory(tokenizer)
 add_subdirectory(runtime)
+add_subdirectory(inference)
 
 target_link_libraries(metallm PRIVATE "-framework CoreML")
 

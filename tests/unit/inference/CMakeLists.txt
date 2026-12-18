@@ -1,0 +1,1 @@
+metallm_add_unit_test(metallm_session_tests session_test.cpp)

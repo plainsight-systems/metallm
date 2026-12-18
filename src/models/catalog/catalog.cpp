@@ -74,9 +74,14 @@ struct ModelCatalog::State {
     }
     CatalogEntry entry{.manifest = std::move(indexed->manifest),
                        .inspection = std::move(indexed->inspection),
-                       .resolution = std::nullopt};
+                       .resolution = std::nullopt,
+                       .tokenizer = std::nullopt};
     if (entry.inspection) {
       entry.resolution = adapters.resolve(*entry.inspection, selection);
+      if (entry.resolution && *entry.resolution) {
+        entry.tokenizer =
+            tokenizer::inspect_compiled_tokenizer(store, **entry.resolution);
+      }
     }
     return entry;
   }
@@ -156,8 +161,33 @@ Result<runtime::Assessment> ModelCatalog::assess(
   if (!resolution->has_value()) {
     return std::unexpected(resolution->error());
   }
+  std::optional<tokenizer::TokenizerResourceRequirements> tok_resources;
+  if (described->tokenizer && described->tokenizer->asset) {
+    tok_resources = described->tokenizer->asset->resources;
+  }
   return runtime::assess(resolution->value(), device, registry, settings,
-                         ledger);
+                         ledger, tok_resources);
+}
+
+Result<PostAcquisitionOutcome> prepare_acquired_artifact(
+    const ModelStore& store, const ModelCatalog& catalog,
+    const ArtifactHandle& handle, const std::stop_token& stop,
+    const ModelSelection& selection) {
+  const ArtifactId id = handle.manifest().id;
+  auto described = catalog.entry(id, selection);
+  if (!described) {
+    return std::unexpected(described.error());
+  }
+  PostAcquisitionOutcome outcome{.artifact_id = id,
+                                 .inspection = std::move(described->inspection),
+                                 .resolution = std::move(described->resolution),
+                                 .tokenizer = std::nullopt};
+  if (outcome.resolution && outcome.resolution->has_value()) {
+    outcome.tokenizer = tokenizer::compile_tokenizer(
+        store, handle, outcome.resolution->value(),
+        tokenizer::CompileTokenizerOptions{}, stop);
+  }
+  return outcome;
 }
 
 std::shared_ptr<TrackedOperation> ModelCatalog::begin_operation(

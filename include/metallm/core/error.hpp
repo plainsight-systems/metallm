@@ -19,8 +19,10 @@ enum class Stage : std::uint8_t {
   kStore,          // Opening, leasing or deleting published artifacts.
   kInspection,     // Format readers validating published files.
   kAdaptation,     // Model adapters interpreting an inspected artifact.
+  kTokenization,   // Tokenizer compilation, loading, formatting and decoding.
   kPlanning,       // Resource planning and reservation.
   kPreparation,    // Mapping, transformation and device resource setup.
+  kInference,      // Session lifecycle, turn admission and execution handoff.
 };
 
 // What went wrong, independent of stage. Codes are stable contract values;

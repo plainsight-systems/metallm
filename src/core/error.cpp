@@ -22,10 +22,14 @@ std::string_view stage_name(Stage stage) {
       return "inspection";
     case Stage::kAdaptation:
       return "adaptation";
+    case Stage::kTokenization:
+      return "tokenization";
     case Stage::kPlanning:
       return "planning";
     case Stage::kPreparation:
       return "preparation";
+    case Stage::kInference:
+      return "inference";
   }
   return "unknown";
 }

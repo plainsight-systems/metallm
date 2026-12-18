@@ -216,7 +216,17 @@ TEST(Qwen4AdapterTest, ResolvesHeterogeneousLayersPleAndComponents) {
   }
   EXPECT_TRUE(has_encoding_script);
   EXPECT_FALSE(model->tokenizer.compat_file_indices.empty());
-  EXPECT_TRUE(model->tokenizer.chat_template_file.has_value());
+  bool compat_has_template = false;
+  for (const std::uint32_t fi : model->tokenizer.compat_file_indices) {
+    if (model->artifact.manifest.files[fi].path ==
+        "tokenizer-compat/chat_template.jinja") {
+      compat_has_template = true;
+    }
+  }
+  EXPECT_TRUE(compat_has_template);
+  // Native tiktoken primary must not silently borrow tokenizer-compat's
+  // chat_template.jinja.
+  EXPECT_FALSE(model->tokenizer.chat_template_file.has_value());
   EXPECT_EQ(model->tokenizer.eos_tokens, (std::vector<std::uint32_t>{12, 10}));
 }
 
@@ -263,9 +273,17 @@ TEST(Qwen4AdapterTest, NonDefaultPleGeometrySeparateResetEosAndCompatFallback) {
   ASSERT_NE(ngram_state, model->state.end());
   EXPECT_EQ(ngram_state->reset_token_id, 77U);
 
-  // Without tiktoken.model, compat tokenizer payload promotes to primary files.
+  // Without tiktoken.model, compat tokenizer payload promotes to primary files
+  // along with its compatibility chat template.
   EXPECT_EQ(model->tokenizer.source, TokenizerSpec::Source::kTokenizerJson);
   EXPECT_FALSE(model->tokenizer.file_indices.empty());
+  if (!model->tokenizer.chat_template_file.has_value()) {
+    FAIL() << "expected compat chat_template_file";
+    return;
+  }
+  EXPECT_EQ(
+      model->artifact.manifest.files[*model->tokenizer.chat_template_file].path,
+      "tokenizer-compat/chat_template.jinja");
 }
 
 TEST(Qwen4AdapterTest, ResolvesFull40LayerRealScheduleLeaseFree) {
