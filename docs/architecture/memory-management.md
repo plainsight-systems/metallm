@@ -174,7 +174,9 @@ aligned gap. Bindings that require a whole buffer get dedicated slots.
 A submission selects a preallocated slot and applies the stored offsets.
 Two temporaries may reuse bytes only when the schedule
 orders every previous access before the next writer. The writer initializes
-each range before use. A view extends the backing's lifetime through its
+each range before use. The [scheduler](scheduling-and-execution.md#overlap-and-projection-ownership)
+holds shared projection scratch through the last sampling read.
+A view extends the backing's lifetime through its
 own last consumer. Independent queues can overlap even when the CPU
 submits their work in order.
 

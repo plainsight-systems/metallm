@@ -26,6 +26,9 @@ phase schedules, accelerator handoffs and the
 See [memory-management](memory-management.md) for allocation layouts, load
 reservations, turn admission and buffer reuse across concurrent submissions.
 
+See [scheduling-and-execution](scheduling-and-execution.md) for continuous
+batching, prefill and decode fairness, projection ownership and completion.
+
 | Boundary | Responsibility |
 | --- | --- |
 | `include/metallm/`, `src/` | Native C++23 library interface, inference, and execution |

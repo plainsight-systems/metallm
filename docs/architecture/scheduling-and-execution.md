@@ -1,0 +1,183 @@
+# Scheduling and execution
+
+When a long prompt arrives while another user is streaming, the scheduler
+can start the prompt and keep the stream moving. It chooses the next batch
+each time work becomes ready. The [execution plan](execution-planning.md)
+defines which operations can run together, their dependencies and the
+storage they can use.
+
+## Ownership and interfaces
+
+One CPU coordinator per engine owns the ready queues, batch membership
+and outstanding submissions. Each active turn has a worker for its
+[session](sessions.md), decoder and stream. The CLI and local server
+submit through the same library interfaces.
+
+| Boundary | Responsibility |
+| --- | --- |
+| `Session::submit` and `InferenceEngine::generate` | Validate the request, claim a bounded request slot and return a `GenerationRequest` lease. |
+| Admission, CPU | Assign an active worker, pin the resume position and reserve private sequence growth for the turn. |
+| `TurnExecutor::run_turn`, CPU worker | Register the turn with the coordinator. Consume completed results, call `TurnExecutionSink` and report whether the turn can continue. |
+| Scheduler, CPU coordinator | Choose ready rows, enforce the plan limits, acquire submission resources and route each completion to its turn. |
+| Execution runtime, CPU | Bind the selected schedule to live ranges, encode dependencies and submit through the Metal or ANE adapter. |
+| ANE | Execute eligible prompt chunks and return the state and final hidden row required by Metal. |
+| Metal GPU | Execute Metal prefill, all decode work, projection, logit processing and token selection. |
+| Completion handler | Publish status and the submission identity to its reserved completion record and wake the coordinator. |
+
+The worker limit bounds active turns. Request slots also cover queued
+turns and completed handles retained by callers. Batch capacity bounds
+the inputs to one dispatch. Physical scratch and handoff slots limit
+which dispatches can be in flight together.
+
+## Admission and progress
+
+```mermaid
+flowchart TD
+    submit["Submit prompt and output allowance"] --> fits{"Fits configured limits?"}
+    fits -->|No| refuse["Return the limiting reason"]
+    fits -->|Yes| slot{"Request slot available?"}
+    slot -->|No| busy["Return busy"]
+    slot -->|Yes| wait["Queue turn with staged input"]
+    wait --> admit{"Worker and sequence capacity available?"}
+    admit -->|No| retry["Wait for capacity change"]
+    retry --> admit
+    admit -->|Yes| resume["Pin compatible prefix and reserve private growth"]
+    resume --> hit{"Complete hit with usable logits?"}
+    hit -->|Yes| select["Metal token selection"]
+    hit -->|No| prefill["Process the next prompt chunk"]
+    prefill -->|More valid IDs| prefill
+    prefill -->|Final row ready| project["Metal projection"]
+    project --> select
+    select --> sink["Worker handles selected ID and stream output"]
+    sink -->|Continue| decode["Decode the selected ID"]
+    decode --> project
+    sink -->|Stop| finish["Finalize turn and release active capacity"]
+```
+
+Admit the oldest turn that fits. Recheck [resume state](sessions.md#finding-the-resume-position)
+when capacity changes. A waiting turn holds its request storage and session
+claim. Acquire the active worker and sequence capacity together. Reclaim
+idle prefixes before delaying admission. When a smaller turn bypasses the
+oldest waiting turn, give that oldest turn first claim on returning capacity.
+Only admit more work that leaves its required capacity available.
+
+Track the processed position, outstanding input range and last selected ID
+separately. A successful completion advances the position by valid inputs
+only. Sampling leaves the selected ID pending until its decode step consumes
+it. An exact prefix hit without usable logits replays enough input to produce
+the next prediction. Intermediate prefill chunks advance state without
+sampling.
+
+## Choosing the next batch
+
+Every arrival, completion, cancellation, resource release or worker
+acknowledgement can make work runnable. The coordinator drains completions
+first and dispatches ready work without waiting for a batch to fill.
+
+1. Take one input per ready decode in round-robin order. Include ready
+   first-token projections in the same rotation for access to Metal
+   projection and sampling. Carry the cursor across batch boundaries.
+2. Give one eligible prompt a bounded chunk before starting another
+   decode round. Rotate among prompts at chunk boundaries. With no
+   decode ready, continue prompt work immediately.
+3. Pack compatible rows up to the prepared shape and sequence limits.
+   Metal's `max_batch_tokens` covers the sum of input tokens across the
+   batch. A mixed batch requires a prepared schedule supporting both
+   phases. Separate schedules use separate submissions. When decode fills
+   the round's batches, dispatch the eligible prompt chunk separately.
+4. Dispatch eligible ANE chunks alongside independent Metal work when
+   the plan permits overlap. Use the compiled chunk shape and mask the
+   padded tail. Only the dependent request waits for its handoff.
+
+A decode round gives each ready stream at the start of the round one
+opportunity. Skip blocked rows. New arrivals join behind existing ready
+rows. The prompt opportunity applies to runnable work competing for the
+same device. A busy ANE or a full output ring leaves Metal free to run.
+
+For example, a Metal batch with room for 128 inputs and three ready
+decodes can accept up to 125 prompt IDs if the mixed variant supports
+that shape. With separate variants, the scheduler issues the three
+decodes together and a bounded prefill chunk separately. The configured
+chunk limit bounds how much prompt work can get ahead of the next decode.
+
+### Compatibility and bindings
+
+Rows share a submission when the prepared model, phase variant, device,
+state representation, kernel shape and sampling capabilities agree.
+Each row identifies its turn, input range, position, valid length, state
+owners, private write ranges, sampling state and output destination.
+Batch order never determines request identity or random-number state.
+
+Configuration sizes the row tables, ready queues, completion records and
+result storage. Engine creation allocates them from the planned host
+budget. Each outstanding submission owns a fixed row map and a completion
+record. Each participating turn has space for its result before dispatch.
+A turn has at most one pending input range. Other turns can advance while
+its worker processes output. The worker reports prefill completion once,
+passes each sampled ID to `on_token` and publishes the final processed
+state through `on_state_update`. A false return from `on_token` ends
+that row's participation.
+
+## Overlap and projection ownership
+
+```mermaid
+sequenceDiagram
+    participant S as CPU coordinator
+    participant N as ANE
+    participant G as Metal GPU
+    participant W as Stream workers
+    par A is streaming
+        S->>G: Decode A and sample using projection slot
+        G-->>S: A selected ID and completion
+        S-->>W: Deliver A and release finished device uses
+    and B arrives
+        S->>N: Prefill B from its resume position
+        N-->>S: B state and final row ready
+    end
+    S->>G: Project B when the shared slot is free
+    G-->>S: B first ID and completion
+    S-->>W: Deliver B and retire its handoff
+    W-->>S: A and B ready to continue
+    S->>G: Decode compatible rows together
+```
+
+The coordinator leases each physical range through its last reader.
+A shared projection workspace serves one submission at a time through
+sampling. If A still reads its logits when B finishes prefill, B retains
+its final row until A releases that workspace. Independent projections
+can overlap only with distinct planned ranges. A compatible batch uses
+the storage sized for all its rows.
+
+Acquire all required bindings for a submission together. Reserve the
+handoff destination before starting its producer. A pending handoff keeps
+its data and state live while waiting for projection. The
+[layout](memory-management.md#scratch-and-accelerator-handoffs) keeps those
+ranges disjoint from work needed to finish the consumer. A queued prompt
+cannot monopolize a resource needed to retire an earlier submission.
+
+## Completion, backpressure and cancellation
+
+The adapter holds a `PreparedModel::ActiveUse` lease, state, bindings and
+submission record through device completion. The coordinator consumes the published
+status, applies successful state updates, copies selected IDs into the
+reserved per-turn results and releases finished device uses. Logits remain
+on the GPU. Workers call the sink outside scheduler locks.
+
+| Event | Action |
+| --- | --- |
+| Output ring fills | The stream worker waits for space. Its turn becomes ready again only after the sink accepts continuation. Other rows keep running. |
+| A row stops | Remove it from future batches. Commit a successful turn with its actual processed position and retained IDs. |
+| Queued cancellation | Remove the turn and roll back staged input immediately. |
+| In-flight cancellation | Suppress further work and output for that row. Preserve the submitted row map, drain its device uses and discard provisional writes. Other successful rows continue. |
+| Submission failure | Invalidate affected writes, release their leases after final use and report failure to affected turns. A prepared fallback can resume from a compatible intact checkpoint. |
+| Engine drain | Close admission, finish or cancel outstanding turns and wait for all device uses before releasing prepared resources. |
+
+Publish the terminal result after releasing execution ownership. A retained
+request keeps its result views and unread bytes. Releasing the last handle
+returns the request slot for immediate reuse.
+
+The [diagnostic build](execution-planning.md#diagnostics-and-measurement)
+records queue delay, batch sizes, prompt progress, resource waits and
+allocation counts through final release. Measure Release time to first
+token, p95 and p99 inter-token gaps and aggregate throughput with identical
+arrivals for Metal-only and eligible ANE plans.

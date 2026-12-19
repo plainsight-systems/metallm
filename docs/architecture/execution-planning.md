@@ -232,6 +232,8 @@ weights in the source model can require distinct device representations.
 The reservation includes both when prefill and decode overlap.
 
 The plan stores dispatch order, binding slots, offsets and dependencies.
+The [scheduler](scheduling-and-execution.md#choosing-the-next-batch) selects
+ready requests and binds them to compatible rows for each submission.
 At load, the runtime binds those slots to live buffers, pipelines and queues.
 Each submission supplies token IDs, active sequence slots, positions, valid
 lengths, cache assignments and sampling parameters. Requests draw scratch

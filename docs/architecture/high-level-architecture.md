@@ -185,12 +185,12 @@ reuses stable token segments and encodes the affected suffix. Inference
 control admits the request within the worker cap and available sequence and
 scratch reservations, or leaves it in a bounded queue.
 Requests that cannot fit the configured limits are rejected with a reason.
-The scheduler interleaves prefill and decode across active requests; compatible
-work is grouped according to the resource plan. Each request keeps independent
-sequence and sampling state. Prefill resumes at the latest matching position
-with all required state available. Eviction can require replay from retained
-IDs. Prefill produces the first prediction. Decode then consumes generated
-tokens and advances that state.
+The [scheduler](scheduling-and-execution.md) interleaves prefill and decode
+across active requests and groups compatible work within the resource plan.
+Each request keeps independent sequence and sampling state. Prefill resumes
+at the latest matching position with all required state available. Eviction
+can require replay from retained IDs. Prefill produces the first prediction.
+Decode then consumes generated tokens and advances that state.
 The CPU supplies sampling settings; logit processing, filtering, and token
 selection run on the GPU. Logits stay on the GPU through token selection.
 Selected IDs and requested output metadata become
