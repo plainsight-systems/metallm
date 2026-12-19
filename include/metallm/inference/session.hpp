@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "metallm/core/error.hpp"
+#include "metallm/inference/host_storage.hpp"
 #include "metallm/models/adapter.hpp"
 #include "metallm/runtime/preparation.hpp"
 #include "metallm/tokenizer/tokenizer.hpp"
@@ -466,103 +467,6 @@ class TurnExecutor {
 std::shared_ptr<const TurnExecutor> unavailable_turn_executor();
 
 // ---------------------------------------------------------------------------
-// Unified host storage requirements and pool telemetry.
-
-// Single specification of host storage needs derived from tokenizer
-// requirements, context/output limits, output queue bounds and concurrency.
-// Used at InferenceEngine creation to bind bounded host pools now, and reusable
-// directly by the persisted memory layout planner.
-struct HostStorageSpec {
-  tokenizer::TokenizerResourceRequirements tokenizer_resources;
-  std::uint32_t worker_limit = 1;
-  std::size_t scratch_pool_size = 1;
-  std::size_t max_in_flight_requests = 4;
-  std::uint64_t max_context_tokens = 0;
-  std::uint32_t max_output_tokens = 4096;
-  std::size_t max_output_text_bytes = 64U << 10U;
-  std::size_t max_output_queue_bytes = 64U << 10U;
-  std::size_t max_cache_entries = 64;
-  std::size_t max_state_owners = 0;
-  std::size_t max_checkpoints_per_owner = 8;
-  std::size_t max_stop_strings = 16;
-  std::size_t max_stop_string_bytes = 256;
-  std::size_t max_stop_tokens = 64;
-  friend bool operator==(const HostStorageSpec&,
-                         const HostStorageSpec&) = default;
-};
-
-struct HostStorageRequirements {
-  std::uint64_t tokenizer_resident_bytes = 0;
-  std::uint64_t tokenizer_runtime_binding_bytes = 0;
-  // Includes actual contiguous scratch arena backing overhead (allocator
-  // block-header headroom + alignment), not just logical payload limits.
-  std::uint64_t scratch_pool_bytes = 0;
-  std::uint64_t worker_decoder_bytes = 0;
-  std::uint64_t request_slot_bytes = 0;
-  std::uint64_t request_pool_bytes = 0;
-  std::uint64_t sequence_cache_bytes = 0;
-  std::uint64_t steady_state_pool_bytes = 0;
-  std::uint64_t total_host_bytes = 0;
-  friend bool operator==(const HostStorageRequirements&,
-                         const HostStorageRequirements&) = default;
-};
-
-// Per-session host storage specification and requirements, tracked separately
-// from engine worker/slot concurrency so planners scale sessions independently
-// of worker_limit. Accounts strictly for session-retained storage (charged
-// once per session); caller-owned buffers passed to `Session::messages()` or
-// `Session::committed_tokens()` are excluded.
-struct SessionStorageSpec {
-  std::uint64_t max_context_tokens = 0;
-  std::size_t max_history_messages = 0;
-  std::size_t max_history_text_bytes = 0;
-  // Session-retained tool definitions and sharing scope copied once at
-  // `open_session()`.
-  std::size_t tool_count = 0;
-  std::size_t retained_tool_text_bytes = 0;
-  std::size_t shared_prefix_scope_bytes = 0;
-  friend bool operator==(const SessionStorageSpec&,
-                         const SessionStorageSpec&) = default;
-};
-
-struct SessionStorageRequirements {
-  std::uint64_t history_text_bytes = 0;
-  std::uint64_t message_metadata_bytes = 0;
-  std::uint64_t prompt_buffer_bytes = 0;
-  std::uint64_t rollback_buffer_bytes = 0;
-  // Retained session configuration: tool descriptor view table, copied tool
-  // strings, and copied sharing scope (charged once per session).
-  std::uint64_t session_config_bytes = 0;
-  std::uint64_t total_session_bytes = 0;
-  friend bool operator==(const SessionStorageRequirements&,
-                         const SessionStorageRequirements&) = default;
-};
-
-// Operational capacity metrics are always populated. Diagnostic high-water
-// (`*_peak_*`) fields are tracked only when METALLM_DIAGNOSTICS is enabled and
-// compile completely out of Release builds (returning 0 with zero hot-path
-// instructions or atomics).
-struct HostStorageMetrics {
-  std::size_t scratch_capacity = 0;
-  std::size_t scratch_in_use = 0;
-  std::size_t scratch_peak_in_use = 0;
-  std::uint64_t scratch_peak_bytes = 0;
-  std::size_t request_slot_capacity = 0;
-  std::size_t request_slots_in_use = 0;
-  std::size_t request_slots_peak_in_use = 0;
-  std::size_t output_ring_peak_bytes = 0;
-  std::size_t cache_capacity = 0;
-  std::size_t cache_live_entries = 0;
-  std::size_t cache_peak_entries = 0;
-};
-
-HostStorageRequirements compute_host_storage_requirements(
-    const HostStorageSpec& spec);
-
-SessionStorageRequirements compute_session_storage_requirements(
-    const SessionStorageSpec& spec);
-
-// ---------------------------------------------------------------------------
 // Engine, sessions, stateless requests and generation results.
 
 enum class FinishReason : std::uint8_t {
@@ -605,48 +509,92 @@ struct GenerationResult {
 // Configuration passed to `InferenceEngine::open_session()` (initialization
 // boundary). All referenced spans/strings are copied into the Session's
 // preallocated storage before `open_session()` returns.
+// When the engine is bound to a `PreparedModel`:
+//  - Unset limits inherit from `prepared_model->plan().session_storage_spec()`
+//    and engine `max_output_queue_bytes`.
+//  - Any explicit limit, tool count/text, or sharing scope exceeding the
+//    planned `session_storage_spec()` is rejected with `kLimitExceeded` before
+//    allocating session storage.
+//  - Logical open sessions cannot exceed `plan.settings().reserved_sessions`;
+//    excess opens fail with transient `kResourceExhausted` without mutating
+//    existing sessions or ledger balances.
+//  - Physical session backing stays accounted for until the final owner of the
+//    Session (including any in-flight turn) releases it. Closing a Session
+//    frees its logical open slot while preserving its committed views; opening
+//    a replacement while closed backing is still retained charges the
+//    overlapping host bytes against the PreparedModel's ReservationLedger
+//    before allocation (failing with transient `kResourceExhausted` under
+//    tight capacity) and releases the overlapping charge as soon as live
+//    backing returns within the pre-reserved session budget.
 struct SessionOptions {
   tokenizer::PromptOptions prompt_options;
   // Empty (default): strictly session-local state; never shares KV/state
   // across sessions. Non-empty: explicitly authorized shared prefix scope.
   std::string_view shared_prefix_scope;
-  // Positive byte limit <= engine max_output_queue_bytes. Four bytes
-  // accommodate any single UTF-8 scalar.
-  std::size_t max_output_queue_bytes = 64U << 10U;
+  // Positive byte limit <= engine max_output_queue_bytes. Unset inherits the
+  // engine's preallocated `max_output_queue_bytes`. Four bytes accommodate any
+  // single UTF-8 scalar.
+  std::optional<std::size_t> max_output_queue_bytes;
   // Optional bounded committed message and text arena capacities for this
-  // session. Zero derives bounded defaults from engine `max_context_tokens`.
+  // session. Zero inherits from `prepared_model->plan().session_storage_spec()`
+  // when bound, or derives bounded defaults from engine `max_context_tokens`.
   std::size_t max_history_messages = 0;
   std::size_t max_history_text_bytes = 0;
   std::span<const tokenizer::PromptMessage> initial_messages;
 };
 
+// Configuration for `InferenceEngine::create()`.
+// Invariants when `prepared_model` is non-null:
+//  - Unset (`std::nullopt`) numeric bounds inherit directly from
+//    `prepared_model->plan().host_storage_spec()` so planned and bound host
+//    storage match byte-for-byte without manual mirroring.
+//  - Explicit overrides or a caller-supplied `cache_pool` / `tokenizer` that
+//    exceed `prepared_model->plan().host_storage_spec()` or
+//    `host_storage_requirements().total_host_bytes` are rejected before
+//    allocating engine pools.
+//  - At most one live `InferenceEngine` may bind a given `PreparedModel` at a
+//    time so host pools and reserved session capacity are never duplicated or
+//    double-spent against one reservation. Attempting to bind a second engine
+//    fails with transient `ErrorCode::kBusy` without affecting the bound
+//    engine, its sessions, or ledger balances; rebinding succeeds once the
+//    prior engine and all handles retaining it are destroyed.
 struct EngineConfig {
   models::ResolvedModel model;
   std::shared_ptr<const tokenizer::PreparedTokenizer> tokenizer;
   // Optional prepared device model; when provided, retained across every
-  // active request until completion.
+  // active request until completion and authoritative for host/session bounds.
   std::shared_ptr<const runtime::PreparedModel> prepared_model;
-  std::uint32_t worker_limit = 1;
-  // Effective context limit; 0 uses `model.max_context`. Must not exceed
-  // `model.max_context`.
-  std::uint64_t max_context_tokens = 0;
-  // Upper bound on generated tokens per turn; capped to `max_context_tokens`.
-  std::uint32_t max_output_tokens = 4096;
-  // Upper bound on per-request output queue ring bytes.
-  std::size_t max_output_queue_bytes = 64U << 10U;
+  // Unset => prepared_model->plan().max_sequences() when bound, else 1.
+  std::optional<std::uint32_t> worker_limit;
+  // Effective context limit; unset or 0 uses prepared plan limit or
+  // `model.max_context`. Must not exceed `model.max_context` or plan limit.
+  std::optional<std::uint64_t> max_context_tokens;
+  // Upper bound on generated tokens per turn; unset inherits planned bound
+  // (or 4096 capped to `max_context_tokens` when unbound).
+  std::optional<std::uint32_t> max_output_tokens;
+  // Upper bound on per-request output queue ring bytes; unset inherits planned
+  // bound (or 64 KiB when unbound).
+  std::optional<std::size_t> max_output_queue_bytes;
   // Preallocated request slots in the engine pool (includes in-flight and
-  // caller-retained completed GenerationRequests). Zero defaults to
-  // max(worker_limit * 2, 4). When non-zero, must be >= worker_limit.
-  std::size_t max_in_flight_requests = 0;
-  // Upper bound on accumulated assistant text bytes per request slot. Zero
-  // derives a compact bound from max_output_queue_bytes and max_output_tokens.
-  std::size_t max_output_text_bytes = 0;
+  // caller-retained completed GenerationRequests). Unset or 0 inherits planned
+  // bound when bound, else max(worker_limit * 2, 4). When non-zero, must be >=
+  // worker_limit.
+  std::optional<std::size_t> max_in_flight_requests;
+  // Upper bound on accumulated assistant text bytes per request slot. Unset or
+  // 0 inherits planned bound when bound, else derives a compact bound from
+  // max_output_queue_bytes and max_output_tokens.
+  std::optional<std::size_t> max_output_text_bytes;
   // Bounded per-turn stop configuration limits for preallocated slot storage.
-  std::size_t max_stop_strings = 16;
-  std::size_t max_stop_string_bytes = 256;
-  std::size_t max_stop_tokens = 64;
-  // Encode slots cannot exceed worker_limit. Zero uses the worker limit.
-  std::size_t scratch_pool_size = 0;
+  // Unset inherits planned bounds when bound, else 16 / 256 / 64.
+  std::optional<std::size_t> max_stop_strings;
+  std::optional<std::size_t> max_stop_string_bytes;
+  std::optional<std::size_t> max_stop_tokens;
+  // Encode slots cannot exceed worker_limit. Unset or 0 inherits planned bound
+  // when bound, else uses worker_limit.
+  std::optional<std::size_t> scratch_pool_size;
+  // Maximum sequence cache entries when `cache_pool` is null. Unset inherits
+  // planned bound when bound, else 64.
+  std::optional<std::size_t> max_cache_entries;
   std::shared_ptr<SequenceCachePool> cache_pool;
   // Null defaults to unavailable_turn_executor().
   std::shared_ptr<const TurnExecutor> executor;
@@ -800,6 +748,8 @@ class InferenceEngine : public std::enable_shared_from_this<InferenceEngine> {
   std::uint32_t worker_limit() const;
   std::uint32_t active_workers() const;
   std::uint64_t max_context_tokens() const;
+  std::size_t open_session_count() const;
+  std::optional<std::uint32_t> reserved_session_limit() const;
   const HostStorageRequirements& host_storage_requirements() const;
   // Estimates the exact per-session host storage budget for `options` using
   // the same sizing logic as `open_session()` (charging retained tool

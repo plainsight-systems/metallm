@@ -1,0 +1,561 @@
+#ifndef METALLM_RUNTIME_EXECUTION_PLAN_HPP_
+#define METALLM_RUNTIME_EXECUTION_PLAN_HPP_
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "metallm/core/error.hpp"
+#include "metallm/core/tensor.hpp"
+#include "metallm/inference/host_storage.hpp"
+#include "metallm/models/adapter.hpp"
+#include "metallm/models/artifact.hpp"
+#include "metallm/models/store.hpp"
+#include "metallm/runtime/execution.hpp"
+#include "metallm/tokenizer/tokenizer.hpp"
+
+namespace metallm::runtime {
+
+// User-facing workload settings. "Worker" means an active request; the cache
+// budget covers persistent sequence state only. Defaulted trailing fields keep
+// aggregate construction concise while allowing full host/session and ANE
+// prefill configuration.
+struct WorkloadSettings {
+  std::uint64_t cache_budget_bytes = 0;
+  std::uint32_t worker_limit = 0;
+  std::uint64_t max_context_tokens = 0;
+  std::uint32_t max_batch_tokens = 0;
+  AnePrefillPolicy ane_prefill = AnePrefillPolicy::kAuto;
+
+  // The effective output limit is capped at max_context_tokens. Zero selects
+  // 4096 tokens before applying the cap.
+  std::uint32_t max_output_tokens = 4096;
+  // Zero selects 32 bytes per effective output token, capped at 4 MiB,
+  // then raised to at least max_output_queue_bytes.
+  std::uint32_t max_output_text_bytes = 0;
+  std::uint32_t max_output_queue_bytes = 64U << 10U;
+  // Zero reserves two request slots per effective worker, with a minimum
+  // of four. Explicit limits reserve at least one slot per effective worker.
+  std::uint32_t max_in_flight_requests = 0;
+  // Zero reserves one scratch slot per effective worker. Explicit limits
+  // are capped at the effective worker count.
+  std::uint32_t scratch_pool_size = 0;
+  std::uint32_t max_cache_entries = 64;
+  std::uint32_t max_stop_strings = 16;
+  std::uint32_t max_stop_string_bytes = 256;
+  std::uint32_t max_stop_tokens = 64;
+
+  // Per-session retained storage reserved alongside the engine (0 sessions
+  // charges no session storage).
+  std::uint32_t reserved_sessions = 0;
+  // Zero selects max_context_tokens / 4, clamped to 64–4096 messages.
+  std::uint32_t session_max_history_messages = 0;
+  // Zero selects eight bytes per context token, clamped to 64 KiB–8 MiB,
+  // then raised to at least the effective output text limit plus 64 KiB.
+  std::uint32_t session_max_history_text_bytes = 0;
+  std::uint32_t session_tool_count = 0;
+  std::uint32_t session_retained_tool_text_bytes = 0;
+  std::uint64_t session_shared_prefix_scope_bytes = 0;
+
+  // Diagnostic/profiling runs get a distinct plan identity so diagnostic
+  // settings never alias or pollute standard production plans.
+  bool diagnostic_mode = false;
+
+  friend bool operator==(const WorkloadSettings&,
+                         const WorkloadSettings&) = default;
+};
+
+// Byte accounting for one candidate load. Unified categories are disjoint.
+// `metal_steady_bytes` and `metal_peak_bytes` track the combined live Metal
+// working set independently; shared Metal buffers count once in unified totals
+// and once in Metal totals because they represent one physical allocation.
+struct MemoryEstimate {
+  std::uint64_t source_weight_bytes = 0;     // Page-aligned mapped spans.
+  std::uint64_t derived_weight_bytes = 0;    // Transformed Metal weights.
+  std::uint64_t state_bytes = 0;             // Persistent sequence state pool.
+  std::uint64_t scratch_bytes = 0;           // Metal scratch & handoff arenas.
+  std::uint64_t ane_weight_bytes = 0;        // Non-shared ANE weights.
+  std::uint64_t ane_scratch_bytes = 0;       // ANE-only scratch & staging.
+  std::uint64_t host_overhead_bytes = 0;     // Steady host-side overhead.
+  std::uint64_t preparation_peak_bytes = 0;  // Transient unified peak on load.
+  std::uint64_t metal_steady_bytes = 0;      // Combined live Metal working set.
+  std::uint64_t metal_peak_bytes = 0;        // Transient Metal peak on load.
+
+  std::uint64_t steady_bytes() const;
+  std::uint64_t peak_bytes() const;
+  std::uint64_t metal_steady() const { return metal_steady_bytes; }
+  std::uint64_t metal_peak() const { return metal_peak_bytes; }
+
+  friend bool operator==(const MemoryEstimate&,
+                         const MemoryEstimate&) = default;
+};
+
+// Canonical logical operation kind in a persisted model graph.
+enum class GraphOpKind : std::uint8_t {
+  kTokenEmbedding,
+  kAttention,
+  kLinearAttention,
+  kFeedForward,
+  kMixtureOfExperts,
+  kNorm,
+  kPerLayerEmbedding,
+  kHyperConnection,
+  kOutputProjection,
+  kCustom,
+};
+
+struct GraphTensorView {
+  std::uint32_t binding_index = 0;
+  std::optional<std::string> auxiliary_name;
+  std::uint32_t tensor_index = 0;
+  std::uint32_t file_index = 0;
+  std::uint64_t byte_offset = 0;
+  std::uint64_t byte_length = 0;
+  Encoding encoding = Encoding::kF16;
+  std::vector<std::uint64_t> shape;
+  friend bool operator==(const GraphTensorView&,
+                         const GraphTensorView&) = default;
+};
+
+struct GraphStateOwner {
+  std::uint32_t state_id = 0;
+  std::uint32_t owner_id = 0;
+  std::optional<std::uint32_t> alias_of_state_id;
+  std::uint32_t layer = 0;
+  models::StateRole role = models::StateRole::kKeyValueCache;
+  friend bool operator==(const GraphStateOwner&,
+                         const GraphStateOwner&) = default;
+};
+
+struct GraphOp {
+  std::uint32_t id = 0;
+  std::optional<std::uint32_t> layer;
+  GraphOpKind kind = GraphOpKind::kCustom;
+  std::string name;
+  std::vector<std::uint32_t> weight_bindings;
+  std::vector<std::uint32_t> state_ids;
+  std::vector<std::uint32_t> dependencies;  // Preceding GraphOp::id values.
+  friend bool operator==(const GraphOp&, const GraphOp&) = default;
+};
+
+// Immutable, persisted logical graph compiled from a ResolvedModel. Contains
+// only stable IDs, offsets, tensor views, physical state owners and explicit
+// op dependencies; never contains process-local pointers or leases.
+struct LogicalGraph {
+  std::uint32_t format_version = 1;
+  std::string graph_id;
+  models::ArtifactId artifact_id;
+  models::ModelSelection selection;
+  std::string family;
+  std::vector<GraphTensorView> tensor_views;
+  std::vector<GraphStateOwner> state_owners;
+  std::vector<GraphOp> ops;
+  friend bool operator==(const LogicalGraph&, const LogicalGraph&) = default;
+};
+
+// One weight view positioned inside a page-aligned mapped file span.
+struct MappedWeightView {
+  std::uint32_t binding = 0;
+  std::optional<std::string> auxiliary_name;
+  std::uint32_t tensor = 0;
+  std::uint64_t offset_in_span = 0;
+  std::uint64_t byte_length = 0;
+  friend bool operator==(const MappedWeightView&,
+                         const MappedWeightView&) = default;
+};
+
+// One page-aligned no-copy mapped file span honoring device `page_size` and
+// `max_buffer_length`. Derived once and consumed by both assessment and Metal
+// preparation so byte accounting matches actual mapped buffers exactly.
+struct MappedWeightSpan {
+  std::uint32_t file_index = 0;
+  std::uint64_t map_offset = 0;  // Multiple of page_size.
+  std::uint64_t map_length = 0;  // Multiple of page_size, <= max_buffer_length.
+  std::vector<MappedWeightView> views;
+  friend bool operator==(const MappedWeightSpan&,
+                         const MappedWeightSpan&) = default;
+};
+
+struct MappedWeightPlan {
+  std::vector<MappedWeightSpan> spans;
+  // Exact sum of `span.map_length` across `spans` (each page in a file is
+  // charged at most once, including gaps wrapped within one span).
+  std::uint64_t total_mapped_bytes = 0;
+  friend bool operator==(const MappedWeightPlan&,
+                         const MappedWeightPlan&) = default;
+};
+
+// One preallocated scratch or handoff arena (or dedicated whole-buffer slot).
+struct ScratchArenaSpec {
+  std::uint32_t arena_id = 0;
+  ExecutionTarget target = ExecutionTarget::kMetal;
+  bool whole_buffer = false;
+  bool cpu_visible = false;
+  bool metal_resident = true;
+  std::uint64_t size_bytes = 0;
+  std::uint64_t alignment = 256;
+  friend bool operator==(const ScratchArenaSpec&,
+                         const ScratchArenaSpec&) = default;
+};
+
+struct ScratchPlacement {
+  std::uint32_t buffer_id = 0;
+  std::string name;
+  ExecutionPhase phase = ExecutionPhase::kPrefill;
+  ExecutionTarget target = ExecutionTarget::kMetal;
+  std::uint32_t arena_id = 0;
+  std::uint64_t offset = 0;
+  std::uint64_t size_bytes = 0;
+  std::uint64_t alignment = 256;
+  std::int32_t first_step = 0;
+  std::int32_t last_step = 0;
+  bool whole_buffer = false;
+  bool cpu_visible = false;
+  bool metal_resident = true;
+  ScratchBufferRole role = ScratchBufferRole::kGeneral;
+  std::uint32_t slot_index = 0;
+  friend bool operator==(const ScratchPlacement&,
+                         const ScratchPlacement&) = default;
+};
+
+struct ScratchLayoutPlan {
+  std::vector<ScratchArenaSpec> arenas;
+  std::vector<ScratchPlacement> placements;
+  std::uint64_t total_metal_bytes = 0;
+  std::uint64_t total_ane_bytes = 0;
+  std::uint64_t total_bytes = 0;
+  std::uint64_t peak_live_metal_bytes = 0;
+  std::uint64_t peak_live_ane_bytes = 0;
+  bool prefill_decode_overlap = false;
+  std::uint32_t prediction_slots = 1;
+  std::uint32_t output_slots = 1;
+  std::uint32_t state_slots = 1;
+  std::uint32_t staging_slots = 1;
+  friend bool operator==(const ScratchLayoutPlan&,
+                         const ScratchLayoutPlan&) = default;
+};
+
+// Persisted physical allocation range for one non-alias state owner inside the
+// model's persistent state pool. Semantic aliases share `owner_id` and are
+// recorded in `alias_state_ids`. Driven directly into Metal state pool
+// allocation during `prepare()`.
+// Invariants:
+//  - `offset` is aligned to `alignment`.
+//  - `per_sequence_bytes` is the aligned per-sequence stride (including
+//    `fixed_metadata_bytes` and rounded up to `alignment`) so every sequence
+//    payload `offset + seq * per_sequence_bytes` satisfies `alignment`.
+//  - Combined physical state pool bytes across all buffers (including inter-
+//    owner alignment padding) never exceed `settings.cache_budget_bytes`.
+struct StateOwnerRange {
+  std::uint32_t owner_id = 0;
+  std::uint32_t primary_state_id = 0;
+  std::vector<std::uint32_t> alias_state_ids;
+  std::uint32_t buffer_index = 0;  // 0-based state pool buffer index.
+  std::uint64_t offset = 0;        // Aligned byte offset within that buffer.
+  std::uint64_t per_sequence_bytes = 0;
+  std::uint64_t total_bytes =
+      0;  // per_sequence_bytes * effective_max_sequences
+  std::uint64_t alignment = 1;
+  Encoding encoding = Encoding::kF16;
+  friend bool operator==(const StateOwnerRange&,
+                         const StateOwnerRange&) = default;
+};
+
+// One ordered scheduled operation inside a compiled prefill or decode phase
+// schedule, referencing logical graph op IDs, weight bindings, physical state
+// owner reads/writes, per-operation live scratch placements, and explicit step
+// dependencies.
+struct ScheduledStep {
+  std::uint32_t step_index = 0;
+  std::uint32_t graph_op_id = 0;
+  std::optional<std::uint32_t> layer;
+  GraphOpKind op_kind = GraphOpKind::kCustom;
+  std::string name;
+  ExecutionTarget target = ExecutionTarget::kMetal;
+  std::vector<std::uint32_t> weight_bindings;
+  std::vector<std::uint32_t> state_owner_reads;
+  std::vector<std::uint32_t> state_owner_writes;
+  std::vector<std::uint32_t> scratch_buffer_ids;
+  std::vector<std::uint32_t> dependencies;  // Preceding step_index values.
+  friend bool operator==(const ScheduledStep&, const ScheduledStep&) = default;
+};
+
+// Ordered phase schedule (fresh prefill, resumed prefill, retained Metal
+// fallback prefill, or decode) compiled from the LogicalGraph and persisted
+// inside the immutable ExecutionPlan.
+// Invariants:
+//  - `program_assets` lists the persisted program asset keys required by this
+//    compiled variant; every key is present in
+//    `ExecutionPlan::program_assets()`.
+//  - Output projection (`kOutputProjection`), sampling, and decode always
+//    target `ExecutionTarget::kMetal`.
+//  - Each step's `scratch_buffer_ids` contains only backed placements matching
+//    that step's execution target, consumer phase, and active `[first_step,
+//    last_step]` lifetime.
+struct PhaseSchedule {
+  ExecutionPhase phase = ExecutionPhase::kPrefill;
+  ExecutionTarget default_target = ExecutionTarget::kMetal;
+  std::vector<std::string> program_assets;
+  std::vector<ScheduledStep> steps;
+  friend bool operator==(const PhaseSchedule&, const PhaseSchedule&) = default;
+};
+
+// Derived weight asset identity bound into a persisted ExecutionPlan.
+struct TransformAssetBinding {
+  std::uint32_t transform_id = 0;
+  std::string derived_key;
+  std::uint64_t output_bytes = 0;
+  std::uint64_t alignment = 1;
+  Encoding output_encoding = Encoding::kF16;
+  bool metal_resident = true;
+  friend bool operator==(const TransformAssetBinding&,
+                         const TransformAssetBinding&) = default;
+};
+
+// Shared library preview for CLI and future server/UI prefill placement
+// selectors. Compares the requested policy against Metal-only execution at
+// identical workload limits without mutating store state.
+struct PrefillPlacementPreview {
+  AnePrefillPolicy requested_policy = AnePrefillPolicy::kAuto;
+  bool ane_available = false;
+  bool ane_fresh_eligible = false;
+  bool ane_resumed_eligible = false;
+  ExecutionTarget recommended_fresh_target = ExecutionTarget::kMetal;
+  ExecutionTarget recommended_resumed_target = ExecutionTarget::kMetal;
+  ExecutionTarget selected_fresh_target = ExecutionTarget::kMetal;
+  ExecutionTarget selected_resumed_target = ExecutionTarget::kMetal;
+  bool policy_accepted = true;
+  bool reload_required = false;
+  std::uint64_t metal_only_steady_bytes = 0;
+  std::uint64_t metal_only_peak_bytes = 0;
+  std::uint64_t selected_steady_bytes = 0;
+  std::uint64_t selected_peak_bytes = 0;
+  std::int64_t steady_delta_bytes = 0;
+  std::int64_t peak_delta_bytes = 0;
+  std::optional<MeasuredPlacementEvidence> measured_evidence;
+  std::vector<std::string> reasons;
+  friend bool operator==(const PrefillPlacementPreview&,
+                         const PrefillPlacementPreview&) = default;
+};
+
+namespace planning_internal {
+struct ExecutionPlanAccess;
+}  // namespace planning_internal
+
+// Persisted, immutable execution plan compiled during model configuration.
+// Distinct from a live `LoadPlan`: an ExecutionPlan contains only immutable
+// IDs, offsets, asset keys, state owner ranges, ordered phase schedules, layout
+// geometry, and byte requirements. Live eligibility, reservations, mappings,
+// leases and device buffers remain process-local.
+// Invariants:
+//  - Non-default-constructible and read-only after construction; callers cannot
+//    mutate settings, requirements, layout, schedules, or plan identity after
+//    configuration or load.
+//  - `plan_id()` is scoped to every effective schedule, asset, and storage
+//    dependency and excludes requested ANE policy choices that resolve to the
+//    same effective placement and layout.
+//  - Copying is O(1) and shares the immutable payload.
+class ExecutionPlan {
+ public:
+  ExecutionPlan() = delete;
+  ExecutionPlan(const ExecutionPlan&) = default;
+  ExecutionPlan& operator=(const ExecutionPlan&) = default;
+  ~ExecutionPlan() = default;
+
+  std::uint32_t format_version() const;
+  std::string_view plan_id() const;
+  std::string_view graph_id() const;
+  const models::ArtifactId& artifact_id() const;
+  const models::ModelSelection& selection() const;
+  std::string_view implementation_id() const;
+  std::uint32_t implementation_version() const;
+  std::string_view backend_compatibility_key() const;
+  std::uint64_t device_registry_id() const;
+  std::uint64_t device_page_size() const;
+  std::uint64_t device_max_buffer_length() const;
+  std::string_view os_build() const;
+  bool diagnostic_mode() const;
+  const WorkloadSettings& settings() const;
+  AnePrefillPolicy requested_ane_prefill_policy() const;
+  std::uint32_t effective_max_sequences() const;
+  const PrefillPlacementPreview& prefill_preview() const;
+  const std::optional<AnePrefillCapability>& ane_capability() const;
+  const MappedWeightPlan& mapped_source_weights() const;
+  const std::vector<TransformAssetBinding>& transform_assets() const;
+  const std::vector<std::string>& program_assets() const;
+  const ExecutionRequirements& requirements() const;
+  const std::vector<StateOwnerRange>& state_owner_ranges() const;
+  const PhaseSchedule& prefill_schedule() const;
+  const PhaseSchedule& resumed_prefill_schedule() const;
+  // Compiled Metal prefill schedule when Metal is selected for fresh/resumed
+  // prefill or retained as a fallback path; nullptr otherwise.
+  const PhaseSchedule* fallback_prefill_schedule() const;
+  // Selects the compiled prefill schedule matching `prefix_position` (0 for
+  // fresh, >0 for resumed) or the retained Metal fallback when requested and
+  // available.
+  const PhaseSchedule& select_prefill_schedule(
+      std::uint64_t prefix_position, bool use_metal_fallback = false) const;
+  const PhaseSchedule& decode_schedule() const;
+  const ScratchLayoutPlan& scratch_layout() const;
+  const std::optional<tokenizer::TokenizerResourceRequirements>&
+  tokenizer_resources() const;
+  const inference::HostStorageSpec& host_storage_spec() const;
+  const inference::HostStorageRequirements& host_storage_requirements() const;
+  const inference::SessionStorageSpec& session_storage_spec() const;
+  const inference::SessionStorageRequirements& session_storage_requirements()
+      const;
+  const MemoryEstimate& estimate() const;
+
+  friend bool operator==(const ExecutionPlan& lhs, const ExecutionPlan& rhs);
+
+  struct Data;
+
+ private:
+  friend struct planning_internal::ExecutionPlanAccess;
+  explicit ExecutionPlan(std::shared_ptr<const Data> data);
+
+  std::shared_ptr<const Data> data_;
+};
+
+// Lease-free configuration readiness status reported by catalog and CLI.
+// Distinct from artifact download, inspection, tokenizer readiness, and live
+// capacity eligibility.
+struct ConfigurationReadiness {
+  enum class Status : std::uint8_t {
+    kReady,         // Compatible persisted plan & assets exist for this host.
+    kMissing,       // No active configuration has been published yet.
+    kIncompatible,  // Persisted plan does not match device, OS, or assets.
+    kIncomplete,    // No runnable backend or complete cost data available.
+  };
+
+  Status status = Status::kMissing;
+  std::string plan_id;
+  std::string implementation_id;
+  AnePrefillPolicy ane_prefill_policy = AnePrefillPolicy::kAuto;
+  ExecutionTarget recommended_fresh_target = ExecutionTarget::kMetal;
+  ExecutionTarget selected_fresh_target = ExecutionTarget::kMetal;
+  ExecutionTarget selected_resumed_target = ExecutionTarget::kMetal;
+  std::string detail;
+  friend bool operator==(const ConfigurationReadiness&,
+                         const ConfigurationReadiness&) = default;
+};
+
+struct ConfigurationOutcome {
+  ConfigurationReadiness readiness;
+  std::optional<ExecutionPlan> plan;
+  std::optional<PrefillPlacementPreview> preview;
+  bool reused_graph = false;
+  bool reused_plan = false;
+  std::uint32_t transforms_executed = 0;
+  std::uint32_t transforms_reused = 0;
+  std::uint32_t program_assets_prepared = 0;
+  std::uint32_t program_assets_reused = 0;
+};
+
+// Derives the canonical Round 1 host and session storage specifications from
+// `model`, `WorkloadSettings`, effective concurrent worker count, and optional
+// compiled tokenizer resource requirements. Used identically by planning and
+// engine creation so planned and bound host storage agree byte-for-byte.
+inference::HostStorageSpec derive_host_storage_spec(
+    const models::ResolvedModel& model, const WorkloadSettings& settings,
+    std::uint32_t effective_max_sequences,
+    const std::optional<tokenizer::TokenizerResourceRequirements>&
+        tokenizer_resources);
+
+inference::SessionStorageSpec derive_session_storage_spec(
+    const WorkloadSettings& settings,
+    const inference::HostStorageSpec& host_spec);
+
+// Compiles an immutable LogicalGraph from a ResolvedModel.
+Result<LogicalGraph> compile_logical_graph(const models::ResolvedModel& model);
+
+// Loads an existing valid persisted LogicalGraph or compiles and atomically
+// publishes it under `derived/graphs/<graph_id>/graph.json`.
+Result<LogicalGraph> load_or_compile_logical_graph(
+    const models::ModelStore& store, const models::ResolvedModel& model,
+    bool* reused_out = nullptr);
+
+// Derives page-aligned, buffer-limit-compliant mapped spans for all
+// `kSourceBytes` placements in `requirements`. Each source file page is
+// charged once; gaps wrapped inside one span are included in `map_length` and
+// `total_mapped_bytes`. Used by both assessment and Metal preparation.
+Result<MappedWeightPlan> derive_mapped_weight_spans(
+    const models::ResolvedModel& model,
+    const ExecutionRequirements& requirements, std::uint64_t page_size,
+    std::uint64_t max_buffer_length);
+
+// Plans aligned scratch and handoff arenas from a backend schedule using
+// offline interval packing (Greedy-by-Size best-fit). Whole-buffer specs get
+// dedicated arena slots; views and async readers extend lifetime through
+// `last_step`; reuse occurs strictly after `last_step`.
+Result<ScratchLayoutPlan> plan_scratch_layout(
+    const ScratchScheduleSpec& schedule, std::uint64_t max_buffer_length);
+
+// Computes the exact prefill handoff contract for `suffix_tokens` > 0 valid
+// tokens starting at `prefix_position`. Selects fresh vs resumed placement
+// according to `plan.prefill_preview`, computes padded last-chunk counts, and
+// sets state position to P+N and final normalized row position to P+N-1.
+Result<PrefillHandoffContract> plan_prefill_handoff(
+    const ExecutionPlan& plan, std::uint64_t prefix_position,
+    std::uint64_t suffix_tokens);
+
+// Persists or loads the installation's fixed hardware/OS profile under
+// `derived/installation-profile.json`.
+Result<void> record_installation_profile(const models::ModelStore& store,
+                                         const InstallationProfile& profile);
+Result<std::optional<InstallationProfile>> load_installation_profile(
+    const models::ModelStore& store);
+
+// Lease-free readiness inspection for the active persisted configuration of
+// `(artifact_id, selection)` on `device`. When `registry` is provided, also
+// verifies that a compatible execution implementation is installed.
+Result<ConfigurationReadiness> inspect_configuration_readiness(
+    const models::ModelStore& store, const models::ArtifactId& artifact_id,
+    const models::ModelSelection& selection, const DeviceCapabilities& device,
+    const ExecutionRegistry* registry = nullptr);
+
+// Read-only preview of prefill placement, memory impact and reload requirement
+// for `settings`. Never mutates the store or active configuration.
+Result<PrefillPlacementPreview> preview_configuration(
+    const models::ModelStore& store, const models::ResolvedModel& model,
+    const DeviceCapabilities& device, const ExecutionRegistry& registry,
+    const WorkloadSettings& settings,
+    std::optional<tokenizer::TokenizerResourceRequirements>
+        tokenizer_resources = std::nullopt);
+
+// Configures one resolved model on the installed device: records the
+// installation profile, compiles/reuses the logical graph, plans layout and
+// placement, runs/reuses weight transforms and program assets for every
+// selected execution target, publishes the immutable ExecutionPlan, and only
+// then atomically switches the active configuration pointer. Failure, invalid
+// policy override, or cancellation leaves any prior active configuration
+// intact.
+Result<ConfigurationOutcome> configure_model(
+    const models::ModelStore& store, const models::ResolvedModel& model,
+    const DeviceCapabilities& device, const ExecutionRegistry& registry,
+    const WorkloadSettings& settings, const std::stop_token& stop,
+    std::optional<tokenizer::TokenizerResourceRequirements>
+        tokenizer_resources = std::nullopt);
+
+// Loads the active persisted ExecutionPlan for `(model, selection)` and
+// validates compatibility with `model`, `device`, the installed `registry`
+// (implementation id, version, and backend compatibility key), and referenced
+// derived assets. When `allow_local_rebuild` is true and a dependency, device,
+// or backend version changed, rebuilds or refreshes locally using `registry`
+// before returning. When `registry` has no runnable backend, fails with
+// `ErrorCode::kIncompleteAssessment`. Never recompiles or transforms on a
+// matching healthy load.
+Result<ExecutionPlan> load_active_configuration(
+    const models::ModelStore& store, const models::ResolvedModel& model,
+    const DeviceCapabilities& device, const ExecutionRegistry& registry,
+    bool allow_local_rebuild = false, const std::stop_token& stop = {},
+    std::optional<tokenizer::TokenizerResourceRequirements>
+        tokenizer_resources = std::nullopt);
+
+}  // namespace metallm::runtime
+
+#endif  // METALLM_RUNTIME_EXECUTION_PLAN_HPP_

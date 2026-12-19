@@ -25,6 +25,7 @@
 #include "metallm/tokenizer/tokenizer.hpp"
 #include "models/store/store_internal.hpp"
 #include "support/fixtures.hpp"
+#include "support/minimal_tokenizer_fixture.hpp"
 
 namespace metallm::inference {
 namespace {
@@ -49,65 +50,12 @@ std::pair<ResolvedModel, std::shared_ptr<const PreparedTokenizer>>
 make_session_test_model(const ModelStore& store,
                         std::vector<StateSpec> states = {},
                         std::uint64_t max_context = 512) {
-  static constexpr auto kByteToCp = [] {
-    std::array<std::uint32_t, 256> t{};
-    std::array<bool, 256> direct{};
-    for (std::uint32_t b = 0x21; b <= 0x7E; ++b) {
-      direct[b] = true;
-      t[b] = b;
-    }
-    for (std::uint32_t b = 0xA1; b <= 0xAC; ++b) {
-      direct[b] = true;
-      t[b] = b;
-    }
-    for (std::uint32_t b = 0xAE; b <= 0xFF; ++b) {
-      direct[b] = true;
-      t[b] = b;
-    }
-    std::uint32_t next = 256;
-    for (std::uint32_t b = 0; b < 256; ++b) {
-      if (!direct[b]) t[b] = next++;
-    }
-    return t;
-  }();
-  auto esc = [](std::uint32_t cp) -> std::string {
-    if (cp == '"') return "\\\"";
-    if (cp == '\\') return "\\\\";
-    std::string out;
-    if (cp <= 0x7F) {
-      out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FF) {
-      out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else {
-      out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-    return out;
-  };
-  std::string tok_json = R"({
-    "normalizer": {"type": "NFC"},
-    "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
-    "decoder": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
-    "added_tokens": [
-      {"id": 256, "content": "<|endoftext|>", "special": true},
-      {"id": 257, "content": "<|im_start|>", "special": true},
-      {"id": 258, "content": "<|im_end|>", "special": true},
-      {"id": 259, "content": "<think>", "special": false},
-      {"id": 260, "content": "</think>", "special": false},
-      {"id": 261, "content": "      🤘  ", "special": false}
-    ],
-    "model": {"type": "BPE", "vocab": {)";
-  for (std::uint32_t b = 0; b < 256; ++b) {
-    if (b > 0) tok_json.push_back(',');
-    tok_json.append("\"" + esc(kByteToCp[b]) + "\":" + std::to_string(b));
-  }
-  tok_json.append(R"(}, "merges": []}})");
-
-  const std::string cfg_json = R"({
-    "chat_template": "{% include 'metallm/qwen3' %}"
-  })";
+  const std::array<std::pair<std::string_view, bool>, 1> extra_tokens{{
+      {"      🤘  ", false},
+  }};
+  const std::string tok_json =
+      testing::minimal_qwen3_tokenizer_json(extra_tokens);
+  const std::string cfg_json = testing::minimal_qwen3_tokenizer_config_json();
 
   std::vector<models::store_internal::StagedFile> staged;
   for (const auto& [name, content] :
@@ -1814,75 +1762,134 @@ TEST(SessionContractTest,
   auto [model, tok] =
       make_session_test_model(*store, make_single_kv_state(), 256);
 
-  class GateRaceExecutor final : public TurnExecutor {
+  // Bounded CV synchronization at the executor boundary: makes zero
+  // assumptions about predicate evaluation counts, callback strategy, or
+  // wall-clock sleeps.
+  class GateSyncExecutor final : public TurnExecutor {
    public:
     enum class Mode : std::uint8_t {
-      kCancelDuringEntry,
+      kAlreadyStopped,
+      kCancelRacingWait,
       kNormalWakeup,
       kNormalReply
     };
-    mutable std::atomic<Mode> mode{Mode::kCancelDuringEntry};
-    mutable std::atomic<bool> in_entry_pred{false};
+
+    mutable std::atomic<Mode> mode{Mode::kAlreadyStopped};
+    mutable std::mutex gate_mu;
+    mutable std::condition_variable gate_cv;
+    mutable bool entered_executor = false;
+    mutable bool allow_entry_wait = false;
+    mutable bool ready_for_signal = false;
+    mutable bool producer_signalled = false;
     mutable std::atomic<bool> lock_held_on_return{false};
     mutable std::atomic<bool> wait_returned_value{false};
-    mutable std::atomic<bool> already_stopped_lock_held{false};
+
+    void reset_gates() const {
+      const std::scoped_lock lk(gate_mu);
+      entered_executor = false;
+      allow_entry_wait = false;
+      ready_for_signal = false;
+      producer_signalled = false;
+      lock_held_on_return.store(false, std::memory_order_release);
+      wait_returned_value.store(false, std::memory_order_release);
+    }
 
     Result<void> run_turn(const TurnExecutionInput& input,
                           TurnExecutionSink& sink,
                           const TurnCancellation& stop) const override {
       sink.on_prefill_complete(input.prompt_tokens.size());
       const Mode m = mode.load(std::memory_order_acquire);
-      if (m == Mode::kCancelDuringEntry) {
+
+      if (m == Mode::kAlreadyStopped) {
+        {
+          std::unique_lock lk(gate_mu);
+          entered_executor = true;
+          gate_cv.notify_all();
+          gate_cv.wait_for(lk, std::chrono::seconds(5),
+                           [&] { return allow_entry_wait; });
+        }
         std::mutex mtx;
         std::condition_variable cv;
         std::unique_lock lock(mtx);
-        unsigned checks = 0;
-        const bool res = stop.wait(cv, lock, [&] {
-          if (++checks == 2) {
-            // Arrived right after callback registration, before cv.wait().
-            // Signal caller to cancel and wait until stop is requested so the
-            // cancelling thread enters callback execution while we hold `mtx`.
-            in_entry_pred.store(true, std::memory_order_release);
-            while (!stop.stop_requested()) {
-              std::this_thread::yield();
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
-          }
-          return false;
-        });
+        const bool res = stop.wait(cv, lock, [] { return false; });
         lock_held_on_return.store(lock.owns_lock(), std::memory_order_release);
         wait_returned_value.store(res, std::memory_order_release);
-
-        // Calling wait() when stop is already requested must return false
-        // immediately without invoking an inline callback under `lock`.
-        const bool already = stop.wait(cv, lock, [] { return false; });
-        already_stopped_lock_held.store(!already && lock.owns_lock(),
-                                        std::memory_order_release);
         return {};
       }
+
+      if (m == Mode::kCancelRacingWait) {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::unique_lock lock(mtx);
+        {
+          const std::scoped_lock lk(gate_mu);
+          entered_executor = true;
+        }
+        gate_cv.notify_all();
+        const bool res = stop.wait(cv, lock, [] { return false; });
+        lock_held_on_return.store(lock.owns_lock(), std::memory_order_release);
+        wait_returned_value.store(res, std::memory_order_release);
+        return {};
+      }
+
       if (m == Mode::kNormalWakeup) {
         std::mutex mtx;
         std::condition_variable cv;
         bool ready = false;
-        std::thread producer([&] {
-          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        struct ProducerGuard {
+          std::mutex* gmu = nullptr;
+          std::condition_variable* gcv = nullptr;
+          bool* gflag = nullptr;
+          std::thread th;
+          ~ProducerGuard() {
+            if (gmu != nullptr && gflag != nullptr) {
+              {
+                const std::scoped_lock lk(*gmu);
+                *gflag = true;
+              }
+              gcv->notify_all();
+            }
+            if (th.joinable()) {
+              th.join();
+            }
+          }
+        } prod_guard{&gate_mu, &gate_cv, &ready_for_signal, {}};
+
+        prod_guard.th = std::thread([&] {
+          {
+            std::unique_lock lk(gate_mu);
+            gate_cv.wait_for(lk, std::chrono::seconds(5),
+                             [&] { return ready_for_signal; });
+          }
           {
             const std::scoped_lock lk(mtx);
             ready = true;
           }
           cv.notify_one();
+          {
+            const std::scoped_lock lk(gate_mu);
+            producer_signalled = true;
+          }
+          gate_cv.notify_all();
         });
+
         std::unique_lock lock(mtx);
+        {
+          const std::scoped_lock lk(gate_mu);
+          ready_for_signal = true;
+        }
+        gate_cv.notify_all();
         const bool res = stop.wait(cv, lock, [&] { return ready; });
         lock_held_on_return.store(lock.owns_lock(), std::memory_order_release);
         wait_returned_value.store(res, std::memory_order_release);
         lock.unlock();
-        producer.join();
+        prod_guard.th.join();
         for (const std::uint32_t id : bytes_as_tokens("woke")) {
           if (!sink.on_token(id, true)) break;
         }
         return {};
       }
+
       for (const std::uint32_t id : bytes_as_tokens("reused")) {
         if (!sink.on_token(id, true)) break;
       }
@@ -1890,7 +1897,7 @@ TEST(SessionContractTest,
     }
   };
 
-  auto exec = std::make_shared<GateRaceExecutor>();
+  auto exec = std::make_shared<GateSyncExecutor>();
   EngineConfig cfg;
   cfg.model = model;
   cfg.tokenizer = tok;
@@ -1902,56 +1909,228 @@ TEST(SessionContractTest,
   ASSERT_TRUE(engine);
   auto sess = (*engine)->open_session({}).value();
 
-  // 1. Cancellation arriving between callback registration and cv.wait().
-  for (int iter = 0; iter < 5; ++iter) {
-    exec->mode.store(GateRaceExecutor::Mode::kCancelDuringEntry,
-                     std::memory_order_release);
-    exec->in_entry_pred.store(false, std::memory_order_release);
-    exec->lock_held_on_return.store(false, std::memory_order_release);
-    exec->already_stopped_lock_held.store(false, std::memory_order_release);
-    auto h =
-        sess->submit(make_msg(MessageRole::kUser, "gate"), make_gen_opts(16));
-    ASSERT_TRUE(h) << h.error().detail;
-    while (!exec->in_entry_pred.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
+  // Declare `active_req` BEFORE `gate_guard` so on any ASSERT_* failure
+  // `~GateReleaseGuard()` wakes the executor BEFORE `~GenerationRequest()`
+  // cancels and waits for the worker to finish.
+  std::optional<GenerationRequest> active_req;
+  struct GateReleaseGuard {
+    std::shared_ptr<GateSyncExecutor> ex;
+    ~GateReleaseGuard() {
+      if (ex) {
+        {
+          const std::scoped_lock lk(ex->gate_mu);
+          ex->allow_entry_wait = true;
+          ex->ready_for_signal = true;
+        }
+        ex->gate_cv.notify_all();
+      }
     }
-    h->cancel();
-    const auto& r = h->wait();
+  } gate_guard{exec};
+
+  // 1. Already-requested stop before TurnCancellation::wait() returns false
+  // immediately while keeping caller's lock owned and rolling back session.
+  {
+    exec->reset_gates();
+    exec->mode.store(GateSyncExecutor::Mode::kAlreadyStopped,
+                     std::memory_order_release);
+    auto h =
+        sess->submit(make_msg(MessageRole::kUser, "pre"), make_gen_opts(16));
+    ASSERT_TRUE(h) << h.error().detail;
+    active_req.emplace(std::move(*h));
+    {
+      std::unique_lock lk(exec->gate_mu);
+      ASSERT_TRUE(exec->gate_cv.wait_for(
+          lk, std::chrono::seconds(5), [&] { return exec->entered_executor; }));
+    }
+    active_req->cancel();
+    {
+      const std::scoped_lock lk(exec->gate_mu);
+      exec->allow_entry_wait = true;
+    }
+    exec->gate_cv.notify_all();
+    const auto& r = active_req->wait();
     EXPECT_EQ(r.finish_reason, FinishReason::kCancelled);
     EXPECT_FALSE(r.turn_committed);
     EXPECT_TRUE(exec->lock_held_on_return.load(std::memory_order_acquire));
     EXPECT_FALSE(exec->wait_returned_value.load(std::memory_order_acquire));
-    EXPECT_TRUE(
-        exec->already_stopped_lock_held.load(std::memory_order_acquire));
+    active_req.reset();
+    std::array<PromptMessage, 4> msgs{};
+    auto count = sess->messages(msgs);
+    ASSERT_TRUE(count);
+    EXPECT_EQ(*count, 0U);
   }
 
-  // 2. Normal wakeup without cancellation preserves lock & returns true.
-  {
-    exec->mode.store(GateRaceExecutor::Mode::kNormalWakeup,
+  // 2. Cancellation racing entry into or pending inside TurnCancellation::wait
+  // completes without deadlock, preserves lock ownership, and rolls back.
+  for (int iter = 0; iter < 8; ++iter) {
+    exec->reset_gates();
+    exec->mode.store(GateSyncExecutor::Mode::kCancelRacingWait,
                      std::memory_order_release);
-    exec->lock_held_on_return.store(false, std::memory_order_release);
-    exec->wait_returned_value.store(false, std::memory_order_release);
+    auto h =
+        sess->submit(make_msg(MessageRole::kUser, "gate"), make_gen_opts(16));
+    ASSERT_TRUE(h) << h.error().detail;
+    active_req.emplace(std::move(*h));
+    {
+      std::unique_lock lk(exec->gate_mu);
+      ASSERT_TRUE(exec->gate_cv.wait_for(
+          lk, std::chrono::seconds(5), [&] { return exec->entered_executor; }));
+    }
+    active_req->cancel();
+    const auto& r = active_req->wait();
+    EXPECT_EQ(r.finish_reason, FinishReason::kCancelled);
+    EXPECT_FALSE(r.turn_committed);
+    EXPECT_TRUE(exec->lock_held_on_return.load(std::memory_order_acquire));
+    EXPECT_FALSE(exec->wait_returned_value.load(std::memory_order_acquire));
+    active_req.reset();
+    std::array<PromptMessage, 4> msgs{};
+    auto count = sess->messages(msgs);
+    ASSERT_TRUE(count);
+    EXPECT_EQ(*count, 0U);
+  }
+
+  // 3. Normal predicate wakeup without cancellation preserves lock & commits.
+  {
+    exec->reset_gates();
+    exec->mode.store(GateSyncExecutor::Mode::kNormalWakeup,
+                     std::memory_order_release);
     auto h =
         sess->submit(make_msg(MessageRole::kUser, "wake"), make_gen_opts(16));
     ASSERT_TRUE(h) << h.error().detail;
-    const auto& r = h->wait();
+    active_req.emplace(std::move(*h));
+    const auto& r = active_req->wait();
     EXPECT_EQ(r.finish_reason, FinishReason::kEosToken);
     EXPECT_EQ(r.assistant_text, "woke");
     EXPECT_TRUE(r.turn_committed);
     EXPECT_TRUE(exec->lock_held_on_return.load(std::memory_order_acquire));
     EXPECT_TRUE(exec->wait_returned_value.load(std::memory_order_acquire));
+    active_req.reset();
   }
 
-  // 3. Subsequent worker reuse on the same single-slot engine succeeds cleanly.
+  // 4. Subsequent worker reuse on the same single-slot engine succeeds cleanly.
   {
-    exec->mode.store(GateRaceExecutor::Mode::kNormalReply,
+    exec->reset_gates();
+    exec->mode.store(GateSyncExecutor::Mode::kNormalReply,
                      std::memory_order_release);
     auto h =
         sess->submit(make_msg(MessageRole::kUser, "after"), make_gen_opts(16));
     ASSERT_TRUE(h) << h.error().detail;
-    const auto& r = h->wait();
+    active_req.emplace(std::move(*h));
+    const auto& r = active_req->wait();
     EXPECT_EQ(r.finish_reason, FinishReason::kEosToken);
     EXPECT_EQ(r.assistant_text, "reused");
+    EXPECT_TRUE(r.turn_committed);
+    active_req.reset();
+  }
+}
+
+// Contract: on a single-worker, single-slot engine, retaining a completed
+// GenerationRequest keeps its result views readable and legitimately refuses
+// concurrent submission with kBusy; releasing the completed request makes the
+// single slot immediately reusable on the next submit across both cancelled
+// (leaving history unchanged) and successful turns without sleeps or retries.
+TEST(SessionContractTest,
+     SingleSlotImmediatelyReusableAfterReleaseAndHonorsRetainedHandle) {
+  testing::TempDir dir;
+  auto store = ModelStore::open({.model_directory = dir.path(), .limits = {}});
+  ASSERT_TRUE(store);
+  auto [model, tok] =
+      make_session_test_model(*store, make_single_kv_state(), 1024);
+
+  class SwitchableExecutor final : public TurnExecutor {
+   public:
+    mutable std::atomic<bool> fail_cancelled{false};
+    Result<void> run_turn(const TurnExecutionInput& input,
+                          TurnExecutionSink& sink,
+                          const TurnCancellation&) const override {
+      if (fail_cancelled.load(std::memory_order_acquire)) {
+        return std::unexpected(Error{.stage = Stage::kInference,
+                                     .code = ErrorCode::kCancelled,
+                                     .retryability = Retryability::kTransient,
+                                     .artifact = {},
+                                     .file = {},
+                                     .detail = "cancelled"});
+      }
+      sink.on_prefill_complete(input.prompt_tokens.size());
+      for (const std::uint32_t id : bytes_as_tokens("ok")) {
+        if (!sink.on_token(id, true)) break;
+      }
+      return {};
+    }
+  };
+
+  auto exec = std::make_shared<SwitchableExecutor>();
+  EngineConfig cfg;
+  cfg.model = model;
+  cfg.tokenizer = tok;
+  cfg.worker_limit = 1;
+  cfg.max_in_flight_requests = 1;
+  cfg.max_context_tokens = 1024;
+  cfg.executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+  auto sess = (*engine)->open_session({}).value();
+
+  // 1. Retaining a completed GenerationRequest keeps its slot pinned (genuine
+  // exhaustion returns kBusy) and result views readable until released.
+  {
+    auto held =
+        sess->submit(make_msg(MessageRole::kUser, "first"), make_gen_opts(16));
+    ASSERT_TRUE(held) << held.error().detail;
+    const GenerationResult& r = held->wait();
+    EXPECT_EQ(r.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(r.assistant_text, "ok");
+    EXPECT_TRUE(r.turn_committed);
+
+    auto busy = sess->submit(make_msg(MessageRole::kUser, "blocked"),
+                             make_gen_opts(16));
+    ASSERT_FALSE(busy);
+    EXPECT_EQ(busy.error().code, ErrorCode::kBusy);
+    EXPECT_EQ(r.assistant_text, "ok");
+  }
+
+  // Immediately after `held` is destroyed, the single slot is reusable.
+  {
+    auto next =
+        sess->submit(make_msg(MessageRole::kUser, "second"), make_gen_opts(16));
+    ASSERT_TRUE(next) << next.error().detail;
+    const GenerationResult& r = next->wait();
+    EXPECT_EQ(r.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(r.assistant_text, "ok");
+    EXPECT_TRUE(r.turn_committed);
+  }
+
+  std::array<PromptMessage, 16> hist_buf{};
+  auto before_cancel_msgs = sess->messages(hist_buf);
+  ASSERT_TRUE(before_cancel_msgs);
+  EXPECT_EQ(*before_cancel_msgs, 4U);
+
+  // 2. Repeated immediate reuse after cancelled turns: zero kBusy refusals,
+  // history unchanged across all cancellations.
+  exec->fail_cancelled.store(true, std::memory_order_release);
+  for (int i = 0; i < 200; ++i) {
+    auto req =
+        sess->submit(make_msg(MessageRole::kUser, "c"), make_gen_opts(16));
+    ASSERT_TRUE(req) << "unexpected refusal on cancelled turn " << i << ": "
+                     << req.error().detail;
+    const GenerationResult& r = req->wait();
+    EXPECT_EQ(r.finish_reason, FinishReason::kCancelled);
+    EXPECT_FALSE(r.turn_committed);
+  }
+  auto after_cancel_msgs = sess->messages(hist_buf);
+  ASSERT_TRUE(after_cancel_msgs);
+  EXPECT_EQ(*after_cancel_msgs, 4U);
+
+  // 3. Repeated immediate reuse after successful turns on a fresh session.
+  exec->fail_cancelled.store(false, std::memory_order_release);
+  auto sess2 = (*engine)->open_session({}).value();
+  for (int i = 0; i < 20; ++i) {
+    auto req =
+        sess2->submit(make_msg(MessageRole::kUser, "s"), make_gen_opts(8));
+    ASSERT_TRUE(req) << "unexpected refusal on successful turn " << i << ": "
+                     << req.error().detail;
+    const GenerationResult& r = req->wait();
+    EXPECT_EQ(r.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(r.assistant_text, "ok");
     EXPECT_TRUE(r.turn_committed);
   }
 }

@@ -3,9 +3,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -17,8 +19,8 @@
 
 namespace metallm::runtime {
 
-// Facts about the Metal device reported by the system. These are reported
-// ceilings and budgets, not guaranteed allocation capacity.
+// Facts about the Metal device and installed Mac reported by the system.
+// These are reported ceilings and budgets, not guaranteed allocation capacity.
 struct DeviceCapabilities {
   std::string name;
   std::uint64_t registry_id = 0;
@@ -27,10 +29,175 @@ struct DeviceCapabilities {
   std::uint64_t max_buffer_length = 0;
   std::uint64_t recommended_max_working_set = 0;
   std::uint64_t page_size = 0;  // Host VM page size.
+  // Total physical unified RAM reported by the OS (0 when unspecified in
+  // synthetic tests).
+  std::uint64_t unified_memory_bytes = 0;
+  // OS build identifier (e.g. macOS kern.osversion) used for backend and
+  // compiled-asset compatibility scoping.
+  std::string os_build;
+  friend bool operator==(const DeviceCapabilities&,
+                         const DeviceCapabilities&) = default;
 };
 
-// Queries the system default Metal device. kNotFound without a device.
+// Fixed hardware and OS profile recorded for one metallm installation.
+struct InstallationProfile {
+  DeviceCapabilities device;
+  std::uint32_t abi_version = 1;
+  friend bool operator==(const InstallationProfile&,
+                         const InstallationProfile&) = default;
+};
+
+// Queries the system default Metal device and host OS/memory facts.
+// Returns kNotFound without a Metal device.
 Result<DeviceCapabilities> query_default_device();
+
+// User-facing ANE prefill policy shared by the library, CLI, and server/UI.
+enum class AnePrefillPolicy : std::uint8_t {
+  kAuto,      // Default: follow planner recommendation (Metal absent evidence).
+  kEnabled,   // Prefer full ANE prefill for eligible prompts; reject if none.
+  kDisabled,  // Use Metal exclusively; reserve zero ANE memory.
+};
+
+std::string_view ane_prefill_policy_name(AnePrefillPolicy policy) noexcept;
+std::optional<AnePrefillPolicy> parse_ane_prefill_policy(
+    std::string_view text) noexcept;
+
+enum class ExecutionTarget : std::uint8_t {
+  kMetal,
+  kAne,
+};
+
+enum class ExecutionPhase : std::uint8_t {
+  kPrefill,
+  kDecode,
+  kProjectAndSample,
+  kHandoff,
+};
+
+std::string_view execution_target_name(ExecutionTarget target) noexcept;
+std::string_view execution_phase_name(ExecutionPhase phase) noexcept;
+
+// Measured placement evidence supplied by a backend or benchmark profile for
+// a specific shape and concurrency envelope. Absent evidence, `kAuto` defaults
+// to Metal without inventing thresholds or benchmark data.
+struct MeasuredPlacementEvidence {
+  bool prefers_ane_fresh = false;
+  bool prefers_ane_resumed = false;
+  std::optional<double> ane_ttft_ms;
+  std::optional<double> metal_ttft_ms;
+  std::optional<double> ongoing_decode_p95_delta_ms;
+  std::optional<double> transfer_cost_ms;
+  std::string rationale;
+  friend bool operator==(const MeasuredPlacementEvidence&,
+                         const MeasuredPlacementEvidence&) = default;
+};
+
+// Full-phase ANE prefill capability declared by an ExecutionImplementation for
+// one resolved model, device and shape envelope.
+// Invariants:
+//  - Full ANE prefill requires complete graph coverage, export of every
+//    physical state owner to Metal, export of the final normalized hidden row,
+//    last-chunk padding masking, and positive chunk length.
+//  - Prefix import from Metal for resumed turns is gated independently via
+//    `imports_prefix_from_metal`.
+//  - Output projection, sampling and decode always stay on Metal.
+//  - `ane_weight_bytes` is charged separately from Metal weights unless
+//    `shares_resident_weights_with_metal` is true.
+struct AnePrefillCapability {
+  bool full_graph_coverage = false;
+  bool exports_all_state_to_metal = false;
+  bool exports_final_normalized_row = false;
+  bool masks_last_chunk_padding = false;
+  bool imports_prefix_from_metal = false;
+  bool direct_shared_backing = false;
+  std::uint32_t max_chunk_tokens = 0;
+  std::uint64_t ane_weight_bytes = 0;
+  bool shares_resident_weights_with_metal = false;
+  std::uint64_t ane_scratch_bytes = 0;
+  std::uint64_t handoff_staging_bytes = 0;
+  std::uint64_t retained_metal_fallback_bytes = 0;
+  std::uint64_t ane_preparation_peak_bytes = 0;
+  std::uint32_t max_concurrent_predictions = 1;
+  std::uint32_t output_handoff_slots = 1;
+  std::uint32_t state_transfer_slots = 1;
+  std::uint32_t staging_slots = 1;
+  bool supports_overlap_with_decode = false;
+  std::optional<MeasuredPlacementEvidence> measured_evidence;
+  std::string ineligibility_reason;
+  friend bool operator==(const AnePrefillCapability&,
+                         const AnePrefillCapability&) = default;
+};
+
+// Exact logical handoff contract for a prompt suffix of N > 0 valid tokens
+// starting at prefix position P.
+struct PrefillHandoffContract {
+  std::uint64_t prefix_position = 0;
+  std::uint64_t suffix_tokens = 0;
+  std::uint32_t chunk_tokens = 0;
+  std::uint32_t chunk_count = 0;
+  std::uint32_t last_chunk_valid_tokens = 0;
+  std::uint32_t last_chunk_padding_tokens = 0;
+  std::uint64_t state_position_after = 0;           // P + N
+  std::uint64_t final_normalized_row_position = 0;  // P + N - 1
+  ExecutionTarget prefill_target = ExecutionTarget::kMetal;
+  ExecutionTarget projection_and_decode_target = ExecutionTarget::kMetal;
+  bool imports_retained_prefix = false;
+  bool direct_shared_backing = false;
+  bool masks_last_chunk_padding = true;
+  bool independent_decode_runnable_during_handoff = true;
+  friend bool operator==(const PrefillHandoffContract&,
+                         const PrefillHandoffContract&) = default;
+};
+
+// Functional slot role for a scratch/handoff buffer when a backend declares
+// concurrent prediction, output handoff, state transfer, or staging slots.
+enum class ScratchBufferRole : std::uint8_t {
+  kGeneral,
+  kPrediction,
+  kOutputHandoff,
+  kStateTransfer,
+  kStaging,
+};
+
+// One transient workspace / handoff / staging buffer declared by a backend
+// schedule for offline interval-packed offset assignment.
+// Invariants:
+//  - `size_bytes > 0`, `alignment` is a power of two >= 1, and
+//    `first_step <= last_step`.
+//  - Any view or outstanding async reader extends `last_step` to its final
+//    ordered consumer; reuse occurs strictly after `last_step`.
+//  - `whole_buffer_required == true` assigns a dedicated buffer slot rather
+//    than suballocating an offset inside a shared arena.
+//  - Simultaneous slots sharing a non-general `role` are placed in disjoint
+//    backing ranges and never alias one another.
+struct ScratchBufferSpec {
+  std::uint32_t id = 0;
+  std::string name;
+  ExecutionPhase phase = ExecutionPhase::kPrefill;
+  ExecutionTarget target = ExecutionTarget::kMetal;
+  std::uint64_t size_bytes = 0;
+  std::uint64_t alignment = 256;
+  std::int32_t first_step = 0;
+  std::int32_t last_step = 0;
+  bool whole_buffer_required = false;
+  bool cpu_visible = false;
+  bool metal_resident = true;
+  ScratchBufferRole role = ScratchBufferRole::kGeneral;
+  std::uint32_t slot_index = 0;
+  friend bool operator==(const ScratchBufferSpec&,
+                         const ScratchBufferSpec&) = default;
+};
+
+struct ScratchScheduleSpec {
+  std::vector<ScratchBufferSpec> buffers;
+  bool allow_prefill_decode_overlap = false;
+  std::uint32_t prediction_slots = 1;
+  std::uint32_t output_slots = 1;
+  std::uint32_t state_slots = 1;
+  std::uint32_t staging_slots = 1;
+  friend bool operator==(const ScratchScheduleSpec&,
+                         const ScratchScheduleSpec&) = default;
+};
 
 // One named source tensor input consumed by a weight transformation (e.g.,
 // primary weight plus quantization scale and zero-point tensors).
@@ -156,16 +323,35 @@ struct ExecutionRequirements {
   std::vector<StateRequirement> state;
   std::uint64_t host_overhead_bytes = 0;          // Steady host overhead.
   std::uint64_t transient_preparation_bytes = 0;  // Peak during transforms.
+  // False when backend costs are missing or unmeasured for this model/device,
+  // causing assessment to report Status::kIncomplete rather than guessing.
+  bool costs_complete = true;
+  std::string missing_cost_reason;
+};
+
+// Opaque RAII handle representing one backend-bound prepared program asset
+// (e.g., compiled Metal pipeline library or Core ML program handle) retained
+// by a `PreparedModel` for its full lifetime (and kept alive by `ActiveUse`).
+class PreparedProgramAsset {
+ public:
+  virtual ~PreparedProgramAsset() = default;
+  virtual std::string_view asset_key() const = 0;
 };
 
 // A set of kernels (or a framework runtime) able to execute resolved models.
-// Implementations are registered explicitly; their transforms and scratch
-// requirements define the representation preparation produces.
+// Implementations are registered explicitly; their transforms, schedules and
+// scratch requirements define the representation configuration persists and
+// preparation binds.
 class ExecutionImplementation {
  public:
   virtual ~ExecutionImplementation() = default;
   virtual std::string_view id() const = 0;
   virtual std::uint32_t version() const = 0;
+
+  // Stable backend/compiler/OS compatibility identity included in persisted
+  // execution plan keys. Defaults to `<id>@v<version>:<os_build>`.
+  virtual std::string backend_compatibility_key(
+      const DeviceCapabilities& device) const;
 
   // kUnsupported, with the reason, when this implementation cannot run the
   // model on the device.
@@ -176,6 +362,39 @@ class ExecutionImplementation {
   // Scratch and staging bytes for the envelope.
   virtual Result<std::uint64_t> scratch_bytes(
       const models::ResolvedModel& model, const ShapeEnvelope& shape) const = 0;
+
+  // Detailed scratch buffer schedule with lifetimes, alignments and allowed
+  // overlap. Defaults to a single Metal workspace sized by `scratch_bytes()`.
+  virtual Result<ScratchScheduleSpec> scratch_schedule(
+      const models::ResolvedModel& model, const ShapeEnvelope& shape,
+      ExecutionTarget prefill_target) const;
+
+  // Optional full-phase ANE prefill capability for this model, device and
+  // envelope. Returns std::nullopt when ANE prefill is not supported.
+  virtual std::optional<AnePrefillCapability> ane_prefill_capability(
+      const models::ResolvedModel& model, const DeviceCapabilities& device,
+      const ShapeEnvelope& shape) const;
+
+  // Optional ahead-of-time program preparation hook invoked during
+  // configuration (not on matching repeat loads) for every selected execution
+  // target (both fresh and resumed targets when distinct). Returns stable
+  // derived asset keys published under `derived_root`.
+  virtual Result<std::vector<std::string>> prepare_program_assets(
+      const models::ResolvedModel& model, const DeviceCapabilities& device,
+      const ShapeEnvelope& shape, ExecutionTarget prefill_target,
+      const std::filesystem::path& derived_root,
+      const std::stop_token& stop) const;
+
+  // Binds one persisted program asset referenced by
+  // `ExecutionPlan::program_assets()` during `prepare()`. The default
+  // implementation validates `asset_key`, verifies the asset exists under
+  // `derived_root`, and retains a read-only handle to the backing file or
+  // directory, failing with kNotFound/kIntegrity if missing or invalid.
+  virtual Result<std::shared_ptr<const PreparedProgramAsset>>
+  bind_program_asset(const models::ResolvedModel& model,
+                     const std::filesystem::path& derived_root,
+                     std::string_view asset_key,
+                     const std::stop_token& stop) const;
 
   // Writes the transformed representation for one TransformOutputSpec. Called
   // once per unique TransformOutputSpec; `inputs` matches `output.inputs` in

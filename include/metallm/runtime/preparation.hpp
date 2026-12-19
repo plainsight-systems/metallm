@@ -9,6 +9,7 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "metallm/core/error.hpp"
@@ -17,6 +18,10 @@
 #include "metallm/models/store.hpp"
 #include "metallm/runtime/execution.hpp"
 #include "metallm/runtime/planner.hpp"
+
+namespace metallm::inference {
+class InferenceEngine;
+}  // namespace metallm::inference
 
 namespace metallm::runtime {
 
@@ -34,20 +39,84 @@ struct PreparedWeight {
   std::uint64_t length;
 };
 
+// One preallocated scratch or handoff arena bound during model preparation.
+struct PreparedScratchArena {
+  std::uint32_t arena_id = 0;
+  ExecutionTarget target = ExecutionTarget::kMetal;
+  bool whole_buffer = false;
+  bool cpu_visible = false;
+  bool metal_resident = true;
+  std::uint32_t buffer = 0;  // Device buffer index when `metal_resident`.
+  std::uint64_t size_bytes = 0;
+};
+
+// One persistent state owner realized inside the prepared model's Metal state
+// pool buffers, driven directly from `LoadPlan::state_owner_ranges()`.
+struct PreparedStateOwnerRange {
+  std::uint32_t owner_id = 0;
+  std::uint32_t primary_state_id = 0;
+  std::vector<std::uint32_t> alias_state_ids;
+  std::uint32_t buffer = 0;  // Device buffer index in this PreparedModel.
+  std::uint64_t offset = 0;  // Aligned byte offset within `buffer`.
+  std::uint64_t per_sequence_bytes = 0;
+  std::uint64_t total_bytes = 0;
+  std::uint64_t alignment = 1;
+  Encoding encoding = Encoding::kF16;
+};
+
 // A model ready for admission. Owns, for its whole lifetime: the artifact
-// lease, every file mapping backing a no-copy buffer, derived assets and the
-// device buffers. Consumers that submit GPU work retain the shared pointer
-// until that work completes. Destruction releases buffers, mappings and the
-// artifact lease before releasing the steady reservation.
-class PreparedModel {
+// lease, every file mapping backing a no-copy buffer, derived assets, device
+// buffers (weights, state pool, and preallocated scratch arenas) and the
+// steady reservation.
+// Consumers submitting asynchronous GPU or ANE work acquire an `ActiveUse`
+// token, which keeps the `PreparedModel` (and thus its buffers, mappings,
+// artifact lease and steady reservation) alive until the last async use
+// completes, and allows unload/cancellation paths to wait via
+// `drain_active_uses()` before recycling storage.
+class PreparedModel : public std::enable_shared_from_this<PreparedModel> {
  public:
+  // Move-only RAII token representing one in-flight asynchronous use of this
+  // prepared model. Destroying the last ActiveUse notifies waiters in
+  // `drain_active_uses()` and releases the retaining reference.
+  class ActiveUse {
+   public:
+    ActiveUse() = default;
+    ActiveUse(ActiveUse&& other) noexcept;
+    ActiveUse& operator=(ActiveUse&& other) noexcept;
+    ActiveUse(const ActiveUse&) = delete;
+    ActiveUse& operator=(const ActiveUse&) = delete;
+    ~ActiveUse();
+
+    explicit operator bool() const noexcept { return model_ != nullptr; }
+    void release() noexcept;
+
+   private:
+    friend class PreparedModel;
+    explicit ActiveUse(std::shared_ptr<const PreparedModel> model) noexcept;
+    std::shared_ptr<const PreparedModel> model_;
+  };
+
   const models::ResolvedModel& model() const;
   const LoadPlan& plan() const;
+  std::string_view execution_plan_id() const;
   const std::vector<PreparedWeight>& weights() const;
+  const std::vector<PreparedScratchArena>& scratch_arenas() const;
+  const std::vector<PreparedStateOwnerRange>& state_owner_ranges() const;
+  const std::vector<std::shared_ptr<const PreparedProgramAsset>>&
+  bound_programs() const;
+  std::uint32_t state_pool_buffer_count() const;
+  std::uint64_t state_pool_bytes() const;
   std::uint32_t buffer_count() const;
   // Read-only view of the prepared bytes for a weight owned by this model.
   // Empty when `weight` does not lie within a shared buffer of this model.
   std::span<const std::byte> weight_bytes(const PreparedWeight& weight) const;
+
+  // Acquires an asynchronous-use token retaining this prepared model until the
+  // token is released or destroyed.
+  ActiveUse acquire_active_use() const;
+  std::uint64_t active_use_count() const noexcept;
+  // Blocks until all outstanding ActiveUse tokens have been released.
+  void drain_active_uses() const noexcept;
 
   struct State;
   explicit PreparedModel(std::unique_ptr<State> state);
@@ -56,25 +125,33 @@ class PreparedModel {
   PreparedModel& operator=(const PreparedModel&) = delete;
 
  private:
+  friend class metallm::inference::InferenceEngine;
+  bool try_bind_engine() const noexcept;
+  void unbind_engine() const noexcept;
+  bool try_charge_overlapping_host_bytes(std::uint64_t bytes) const noexcept;
+  void release_overlapping_host_bytes(std::uint64_t bytes) const noexcept;
+  void on_active_use_released() const noexcept;
+
   std::unique_ptr<State> state_;
 };
 
-// Maps or materializes weights per the immutable assessed `plan`, runs
-// implementation transforms (reusing a matching derived asset when present),
-// and creates device buffers. `plan` must match `model` (artifact and
-// selection), `implementation` and the live Metal device, and `reservation`
-// must be an active Phase::kPreparing reservation issued for `plan`; completed,
-// moved-from or mismatched reservations and plans are kInvalidArgument. Source
-// weights use no-copy shared buffers over page-aligned mapped ranges, split at
-// the device's buffer length limit. Each unique TransformOutputSpec runs once
-// from its named TransformInput views and its derived-asset cache key covers
-// all input digests, ranges, descriptors, selection, encoding, alignment,
-// transform parameters, implementation and device identity; multiple bindings
-// may reference views within one prepared transform buffer. On success, once
-// temporary preparation work finishes, `prepare()` transitions the reservation
-// to Phase::kSteady so transient preparation bytes are released and steady
-// capacity is retained by the PreparedModel. Failure or cancellation unwinds
-// every partial resource before releasing the entire reservation.
+// Maps or materializes weights per the immutable assessed `plan`, binds
+// precomputed derived transform assets directly into device buffers without a
+// full-size temporary host heap copy (falling back to running transforms only
+// when absent), binds every referenced `plan.program_assets()` via
+// `implementation.bind_program_asset()`, allocates the planned state pool
+// realizing `plan.state_owner_ranges()` and scratch arenas once, and validates
+// live device limits. `plan` must match `model` (artifact and selection),
+// `implementation` and the live Metal device, and `reservation` must be an
+// active Phase::kPreparing reservation issued for `plan`; completed, moved-from
+// or mismatched reservations and plans are kInvalidArgument. Source weights
+// bind the exact page-aligned mapped spans stored in
+// `plan.mapped_source_weights()`. On success, once temporary preparation work
+// finishes, `prepare()` transitions the reservation to Phase::kSteady so
+// transient preparation bytes are released on both unified and Metal budgets
+// while steady capacity is retained by the PreparedModel. Failure or
+// cancellation unwinds every partial resource before releasing the entire
+// reservation.
 Result<std::shared_ptr<const PreparedModel>> prepare(
     const models::ResolvedModel& model, const LoadPlan& plan,
     Reservation reservation, const ExecutionImplementation& implementation,

@@ -14,7 +14,7 @@ function(metallm_add_unit_test name)
         metallm::metallm metallm_build_options GTest::gtest_main)
     target_compile_definitions(${name} PRIVATE
         METALLM_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
-    gtest_discover_tests(${name} PROPERTIES LABELS unit DISCOVERY_TIMEOUT 30)
+    gtest_discover_tests(${name} PROPERTIES LABELS unit TIMEOUT 30 DISCOVERY_TIMEOUT 30)
     add_dependencies(metallm_unit_tests ${name})
 endfunction()
 

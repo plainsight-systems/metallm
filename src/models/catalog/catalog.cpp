@@ -1,6 +1,7 @@
 #include "metallm/models/catalog.hpp"
 
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -66,8 +67,9 @@ struct ModelCatalog::State {
 
   // The entry from the model index. Resolution runs on the recorded
   // description in memory; it reads no files and takes no lease.
-  Result<CatalogEntry> describe_entry(const ArtifactId& id,
-                                      const ModelSelection& selection) const {
+  Result<CatalogEntry> describe_entry(
+      const ArtifactId& id, const ModelSelection& selection,
+      const runtime::DeviceCapabilities* device) const {
     auto indexed = describe(store, id, parse_limits);
     if (!indexed) {
       return std::unexpected(indexed.error());
@@ -75,15 +77,54 @@ struct ModelCatalog::State {
     CatalogEntry entry{.manifest = std::move(indexed->manifest),
                        .inspection = std::move(indexed->inspection),
                        .resolution = std::nullopt,
-                       .tokenizer = std::nullopt};
+                       .tokenizer = std::nullopt,
+                       .configuration = std::nullopt};
     if (entry.inspection) {
       entry.resolution = adapters.resolve(*entry.inspection, selection);
       if (entry.resolution && *entry.resolution) {
         entry.tokenizer =
             tokenizer::inspect_compiled_tokenizer(store, **entry.resolution);
+        if (device != nullptr) {
+          auto readiness = runtime::inspect_configuration_readiness(
+              store, id, selection, *device);
+          if (readiness) {
+            entry.configuration = std::move(*readiness);
+          } else {
+            runtime::ConfigurationReadiness bad;
+            bad.status = runtime::ConfigurationReadiness::Status::kIncompatible;
+            bad.detail = std::string(readiness.error().detail.view());
+            entry.configuration = std::move(bad);
+          }
+        }
       }
     }
     return entry;
+  }
+
+  Result<std::pair<ResolvedModel,
+                   std::optional<tokenizer::TokenizerResourceRequirements>>>
+  resolve_for_planning(const ArtifactId& id,
+                       const ModelSelection& selection) const {
+    auto described = describe_entry(id, selection, nullptr);
+    if (!described) {
+      return std::unexpected(described.error());
+    }
+    if (!described->inspection) {
+      return std::unexpected(described->inspection.error());
+    }
+    const auto& resolution = described->resolution;
+    if (!resolution.has_value()) {
+      return internal::fail(Stage::kAdaptation, ErrorCode::kInconsistent,
+                            "inspected artifact has no resolution result");
+    }
+    if (!resolution->has_value()) {
+      return std::unexpected(resolution->error());
+    }
+    std::optional<tokenizer::TokenizerResourceRequirements> tok_resources;
+    if (described->tokenizer && described->tokenizer->asset) {
+      tok_resources = described->tokenizer->asset->resources;
+    }
+    return std::make_pair(resolution->value(), tok_resources);
   }
 };
 
@@ -110,10 +151,36 @@ Result<std::vector<CatalogEntry>> ModelCatalog::entries(
       return internal::fail(Stage::kInspection, ErrorCode::kCancelled,
                             "catalog listing was cancelled");
     }
-    auto entry = state_->describe_entry(id, selection);
+    auto entry = state_->describe_entry(id, selection, nullptr);
     if (!entry) {
       if (entry.error().code == ErrorCode::kNotFound) {
-        continue;  // Removed since it was listed.
+        continue;
+      }
+      return std::unexpected(entry.error());
+    }
+    result.push_back(std::move(*entry));
+  }
+  return result;
+}
+
+Result<std::vector<CatalogEntry>> ModelCatalog::entries(
+    const std::stop_token& stop, const ModelSelection& selection,
+    const runtime::DeviceCapabilities& device) const {
+  auto ids = state_->store.list();
+  if (!ids) {
+    return std::unexpected(ids.error());
+  }
+  std::vector<CatalogEntry> result;
+  result.reserve(ids->size());
+  for (const ArtifactId& id : *ids) {
+    if (stop.stop_requested()) {
+      return internal::fail(Stage::kInspection, ErrorCode::kCancelled,
+                            "catalog listing was cancelled");
+    }
+    auto entry = state_->describe_entry(id, selection, &device);
+    if (!entry) {
+      if (entry.error().code == ErrorCode::kNotFound) {
+        continue;
       }
       return std::unexpected(entry.error());
     }
@@ -128,7 +195,96 @@ Result<CatalogEntry> ModelCatalog::entry(const ArtifactId& id) const {
 
 Result<CatalogEntry> ModelCatalog::entry(
     const ArtifactId& id, const ModelSelection& selection) const {
-  return state_->describe_entry(id, selection);
+  return state_->describe_entry(id, selection, nullptr);
+}
+
+Result<CatalogEntry> ModelCatalog::entry(
+    const ArtifactId& id, const ModelSelection& selection,
+    const runtime::DeviceCapabilities& device) const {
+  return state_->describe_entry(id, selection, &device);
+}
+
+Result<runtime::PrefillPlacementPreview> ModelCatalog::preview_configuration(
+    const ArtifactId& id, const ModelSelection& selection,
+    const runtime::DeviceCapabilities& device,
+    const runtime::ExecutionRegistry& registry,
+    const runtime::WorkloadSettings& settings) const {
+  auto resolved = state_->resolve_for_planning(id, selection);
+  if (!resolved) {
+    return std::unexpected(resolved.error());
+  }
+  return runtime::preview_configuration(state_->store, resolved->first, device,
+                                        registry, settings, resolved->second);
+}
+
+Result<runtime::ConfigurationOutcome> ModelCatalog::configure(
+    const ArtifactId& id, const ModelSelection& selection,
+    const runtime::DeviceCapabilities& device,
+    const runtime::ExecutionRegistry& registry,
+    const runtime::WorkloadSettings& settings,
+    const std::stop_token& stop) const {
+  auto resolved = state_->resolve_for_planning(id, selection);
+  if (!resolved) {
+    return std::unexpected(resolved.error());
+  }
+  return runtime::configure_model(state_->store, resolved->first, device,
+                                  registry, settings, stop, resolved->second);
+}
+
+Result<runtime::ExecutionPlan> ModelCatalog::load_configuration(
+    const ArtifactId& id, const ModelSelection& selection,
+    const runtime::DeviceCapabilities& device,
+    const runtime::ExecutionRegistry& registry, bool allow_local_rebuild,
+    const std::stop_token& stop) const {
+  auto resolved = state_->resolve_for_planning(id, selection);
+  if (!resolved) {
+    return std::unexpected(resolved.error());
+  }
+  return runtime::load_active_configuration(
+      state_->store, resolved->first, device, registry, allow_local_rebuild,
+      stop, resolved->second);
+}
+
+Result<runtime::Assessment> ModelCatalog::assess_configured(
+    const ArtifactId& id, const ModelSelection& selection,
+    const runtime::DeviceCapabilities& device,
+    const runtime::ExecutionRegistry& registry,
+    const runtime::ReservationLedger& ledger, bool allow_local_rebuild,
+    const std::stop_token& stop) const {
+  auto resolved = state_->resolve_for_planning(id, selection);
+  if (!resolved) {
+    return std::unexpected(resolved.error());
+  }
+  if (registry.implementations().empty()) {
+    return runtime::Assessment{
+        .status = runtime::Assessment::Status::kIncomplete,
+        .reasons = {{ErrorCode::kIncompleteAssessment,
+                     "no execution implementation is registered for family " +
+                         resolved->first.family +
+                         "; persisted configuration cannot be admitted without "
+                         "an installed compatible backend"}},
+        .estimate = std::nullopt,
+        .prefill_preview = std::nullopt,
+        .plan = std::nullopt,
+    };
+  }
+  auto plan = runtime::load_active_configuration(
+      state_->store, resolved->first, device, registry, allow_local_rebuild,
+      stop, resolved->second);
+  if (!plan) {
+    if (plan.error().code == ErrorCode::kIncompleteAssessment) {
+      return runtime::Assessment{
+          .status = runtime::Assessment::Status::kIncomplete,
+          .reasons = {{plan.error().code,
+                       std::string(plan.error().detail.view())}},
+          .estimate = std::nullopt,
+          .prefill_preview = std::nullopt,
+          .plan = std::nullopt,
+      };
+    }
+    return std::unexpected(plan.error());
+  }
+  return runtime::assess(*plan, resolved->first, device, registry, ledger);
 }
 
 Result<runtime::Assessment> ModelCatalog::assess(
@@ -145,34 +301,19 @@ Result<runtime::Assessment> ModelCatalog::assess(
     const runtime::ExecutionRegistry& registry,
     const runtime::WorkloadSettings& settings,
     const runtime::ReservationLedger& ledger) const {
-  auto described = entry(id, selection);
-  if (!described) {
-    return std::unexpected(described.error());
+  auto resolved = state_->resolve_for_planning(id, selection);
+  if (!resolved) {
+    return std::unexpected(resolved.error());
   }
-  if (!described->inspection) {
-    return std::unexpected(described->inspection.error());
-  }
-  // An inspected entry always carries a resolution result.
-  const auto& resolution = described->resolution;
-  if (!resolution.has_value()) {
-    return internal::fail(Stage::kAdaptation, ErrorCode::kInconsistent,
-                          "inspected artifact has no resolution result");
-  }
-  if (!resolution->has_value()) {
-    return std::unexpected(resolution->error());
-  }
-  std::optional<tokenizer::TokenizerResourceRequirements> tok_resources;
-  if (described->tokenizer && described->tokenizer->asset) {
-    tok_resources = described->tokenizer->asset->resources;
-  }
-  return runtime::assess(resolution->value(), device, registry, settings,
-                         ledger, tok_resources);
+  return runtime::assess(resolved->first, device, registry, settings, ledger,
+                         resolved->second);
 }
 
 Result<PostAcquisitionOutcome> prepare_acquired_artifact(
     const ModelStore& store, const ModelCatalog& catalog,
     const ArtifactHandle& handle, const std::stop_token& stop,
-    const ModelSelection& selection) {
+    const ModelSelection& selection,
+    std::optional<PostAcquisitionConfigOptions> config_options) {
   const ArtifactId id = handle.manifest().id;
   auto described = catalog.entry(id, selection);
   if (!described) {
@@ -181,11 +322,22 @@ Result<PostAcquisitionOutcome> prepare_acquired_artifact(
   PostAcquisitionOutcome outcome{.artifact_id = id,
                                  .inspection = std::move(described->inspection),
                                  .resolution = std::move(described->resolution),
-                                 .tokenizer = std::nullopt};
+                                 .tokenizer = std::nullopt,
+                                 .configuration = std::nullopt};
   if (outcome.resolution && outcome.resolution->has_value()) {
     outcome.tokenizer = tokenizer::compile_tokenizer(
         store, handle, outcome.resolution->value(),
         tokenizer::CompileTokenizerOptions{}, stop);
+    if (config_options.has_value() && config_options->registry != nullptr) {
+      std::optional<tokenizer::TokenizerResourceRequirements> tok_resources;
+      if (outcome.tokenizer && outcome.tokenizer->has_value()) {
+        tok_resources = outcome.tokenizer->value().resources;
+      }
+      outcome.configuration = runtime::configure_model(
+          store, outcome.resolution->value(), config_options->device,
+          *config_options->registry, config_options->settings, stop,
+          tok_resources);
+    }
   }
   return outcome;
 }

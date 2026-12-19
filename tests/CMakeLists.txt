@@ -18,7 +18,9 @@ target_link_libraries(metallm_acquisition_probe PRIVATE
     metallm::metallm metallm_build_options GTest::gtest_main)
 target_include_directories(metallm_acquisition_probe PRIVATE
     "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/tests")
-gtest_discover_tests(metallm_acquisition_probe PROPERTIES LABELS integration)
+gtest_discover_tests(metallm_acquisition_probe
+    PROPERTIES LABELS integration TIMEOUT 60
+    DISCOVERY_TIMEOUT 30)
 
 if(METALLM_GPU_TESTS)
     add_test(NAME toolchain.gpu COMMAND metallm_toolchain "${metallm_smoke_PATH}")
@@ -32,5 +34,6 @@ if(METALLM_GPU_TESTS)
     target_include_directories(metallm_preparation_gpu_tests PRIVATE
         "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/tests")
     gtest_discover_tests(metallm_preparation_gpu_tests
-        PROPERTIES LABELS gpu)
+        PROPERTIES LABELS gpu TIMEOUT 30
+        DISCOVERY_TIMEOUT 30)
 endif()

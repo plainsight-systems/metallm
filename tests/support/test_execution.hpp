@@ -10,7 +10,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <functional>
+#include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -43,6 +46,26 @@ class TestOnlyExecution final : public runtime::ExecutionImplementation {
     std::function<std::vector<runtime::StateRequirement>(
         const models::ResolvedModel&)>
         state_builder;
+    // Negative-test toggle: refuse transform() invocations so tests can prove
+    // a healthy load reuses cached derived assets without asserting call
+    // counts.
+    bool refuse_transforms = false;
+    // Toggle missing cost reporting (surfaces as kIncomplete).
+    bool costs_complete = true;
+    std::string missing_cost_reason;
+    // Optional ANE prefill capability declaration.
+    std::optional<runtime::AnePrefillCapability> ane_capability;
+    // Optional custom scratch schedule builder.
+    std::function<Result<runtime::ScratchScheduleSpec>(
+        const models::ResolvedModel&, const runtime::ShapeEnvelope&,
+        runtime::ExecutionTarget)>
+        scratch_schedule_builder;
+    // Optional program asset preparation builder invoked during configuration.
+    std::function<Result<std::vector<std::string>>(
+        const models::ResolvedModel&, const runtime::DeviceCapabilities&,
+        const runtime::ShapeEnvelope&, runtime::ExecutionTarget,
+        const std::filesystem::path&, const std::stop_token&)>
+        program_asset_builder;
   };
 
   TestOnlyExecution() = default;
@@ -243,6 +266,8 @@ class TestOnlyExecution final : public runtime::ExecutionImplementation {
 
     requirements.host_overhead_bytes = options_.host_overhead_bytes;
     requirements.transient_preparation_bytes = options_.transient_bytes;
+    requirements.costs_complete = options_.costs_complete;
+    requirements.missing_cost_reason = options_.missing_cost_reason;
     return requirements;
   }
 
@@ -252,11 +277,50 @@ class TestOnlyExecution final : public runtime::ExecutionImplementation {
     return options_.scratch_bytes;
   }
 
+  Result<runtime::ScratchScheduleSpec> scratch_schedule(
+      const models::ResolvedModel& model, const runtime::ShapeEnvelope& shape,
+      runtime::ExecutionTarget prefill_target) const override {
+    if (options_.scratch_schedule_builder) {
+      return options_.scratch_schedule_builder(model, shape, prefill_target);
+    }
+    return runtime::ExecutionImplementation::scratch_schedule(model, shape,
+                                                              prefill_target);
+  }
+
+  std::optional<runtime::AnePrefillCapability> ane_prefill_capability(
+      const models::ResolvedModel& /*model*/,
+      const runtime::DeviceCapabilities& /*device*/,
+      const runtime::ShapeEnvelope& /*shape*/) const override {
+    return options_.ane_capability;
+  }
+
+  Result<std::vector<std::string>> prepare_program_assets(
+      const models::ResolvedModel& model,
+      const runtime::DeviceCapabilities& device,
+      const runtime::ShapeEnvelope& shape,
+      runtime::ExecutionTarget prefill_target,
+      const std::filesystem::path& derived_root,
+      const std::stop_token& stop) const override {
+    if (options_.program_asset_builder) {
+      return options_.program_asset_builder(model, device, shape,
+                                            prefill_target, derived_root, stop);
+    }
+    return std::vector<std::string>{};
+  }
+
   Result<void> transform(const models::ResolvedModel& /*model*/,
                          const runtime::TransformOutputSpec& output,
                          std::span<const runtime::NamedInputView> inputs,
                          std::span<std::byte> destination) const override {
-    ++transform_calls_;
+    if (options_.refuse_transforms) {
+      return std::unexpected(
+          Error{.stage = Stage::kPreparation,
+                .code = ErrorCode::kInconsistent,
+                .retryability = Retryability::kPermanent,
+                .artifact = {},
+                .file = {},
+                .detail = "unexpected transform invocation on healthy reuse"});
+    }
     if (inputs.empty()) {
       return {};
     }
@@ -298,11 +362,8 @@ class TestOnlyExecution final : public runtime::ExecutionImplementation {
     return {};
   }
 
-  int transform_calls() const { return transform_calls_; }
-
  private:
   Options options_;
-  mutable int transform_calls_ = 0;
 };
 
 }  // namespace metallm::testing

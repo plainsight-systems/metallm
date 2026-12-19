@@ -891,13 +891,14 @@ TEST(TokenizerPlannerIntegrationTest,
   model.family = "qwen3";
   model.max_context = 1024;
 
-  runtime::DeviceCapabilities dev{.name = "TestGPU",
-                                  .registry_id = 1,
-                                  .apple_families = {9},
-                                  .unified_memory = true,
-                                  .max_buffer_length = 1ULL << 30U,
-                                  .recommended_max_working_set = 1ULL << 30U,
-                                  .page_size = 16384};
+  runtime::DeviceCapabilities dev;
+  dev.name = "TestGPU";
+  dev.registry_id = 1;
+  dev.apple_families = {9};
+  dev.unified_memory = true;
+  dev.max_buffer_length = 1ULL << 30U;
+  dev.recommended_max_working_set = 1ULL << 30U;
+  dev.page_size = 16384;
   runtime::ExecutionRegistry reg;
   reg.add(std::make_shared<MinimalExec>());
   const runtime::ReservationLedger ledger(1ULL << 30U);
@@ -913,7 +914,8 @@ TEST(TokenizerPlannerIntegrationTest,
       runtime::WorkloadSettings{.cache_budget_bytes = 64ULL << 20U,
                                 .worker_limit = 1,
                                 .max_context_tokens = 1024,
-                                .max_batch_tokens = 64},
+                                .max_batch_tokens = 64,
+                                .max_in_flight_requests = 4},
       ledger, tok_req);
   ASSERT_EQ(a1.status, runtime::Assessment::Status::kEligible);
   if (!a1.plan || !a1.estimate) {
@@ -927,22 +929,43 @@ TEST(TokenizerPlannerIntegrationTest,
       runtime::WorkloadSettings{.cache_budget_bytes = 64ULL << 20U,
                                 .worker_limit = 4,
                                 .max_context_tokens = 1024,
-                                .max_batch_tokens = 64},
+                                .max_batch_tokens = 64,
+                                .max_in_flight_requests = 8},
       ledger, tok_req);
   ASSERT_EQ(a4.status, runtime::Assessment::Status::kEligible);
-  if (!a4.estimate) {
-    FAIL() << "expected estimate for 4 workers";
+  if (!a4.plan || !a4.estimate) {
+    FAIL() << "expected plan and estimate for 4 workers";
     return;
   }
 
-  // Resident mapped tables & runtime bindings are shared ONCE across workers;
-  // only scratch, decoder streams and host token history scale with workers.
-  const std::uint64_t expected_delta =
-      3ULL *
-      (tok_req.scratch_bytes_per_encode + tok_req.decoder_bytes_per_stream +
-       1024ULL * sizeof(std::uint32_t));
-  EXPECT_EQ(a4.estimate->host_overhead_bytes - a1.estimate->host_overhead_bytes,
-            expected_delta);
+  // Workers share the resident tokenizer tables and runtime bindings.
+  const auto& r1 = a1.plan->host_storage_requirements();
+  const auto& r4 = a4.plan->host_storage_requirements();
+  EXPECT_EQ(r1.tokenizer_resident_bytes, tok_req.resident_mapped_bytes);
+  EXPECT_EQ(r4.tokenizer_resident_bytes, tok_req.resident_mapped_bytes);
+  EXPECT_EQ(r1.tokenizer_runtime_binding_bytes, tok_req.runtime_binding_bytes);
+  EXPECT_EQ(r4.tokenizer_runtime_binding_bytes, tok_req.runtime_binding_bytes);
+  // Per-worker scratch and decoder pools scale linearly (4x for 4 workers vs
+  // 1 worker), each backing at least the tokenizer's declared per-encode /
+  // per-stream requirement.
+  EXPECT_GE(r1.worker_decoder_bytes, tok_req.decoder_bytes_per_stream);
+  EXPECT_EQ(r4.worker_decoder_bytes, 4ULL * r1.worker_decoder_bytes);
+  EXPECT_GE(r1.scratch_pool_bytes, tok_req.scratch_bytes_per_encode);
+  EXPECT_EQ(r4.scratch_pool_bytes, 4ULL * r1.scratch_pool_bytes);
+  // The second configuration reserves four additional request slots.
+  EXPECT_GE(r4.request_pool_bytes,
+            r1.request_pool_bytes + 4ULL * r1.request_slot_bytes);
+  EXPECT_EQ(a1.estimate->host_overhead_bytes, 1024U + r1.total_host_bytes);
+  EXPECT_EQ(a4.estimate->host_overhead_bytes, 1024U + r4.total_host_bytes);
+  ASSERT_GE(a4.estimate->host_overhead_bytes, a1.estimate->host_overhead_bytes);
+  const std::uint64_t worker_delta =
+      a4.estimate->host_overhead_bytes - a1.estimate->host_overhead_bytes;
+  // Delta includes 3 extra workers' scratch + decoder + 4 extra request slots
+  // while NEVER re-multiplying the 10 MiB resident tokenizer tables.
+  EXPECT_GE(worker_delta, 3ULL * (tok_req.scratch_bytes_per_encode +
+                                  tok_req.decoder_bytes_per_stream) +
+                              4ULL * r1.request_slot_bytes);
+  EXPECT_LT(worker_delta, tok_req.resident_mapped_bytes);
 
   // Tight ledger rejects when tokenizer host overhead pushes peak over budget.
   const runtime::ReservationLedger tiny_ledger(5ULL << 20U);

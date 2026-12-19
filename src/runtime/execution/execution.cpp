@@ -1,11 +1,22 @@
 #include "metallm/runtime/execution.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <Metal/Metal.hpp>
+#include <array>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
 #include <utility>
 
 #include "core/errors.hpp"
+#include "core/files.hpp"
 
 namespace metallm::runtime {
 
@@ -24,6 +35,30 @@ struct Released {
   Released(const Released&) = delete;
   Released& operator=(const Released&) = delete;
 };
+
+std::uint64_t query_unified_memory_bytes() {
+  std::uint64_t memsize = 0;
+  std::size_t length = sizeof(memsize);
+  if (::sysctlbyname("hw.memsize", &memsize, &length, nullptr, 0) == 0 &&
+      length == sizeof(memsize)) {
+    return memsize;
+  }
+  return 0;
+}
+
+std::string query_os_build() {
+  std::array<char, 128> buffer{};
+  std::size_t length = buffer.size();
+  if (::sysctlbyname("kern.osversion", buffer.data(), &length, nullptr, 0) ==
+          0 &&
+      length > 0) {
+    if (buffer[length - 1] == '\0') {
+      --length;
+    }
+    return std::string(buffer.data(), length);
+  }
+  return {};
+}
 
 }  // namespace
 
@@ -50,7 +85,185 @@ Result<DeviceCapabilities> query_default_device() {
       device.object->recommendedMaxWorkingSetSize();
   const auto page = ::sysconf(_SC_PAGESIZE);
   capabilities.page_size = page > 0 ? static_cast<std::uint64_t>(page) : 0;
+  capabilities.unified_memory_bytes = query_unified_memory_bytes();
+  capabilities.os_build = query_os_build();
   return capabilities;
+}
+
+std::string_view ane_prefill_policy_name(AnePrefillPolicy policy) noexcept {
+  switch (policy) {
+    case AnePrefillPolicy::kAuto:
+      return "auto";
+    case AnePrefillPolicy::kEnabled:
+      return "enabled";
+    case AnePrefillPolicy::kDisabled:
+      return "disabled";
+  }
+  return "auto";
+}
+
+std::optional<AnePrefillPolicy> parse_ane_prefill_policy(
+    std::string_view text) noexcept {
+  if (text == "auto") {
+    return AnePrefillPolicy::kAuto;
+  }
+  if (text == "enabled") {
+    return AnePrefillPolicy::kEnabled;
+  }
+  if (text == "disabled") {
+    return AnePrefillPolicy::kDisabled;
+  }
+  return std::nullopt;
+}
+
+std::string_view execution_target_name(ExecutionTarget target) noexcept {
+  switch (target) {
+    case ExecutionTarget::kMetal:
+      return "metal";
+    case ExecutionTarget::kAne:
+      return "ane";
+  }
+  return "metal";
+}
+
+std::string_view execution_phase_name(ExecutionPhase phase) noexcept {
+  switch (phase) {
+    case ExecutionPhase::kPrefill:
+      return "prefill";
+    case ExecutionPhase::kDecode:
+      return "decode";
+    case ExecutionPhase::kProjectAndSample:
+      return "project_and_sample";
+    case ExecutionPhase::kHandoff:
+      return "handoff";
+  }
+  return "prefill";
+}
+
+std::string ExecutionImplementation::backend_compatibility_key(
+    const DeviceCapabilities& device) const {
+  std::string key(id());
+  key += "@v";
+  key += std::to_string(version());
+  key += ':';
+  key += device.os_build.empty() ? "unknown-os" : device.os_build;
+  return key;
+}
+
+Result<ScratchScheduleSpec> ExecutionImplementation::scratch_schedule(
+    const models::ResolvedModel& model, const ShapeEnvelope& shape,
+    ExecutionTarget /*prefill_target*/) const {
+  auto bytes = scratch_bytes(model, shape);
+  if (!bytes) {
+    return std::unexpected(bytes.error());
+  }
+  ScratchScheduleSpec schedule;
+  if (*bytes > 0) {
+    schedule.buffers.push_back(ScratchBufferSpec{
+        .id = 0,
+        .name = "metal_workspace",
+        .phase = ExecutionPhase::kPrefill,
+        .target = ExecutionTarget::kMetal,
+        .size_bytes = *bytes,
+        .alignment = 256,
+        .first_step = 0,
+        .last_step = 0,
+        .whole_buffer_required = false,
+        .cpu_visible = false,
+        .metal_resident = true,
+    });
+  }
+  return schedule;
+}
+
+std::optional<AnePrefillCapability>
+ExecutionImplementation::ane_prefill_capability(
+    const models::ResolvedModel& /*model*/,
+    const DeviceCapabilities& /*device*/,
+    const ShapeEnvelope& /*shape*/) const {
+  return std::nullopt;
+}
+
+Result<std::vector<std::string>>
+ExecutionImplementation::prepare_program_assets(
+    const models::ResolvedModel& /*model*/,
+    const DeviceCapabilities& /*device*/, const ShapeEnvelope& /*shape*/,
+    ExecutionTarget /*prefill_target*/,
+    const std::filesystem::path& /*derived_root*/,
+    const std::stop_token& /*stop*/) const {
+  return std::vector<std::string>{};
+}
+
+namespace {
+
+// Default RAII bound handle retaining an open read-only descriptor to a
+// persisted program asset file or directory under `derived_root`.
+class BoundProgramAssetHandle final : public PreparedProgramAsset {
+ public:
+  BoundProgramAssetHandle(std::string key, int fd) noexcept
+      : key_(std::move(key)), fd_(fd) {}
+  ~BoundProgramAssetHandle() override {
+    if (fd_ >= 0) {
+      ::close(fd_);
+    }
+  }
+  BoundProgramAssetHandle(const BoundProgramAssetHandle&) = delete;
+  BoundProgramAssetHandle& operator=(const BoundProgramAssetHandle&) = delete;
+
+  std::string_view asset_key() const override { return key_; }
+
+ private:
+  std::string key_;
+  int fd_ = -1;
+};
+
+}  // namespace
+
+Result<std::shared_ptr<const PreparedProgramAsset>>
+ExecutionImplementation::bind_program_asset(
+    const models::ResolvedModel& /*model*/,
+    const std::filesystem::path& derived_root, std::string_view asset_key,
+    const std::stop_token& stop) const {
+  if (stop.stop_requested()) {
+    return internal::fail(Stage::kPreparation, ErrorCode::kCancelled,
+                          "program asset binding was cancelled");
+  }
+  if (!internal::is_safe_relative_path(asset_key)) {
+    return internal::fail(Stage::kPreparation, ErrorCode::kInvalidArgument,
+                          "invalid derived program asset key",
+                          std::string(asset_key));
+  }
+  const std::filesystem::path full = derived_root / std::string(asset_key);
+  const int fd = ::open(full.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    const int err = errno;
+    const ErrorCode code = (err == ENOENT || err == ENOTDIR)
+                               ? ErrorCode::kNotFound
+                               : ErrorCode::kIo;
+    return internal::fail(Stage::kPreparation, code,
+                          "could not open prepared program asset '" +
+                              std::string(asset_key) +
+                              "': " + std::strerror(err),
+                          full.string());
+  }
+  struct stat st{};
+  if (::fstat(fd, &st) != 0) {
+    const int err = errno;
+    ::close(fd);
+    return internal::fail(Stage::kPreparation, ErrorCode::kIo,
+                          "could not stat prepared program asset '" +
+                              std::string(asset_key) +
+                              "': " + std::strerror(err),
+                          full.string());
+  }
+  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
+    ::close(fd);
+    return internal::fail(Stage::kPreparation, ErrorCode::kIntegrity,
+                          "prepared program asset is neither file nor "
+                          "directory",
+                          full.string());
+  }
+  return std::make_shared<BoundProgramAssetHandle>(std::string(asset_key), fd);
 }
 
 ExecutionRegistry ExecutionRegistry::production() {

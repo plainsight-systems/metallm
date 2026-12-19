@@ -7,13 +7,28 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
+#include <thread>
 #include <type_traits>
 
+#include "metallm/inference/session.hpp"
 #include "metallm/models/adapter.hpp"
+#include "metallm/models/catalog.hpp"
+#include "metallm/runtime/execution_plan.hpp"
+#include "metallm/tokenizer/tokenizer.hpp"
 #include "support/fixtures.hpp"
 #include "support/gemma4_fixture.hpp"
+#include "support/minimal_tokenizer_fixture.hpp"
 #include "support/qwen3_fixture.hpp"
 #include "support/qwen4_fixture.hpp"
 #include "support/test_execution.hpp"
@@ -23,9 +38,24 @@ namespace {
 
 constexpr std::uint64_t kGiB = 1ULL << 30;
 
-// Compile-time immutability contract: LoadPlan cannot be default-constructed or
-// mutated through its public interface; invariants are established solely at
-// assessment time.
+// Compile-time immutability contracts: neither ExecutionPlan nor LoadPlan can
+// be default-constructed or mutated through its public interface; invariants
+// are established exclusively at configuration / assessment time.
+static_assert(!std::is_default_constructible_v<ExecutionPlan>);
+static_assert(std::is_copy_constructible_v<ExecutionPlan>);
+static_assert(
+    std::is_same_v<decltype(std::declval<ExecutionPlan&>().settings()),
+                   const WorkloadSettings&>);
+static_assert(
+    std::is_same_v<decltype(std::declval<ExecutionPlan&>().requirements()),
+                   const ExecutionRequirements&>);
+static_assert(
+    std::is_same_v<decltype(std::declval<ExecutionPlan&>().estimate()),
+                   const MemoryEstimate&>);
+static_assert(
+    !std::is_assignable_v<decltype(std::declval<ExecutionPlan&>().settings()),
+                          WorkloadSettings>);
+
 static_assert(!std::is_default_constructible_v<LoadPlan>);
 static_assert(std::is_copy_constructible_v<LoadPlan>);
 static_assert(std::is_same_v<decltype(std::declval<LoadPlan&>().requirements()),
@@ -36,6 +66,50 @@ static_assert(std::is_same_v<decltype(std::declval<LoadPlan&>().settings()),
                              const WorkloadSettings&>);
 static_assert(!std::is_assignable_v<
               decltype(std::declval<LoadPlan&>().estimate()), MemoryEstimate>);
+
+// Independently computes the exact page-aligned mapped source weight union
+// directly from the model's tensor descriptors and manifest files (without
+// consulting the planner's `mapped_source_weights()` output) assuming
+// `max_buffer_length` wraps each file's tensors in one contiguous span.
+std::uint64_t expected_mapped_page_union_bytes(
+    const models::ResolvedModel& model, std::uint64_t page_size) {
+  if (!model.artifact.tensors) {
+    return 0;
+  }
+  const models::TensorSet& set = *model.artifact.tensors;
+  std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> file_bounds;
+  auto record_tensor = [&](std::uint32_t tensor_idx) {
+    const TensorDescriptor& td = set.tensors[tensor_idx];
+    const StorageRange& st = set.storages[td.storage];
+    const std::uint64_t start = st.offset + td.byte_offset;
+    const std::uint64_t end = start + td.byte_extent;
+    const std::uint64_t page_lo = (start / page_size) * page_size;
+    const std::uint64_t page_hi =
+        ((end + page_size - 1) / page_size) * page_size;
+    auto it = file_bounds.find(st.file_index);
+    if (it == file_bounds.end()) {
+      file_bounds[st.file_index] = {page_lo, page_hi};
+    } else {
+      it->second.first = std::min(it->second.first, page_lo);
+      it->second.second = std::max(it->second.second, page_hi);
+    }
+  };
+  for (const models::TensorBinding& b : model.bindings) {
+    record_tensor(b.tensor);
+    for (const models::AuxiliaryTensorRef& aux : b.auxiliaries) {
+      record_tensor(aux.tensor);
+    }
+  }
+  std::uint64_t total = 0;
+  for (const auto& [file_idx, lo_hi] : file_bounds) {
+    const std::uint64_t file_len =
+        model.artifact.manifest.files[file_idx].length;
+    const std::uint64_t max_end =
+        ((file_len + page_size - 1) / page_size) * page_size;
+    total += std::min(lo_hi.second, max_end) - lo_hi.first;
+  }
+  return total;
+}
 
 class PlannerTest : public ::testing::Test {
  protected:
@@ -94,7 +168,9 @@ class PlannerTest : public ::testing::Test {
                              .unified_memory = true,
                              .max_buffer_length = kGiB,
                              .recommended_max_working_set = 8 * kGiB,
-                             .page_size = 16384};
+                             .page_size = 16384,
+                             .unified_memory_bytes = 0,
+                             .os_build = {}};
   testing::TempDir dir_;
   models::ModelStore store_ = testing::open_store(dir_.path());
   testing::Qwen3Shape shape_;
@@ -127,11 +203,24 @@ TEST_F(PlannerTest, EligiblePlanAccountsDeclaredRequirements) {
   EXPECT_EQ(plan.implementation_id(), "test-only");
   EXPECT_EQ(plan.device_registry_id(), 7U);
   EXPECT_EQ(plan.max_sequences(), 3U);  // Budget, not workers, binds.
-  EXPECT_EQ(plan.estimate().source_weight_bytes, weight_bytes());
+  // Source weight bytes equal the independently computed page-aligned span
+  // union for the fixture's weight file.
+  const std::uint64_t expected_source_bytes =
+      expected_mapped_page_union_bytes(*model_, device_.page_size);
+  EXPECT_EQ(plan.estimate().source_weight_bytes, expected_source_bytes);
+  EXPECT_EQ(plan.mapped_source_weights().total_mapped_bytes,
+            expected_source_bytes);
+  EXPECT_GE(plan.estimate().source_weight_bytes, weight_bytes());
+  EXPECT_EQ(plan.estimate().source_weight_bytes % device_.page_size, 0U);
   EXPECT_EQ(plan.estimate().state_bytes, 3 * per_sequence(64));
   EXPECT_EQ(plan.estimate().scratch_bytes, 4096U);
+  EXPECT_EQ(plan.estimate().host_overhead_bytes,
+            plan.host_storage_requirements().total_host_bytes);
   EXPECT_EQ(plan.estimate().steady_bytes(),
-            weight_bytes() + 3 * per_sequence(64) + 4096);
+            plan.estimate().source_weight_bytes + 3 * per_sequence(64) + 4096 +
+                plan.estimate().host_overhead_bytes);
+  EXPECT_EQ(plan.estimate().metal_steady_bytes,
+            plan.estimate().source_weight_bytes + 3 * per_sequence(64) + 4096);
 
   // Deterministic for identical inputs.
   const Assessment again =
@@ -905,7 +994,13 @@ TEST_F(PlannerTest, PackedWeightAuxiliaryAccountingAndCompleteness) {
   if (!ok.plan.has_value()) {
     GTEST_FAIL() << "missing plan";
   }
-  EXPECT_EQ(ok.plan->estimate().source_weight_bytes, expected_total);
+  const std::uint64_t expected_mapped =
+      expected_mapped_page_union_bytes(*resolved, device_.page_size);
+  EXPECT_EQ(ok.plan->estimate().source_weight_bytes, expected_mapped);
+  EXPECT_EQ(ok.plan->mapped_source_weights().total_mapped_bytes,
+            expected_mapped);
+  EXPECT_GE(ok.plan->estimate().source_weight_bytes, expected_total);
+  EXPECT_EQ(ok.plan->estimate().source_weight_bytes % device_.page_size, 0U);
 
   // Omitting auxiliary placements on kSourceBytes bindings must be rejected.
   testing::TestOnlyExecution::Options drop_aux;
@@ -968,8 +1063,16 @@ TEST_F(PlannerTest, ResidentMoePleAccountingAndInvalidRequirements) {
     }
   }
   EXPECT_GT(ple_shard_bytes, 0U);
-  EXPECT_EQ(q4_eval.plan->estimate().source_weight_bytes, expected_q4_bytes);
-  EXPECT_EQ(q4_eval.plan->estimate().host_overhead_bytes, 256U);
+  const std::uint64_t expected_q4_mapped =
+      expected_mapped_page_union_bytes(*q4, device_.page_size);
+  EXPECT_EQ(q4_eval.plan->estimate().source_weight_bytes, expected_q4_mapped);
+  EXPECT_EQ(q4_eval.plan->mapped_source_weights().total_mapped_bytes,
+            expected_q4_mapped);
+  EXPECT_GE(q4_eval.plan->estimate().source_weight_bytes, expected_q4_bytes);
+  EXPECT_EQ(q4_eval.plan->estimate().source_weight_bytes % device_.page_size,
+            0U);
+  EXPECT_EQ(q4_eval.plan->estimate().host_overhead_bytes,
+            256U + q4_eval.plan->host_storage_requirements().total_host_bytes);
 
   // Gemma 4 deduplicates tied lm_head and full-attention k_eq_v aliases.
   const Assessment g4_eval =
@@ -985,7 +1088,14 @@ TEST_F(PlannerTest, ResidentMoePleAccountingAndInvalidRequirements) {
       expected_g4_bytes += g4->artifact.tensors->tensors[b.tensor].byte_extent;
     }
   }
-  EXPECT_EQ(g4_eval.plan->estimate().source_weight_bytes, expected_g4_bytes);
+  const std::uint64_t expected_g4_mapped =
+      expected_mapped_page_union_bytes(*g4, device_.page_size);
+  EXPECT_EQ(g4_eval.plan->estimate().source_weight_bytes, expected_g4_mapped);
+  EXPECT_EQ(g4_eval.plan->mapped_source_weights().total_mapped_bytes,
+            expected_g4_mapped);
+  EXPECT_GE(g4_eval.plan->estimate().source_weight_bytes, expected_g4_bytes);
+  EXPECT_EQ(g4_eval.plan->estimate().source_weight_bytes % device_.page_size,
+            0U);
 
   // Zero block_tokens and overflowing bytes_per_block fail cleanly.
   testing::TestOnlyExecution::Options zero_block;
@@ -1035,6 +1145,2396 @@ TEST_F(PlannerTest, ResidentMoePleAccountingAndInvalidRequirements) {
       assess(*model_, device_, overflow_reg, settings(kGiB, 1, 64), ledger);
   EXPECT_EQ(overflow_a.status, Assessment::Status::kIneligible);
   EXPECT_EQ(overflow_a.reasons[0].code, ErrorCode::kLimitExceeded);
+}
+
+// Contract: configuring once persists the installation profile, logical graph,
+// Contract: configuration persists the installation profile, logical graph,
+// immutable execution plan, derived transform weights, and program assets.
+// Healthy reload reuses cached assets (proven by a backend that refuses
+// unexpected transforms or builds). Live admission validates the installed
+// backend, scopes `plan_id` to effective host/session/stop/cache/diagnostic
+// dependencies while reusing identical Metal layouts across Auto -> Disabled,
+// keeps old live plan handles usable after reconfiguration, and recovers each
+// independently missing asset when local rebuild is enabled.
+TEST_F(PlannerTest, ConfigureReopenReuseImmutabilityAndBackendValidation) {
+  device_.os_build = "25A100";
+  device_.unified_memory_bytes = 16 * kGiB;
+
+  testing::TestOnlyExecution::Options opts;
+  opts.transformed_roles = {models::TensorRole::kOutputNorm};
+  opts.program_asset_builder =
+      [](const models::ResolvedModel& m, const DeviceCapabilities& dev,
+         const ShapeEnvelope& shape, ExecutionTarget target,
+         const std::filesystem::path& derived_root,
+         const std::stop_token&) -> Result<std::vector<std::string>> {
+    const std::string key =
+        "programs/" + m.artifact.manifest.id.hex.substr(0, 12) + "_" +
+        dev.os_build + "_" + std::to_string(shape.max_sequences) + "_" +
+        std::string(execution_target_name(target)) + ".prog";
+    const std::filesystem::path out = derived_root / key;
+    std::error_code ec;
+    std::filesystem::create_directories(out.parent_path(), ec);
+    std::ofstream f(out, std::ios::binary | std::ios::trunc);
+    f << "prog-v1";
+    return std::vector<std::string>{key};
+  };
+  auto exec = std::make_shared<testing::TestOnlyExecution>(opts);
+  ExecutionRegistry reg;
+  reg.add(exec);
+
+  const models::ModelCatalog catalog1(
+      store_, models::AdapterRegistry::default_adapters(),
+      models::ParseLimits{});
+  const models::ArtifactId id = model_->artifact.manifest.id;
+
+  // Before configuration, catalog reports readiness as kMissing (lease-free).
+  auto before = catalog1.entry(id, models::ModelSelection{}, device_);
+  if (!before || !before->configuration.has_value()) {
+    GTEST_FAIL() << "missing before configuration readiness";
+  }
+  EXPECT_EQ(before->configuration->status,
+            ConfigurationReadiness::Status::kMissing);
+
+  // Configure once.
+  WorkloadSettings w1 = settings(2 * per_sequence(64), 4, 64);
+  w1.session_max_history_messages = 32;
+  w1.session_max_history_text_bytes = 128U << 10U;
+  w1.max_stop_strings = 16;
+  w1.max_stop_string_bytes = 256;
+  w1.max_stop_tokens = 64;
+  auto cfg1 = catalog1.configure(id, models::ModelSelection{}, device_, reg, w1,
+                                 std::stop_token{});
+  ASSERT_TRUE(cfg1) << cfg1.error().detail;
+  ASSERT_EQ(cfg1->readiness.status, ConfigurationReadiness::Status::kReady);
+  if (!cfg1->plan.has_value()) {
+    GTEST_FAIL() << "cfg1 missing plan";
+  }
+  const ExecutionPlan plan1 = *cfg1->plan;
+  EXPECT_EQ(plan1.effective_max_sequences(), 2U);
+  EXPECT_EQ(cfg1->transforms_executed, 1U);
+  EXPECT_EQ(cfg1->transforms_reused, 0U);
+  EXPECT_EQ(cfg1->program_assets_prepared, 1U);
+  EXPECT_EQ(cfg1->program_assets_reused, 0U);
+  const std::string plan1_id(plan1.plan_id());
+
+  // Installation profile was recorded.
+  auto prof = load_installation_profile(store_);
+  if (!prof || !prof->has_value()) {
+    GTEST_FAIL() << "installation profile not recorded";
+  }
+  EXPECT_EQ((**prof).device, device_);
+
+  // Reopen a fresh store/catalog (simulating a new process).
+  models::ModelStore reopened_store = testing::open_store(dir_.path());
+  const models::ModelCatalog reopened_catalog(
+      reopened_store, models::AdapterRegistry::default_adapters(),
+      models::ParseLimits{});
+  const ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+
+  // 1. Empty production registry must report kIncomplete with no LoadPlan.
+  const ExecutionRegistry prod_reg = ExecutionRegistry::production();
+  auto prod_load = reopened_catalog.load_configuration(
+      id, models::ModelSelection{}, device_, prod_reg);
+  ASSERT_FALSE(prod_load);
+  EXPECT_EQ(prod_load.error().code, ErrorCode::kIncompleteAssessment);
+  auto prod_assess = reopened_catalog.assess_configured(
+      id, models::ModelSelection{}, device_, prod_reg, ledger);
+  ASSERT_TRUE(prod_assess) << prod_assess.error().detail;
+  EXPECT_EQ(prod_assess->status, Assessment::Status::kIncomplete);
+  EXPECT_FALSE(prod_assess->plan.has_value());
+  const Assessment direct_prod =
+      assess(plan1, *model_, device_, prod_reg, ledger);
+  EXPECT_EQ(direct_prod.status, Assessment::Status::kIncomplete);
+  EXPECT_FALSE(direct_prod.plan.has_value());
+
+  // 2. Healthy reload & reconfiguration reuse: a compatible backend that
+  // refuses ANY transform or program build proves zero rebuilds occur without
+  // asserting internal callback counts.
+  testing::TestOnlyExecution::Options reuse_only_opts = opts;
+  reuse_only_opts.refuse_transforms = true;
+  reuse_only_opts.program_asset_builder =
+      [](const models::ResolvedModel&, const DeviceCapabilities&,
+         const ShapeEnvelope&, ExecutionTarget, const std::filesystem::path&,
+         const std::stop_token&) -> Result<std::vector<std::string>> {
+    return std::unexpected(Error{.stage = Stage::kPlanning,
+                                 .code = ErrorCode::kInconsistent,
+                                 .retryability = Retryability::kPermanent,
+                                 .artifact = {},
+                                 .file = {},
+                                 .detail = "unexpected program rebuild"});
+  };
+  ExecutionRegistry reuse_only_reg;
+  reuse_only_reg.add(
+      std::make_shared<testing::TestOnlyExecution>(reuse_only_opts));
+
+  auto repeat_assess = reopened_catalog.assess_configured(
+      id, models::ModelSelection{}, device_, reuse_only_reg, ledger);
+  ASSERT_TRUE(repeat_assess) << repeat_assess.error().detail;
+  ASSERT_EQ(repeat_assess->status, Assessment::Status::kEligible);
+  if (!repeat_assess->plan.has_value()) {
+    GTEST_FAIL() << "repeat_assess missing plan";
+  }
+  EXPECT_EQ(repeat_assess->plan->execution_plan_id(), plan1_id);
+  EXPECT_EQ(repeat_assess->plan->max_sequences(), 2U);
+
+  auto repeat_cfg =
+      reopened_catalog.configure(id, models::ModelSelection{}, device_,
+                                 reuse_only_reg, w1, std::stop_token{});
+  ASSERT_TRUE(repeat_cfg) << repeat_cfg.error().detail;
+  EXPECT_TRUE(repeat_cfg->reused_plan);
+  EXPECT_EQ(repeat_cfg->transforms_executed, 0U);
+  EXPECT_EQ(repeat_cfg->transforms_reused, 1U);
+  EXPECT_EQ(repeat_cfg->program_assets_prepared, 0U);
+  EXPECT_EQ(repeat_cfg->program_assets_reused, 1U);
+
+  // 3. Mismatched v2-only registry rejects v1 without local rebuild, and
+  // refreshes locally to v2 when allow_local_rebuild is true, leaving the old
+  // in-memory v1 plan usable against v1.
+  testing::TestOnlyExecution::Options v2_opts = opts;
+  v2_opts.version = 2;
+  ExecutionRegistry v2_reg;
+  v2_reg.add(std::make_shared<testing::TestOnlyExecution>(v2_opts));
+  auto v2_no_rebuild = reopened_catalog.load_configuration(
+      id, models::ModelSelection{}, device_, v2_reg,
+      /*allow_local_rebuild=*/false);
+  ASSERT_FALSE(v2_no_rebuild);
+  EXPECT_EQ(v2_no_rebuild.error().code, ErrorCode::kInconsistent);
+  const Assessment direct_v2 = assess(plan1, *model_, device_, v2_reg, ledger);
+  EXPECT_EQ(direct_v2.status, Assessment::Status::kIneligible);
+  EXPECT_FALSE(direct_v2.plan.has_value());
+
+  auto v2_refreshed = reopened_catalog.load_configuration(
+      id, models::ModelSelection{}, device_, v2_reg,
+      /*allow_local_rebuild=*/true);
+  ASSERT_TRUE(v2_refreshed) << v2_refreshed.error().detail;
+  EXPECT_EQ(v2_refreshed->implementation_version(), 2U);
+  EXPECT_NE(v2_refreshed->plan_id(), plan1_id);
+  const Assessment old_live =
+      assess(plan1, *model_, device_, reuse_only_reg, ledger);
+  EXPECT_EQ(old_live.status, Assessment::Status::kEligible);
+
+  // Restore v1 active configuration (reusing persisted plan1 with zero builds).
+  auto restore_v1 =
+      reopened_catalog.configure(id, models::ModelSelection{}, device_,
+                                 reuse_only_reg, w1, std::stop_token{});
+  ASSERT_TRUE(restore_v1) << restore_v1.error().detail;
+  if (!restore_v1->plan.has_value()) {
+    GTEST_FAIL() << "missing restored plan";
+  }
+  EXPECT_EQ(restore_v1->plan->plan_id(), plan1_id);
+
+  // 4. Same Metal path Auto -> Disabled reuses identical plan_id with
+  // reload_required == false while persisting Disabled in active pointer.
+  WorkloadSettings w_disabled = w1;
+  w_disabled.ane_prefill = AnePrefillPolicy::kDisabled;
+  auto dis_preview = reopened_catalog.preview_configuration(
+      id, models::ModelSelection{}, device_, reuse_only_reg, w_disabled);
+  ASSERT_TRUE(dis_preview) << dis_preview.error().detail;
+  EXPECT_FALSE(dis_preview->reload_required);
+  auto dis_cfg =
+      reopened_catalog.configure(id, models::ModelSelection{}, device_,
+                                 reuse_only_reg, w_disabled, std::stop_token{});
+  ASSERT_TRUE(dis_cfg) << dis_cfg.error().detail;
+  if (!dis_cfg->plan.has_value()) {
+    GTEST_FAIL() << "missing disabled-policy plan";
+  }
+  EXPECT_TRUE(dis_cfg->reused_plan);
+  EXPECT_EQ(dis_cfg->plan->plan_id(), plan1_id);
+  EXPECT_EQ(dis_cfg->readiness.ane_prefill_policy, AnePrefillPolicy::kDisabled);
+  auto reloaded_dis = reopened_catalog.load_configuration(
+      id, models::ModelSelection{}, device_, reuse_only_reg);
+  ASSERT_TRUE(reloaded_dis) << reloaded_dis.error().detail;
+  EXPECT_EQ(reloaded_dis->plan_id(), plan1_id);
+  EXPECT_EQ(reloaded_dis->requested_ane_prefill_policy(),
+            AnePrefillPolicy::kDisabled);
+
+  // 5. Diagnostic mode gets a distinct plan_id without aliasing production, and
+  // cache-limit reconfiguration updates sequence capacity while preserving old
+  // live plan usability.
+  WorkloadSettings w_diag = w1;
+  w_diag.diagnostic_mode = true;
+  auto diag_cfg = reopened_catalog.configure(
+      id, models::ModelSelection{}, device_, reg, w_diag, std::stop_token{});
+  ASSERT_TRUE(diag_cfg) << diag_cfg.error().detail;
+  if (!diag_cfg->plan.has_value()) {
+    GTEST_FAIL() << "missing diagnostic plan";
+  }
+  EXPECT_TRUE(diag_cfg->plan->diagnostic_mode());
+  EXPECT_NE(diag_cfg->plan->plan_id(), plan1_id);
+
+  WorkloadSettings w_larger_cache = w1;
+  w_larger_cache.cache_budget_bytes = 3 * per_sequence(64);
+  auto cache_cfg =
+      reopened_catalog.configure(id, models::ModelSelection{}, device_, reg,
+                                 w_larger_cache, std::stop_token{});
+  ASSERT_TRUE(cache_cfg) << cache_cfg.error().detail;
+  if (!cache_cfg->plan.has_value()) {
+    GTEST_FAIL() << "missing larger-cache plan";
+  }
+  EXPECT_EQ(cache_cfg->plan->effective_max_sequences(), 3U);
+  EXPECT_NE(cache_cfg->plan->plan_id(), plan1_id);
+  EXPECT_EQ(assess(plan1, *model_, device_, reuse_only_reg, ledger).status,
+            Assessment::Status::kEligible);
+
+  // Restore baseline w1 before single-field checks.
+  auto restore_again =
+      reopened_catalog.configure(id, models::ModelSelection{}, device_,
+                                 reuse_only_reg, w1, std::stop_token{});
+  ASSERT_TRUE(restore_again) << restore_again.error().detail;
+
+  // 6. Varying any single effective host/session/stop field produces a new
+  // plan_id and persists the updated value across reopen.
+  const auto verify_single_field_change = [&](const WorkloadSettings& mutated,
+                                              auto check_loaded) {
+    auto prev = reopened_catalog.preview_configuration(
+        id, models::ModelSelection{}, device_, reg, mutated);
+    ASSERT_TRUE(prev) << prev.error().detail;
+    EXPECT_TRUE(prev->reload_required);
+    auto updated = reopened_catalog.configure(
+        id, models::ModelSelection{}, device_, reg, mutated, std::stop_token{});
+    ASSERT_TRUE(updated) << updated.error().detail;
+    if (!updated->plan.has_value()) {
+      GTEST_FAIL() << "missing updated plan";
+    }
+    EXPECT_FALSE(updated->reused_plan);
+    EXPECT_NE(updated->plan->plan_id(), plan1_id);
+    models::ModelStore fresh_store = testing::open_store(dir_.path());
+    const models::ModelCatalog fresh_cat(
+        fresh_store, models::AdapterRegistry::default_adapters(),
+        models::ParseLimits{});
+    auto reloaded = fresh_cat.load_configuration(id, models::ModelSelection{},
+                                                 device_, reuse_only_reg);
+    ASSERT_TRUE(reloaded) << reloaded.error().detail;
+    EXPECT_EQ(reloaded->plan_id(), updated->plan->plan_id());
+    check_loaded(*reloaded);
+  };
+
+  {
+    WorkloadSettings s = w1;
+    s.session_max_history_text_bytes = 512U << 10U;
+    verify_single_field_change(s, [](const ExecutionPlan& p) {
+      EXPECT_EQ(p.session_storage_spec().max_history_text_bytes, 512U << 10U);
+    });
+  }
+  {
+    WorkloadSettings s = w1;
+    s.session_max_history_messages = 64;
+    verify_single_field_change(s, [](const ExecutionPlan& p) {
+      EXPECT_EQ(p.session_storage_spec().max_history_messages, 64U);
+    });
+  }
+  {
+    WorkloadSettings s = w1;
+    s.max_stop_strings = 32;
+    verify_single_field_change(s, [](const ExecutionPlan& p) {
+      EXPECT_EQ(p.host_storage_spec().max_stop_strings, 32U);
+    });
+  }
+  {
+    WorkloadSettings s = w1;
+    s.max_stop_string_bytes = 512;
+    verify_single_field_change(s, [](const ExecutionPlan& p) {
+      EXPECT_EQ(p.host_storage_spec().max_stop_string_bytes, 512U);
+    });
+  }
+  {
+    WorkloadSettings s = w1;
+    s.max_stop_tokens = 128;
+    verify_single_field_change(s, [](const ExecutionPlan& p) {
+      EXPECT_EQ(p.host_storage_spec().max_stop_tokens, 128U);
+    });
+  }
+
+  // 7. Invalid policy override and failing program build preserve active plan.
+  auto cur_active = reopened_catalog.load_configuration(
+      id, models::ModelSelection{}, device_, reuse_only_reg);
+  ASSERT_TRUE(cur_active) << cur_active.error().detail;
+  const std::string stable_plan_id(cur_active->plan_id());
+
+  WorkloadSettings bad_ane = cur_active->settings();
+  bad_ane.ane_prefill = AnePrefillPolicy::kEnabled;
+  auto failed_override = reopened_catalog.configure(
+      id, models::ModelSelection{}, device_, reg, bad_ane, std::stop_token{});
+  ASSERT_FALSE(failed_override);
+  EXPECT_EQ(failed_override.error().code, ErrorCode::kUnsupported);
+
+  const WorkloadSettings w_new = settings(4 * per_sequence(64), 4, 64);
+  auto failed_build =
+      reopened_catalog.configure(id, models::ModelSelection{}, device_,
+                                 reuse_only_reg, w_new, std::stop_token{});
+  ASSERT_FALSE(failed_build);
+  EXPECT_EQ(failed_build.error().code, ErrorCode::kInconsistent);
+
+  auto still_active = reopened_catalog.load_configuration(
+      id, models::ModelSelection{}, device_, reuse_only_reg);
+  ASSERT_TRUE(still_active) << still_active.error().detail;
+  EXPECT_EQ(still_active->plan_id(), stable_plan_id);
+
+  // 8. Independent asset recovery: remove each derived dependency by its public
+  // identity (fixture program key, public transform derived_key directory, and
+  // public graph_id directory) one at a time so one failure cannot mask
+  // another, verifying refusal, recovery, and subsequent reuse.
+  ASSERT_EQ(still_active->program_assets().size(), 1U);
+  const std::string prog_key = still_active->program_assets()[0];
+  std::filesystem::remove(dir_.path() / "derived" / prog_key);
+  auto missing_prog = reopened_catalog.load_configuration(
+      id, models::ModelSelection{}, device_, reg,
+      /*allow_local_rebuild=*/false);
+  ASSERT_FALSE(missing_prog);
+  EXPECT_EQ(missing_prog.error().code, ErrorCode::kMalformed);
+  auto rebuilt_prog_cfg =
+      reopened_catalog.configure(id, models::ModelSelection{}, device_, reg,
+                                 still_active->settings(), std::stop_token{});
+  ASSERT_TRUE(rebuilt_prog_cfg) << rebuilt_prog_cfg.error().detail;
+  EXPECT_EQ(rebuilt_prog_cfg->program_assets_prepared, 1U);
+  EXPECT_EQ(rebuilt_prog_cfg->program_assets_reused, 0U);
+  EXPECT_TRUE(reopened_catalog.load_configuration(id, models::ModelSelection{},
+                                                  device_, reuse_only_reg));
+
+  ASSERT_EQ(still_active->transform_assets().size(), 1U);
+  std::filesystem::remove_all(dir_.path() / "derived" /
+                              still_active->transform_assets()[0].derived_key);
+  auto missing_tx = reopened_catalog.load_configuration(
+      id, models::ModelSelection{}, device_, reg,
+      /*allow_local_rebuild=*/false);
+  ASSERT_FALSE(missing_tx);
+  EXPECT_EQ(missing_tx.error().code, ErrorCode::kMalformed);
+  auto repaired_tx = reopened_catalog.load_configuration(
+      id, models::ModelSelection{}, device_, reg,
+      /*allow_local_rebuild=*/true);
+  ASSERT_TRUE(repaired_tx) << repaired_tx.error().detail;
+  EXPECT_EQ(repaired_tx->plan_id(), stable_plan_id);
+  EXPECT_TRUE(reopened_catalog.load_configuration(id, models::ModelSelection{},
+                                                  device_, reuse_only_reg));
+
+  std::filesystem::remove_all(dir_.path() / "derived" / "graphs" /
+                              std::string(still_active->graph_id()));
+  auto missing_graph = reopened_catalog.load_configuration(
+      id, models::ModelSelection{}, device_, reg,
+      /*allow_local_rebuild=*/false);
+  ASSERT_FALSE(missing_graph);
+  EXPECT_EQ(missing_graph.error().code, ErrorCode::kMalformed);
+  auto repaired_graph = reopened_catalog.load_configuration(
+      id, models::ModelSelection{}, device_, reg,
+      /*allow_local_rebuild=*/true);
+  ASSERT_TRUE(repaired_graph) << repaired_graph.error().detail;
+  EXPECT_EQ(repaired_graph->plan_id(), stable_plan_id);
+  auto final_assess = reopened_catalog.assess_configured(
+      id, models::ModelSelection{}, device_, reuse_only_reg, ledger);
+  ASSERT_TRUE(final_assess) << final_assess.error().detail;
+  EXPECT_EQ(final_assess->status, Assessment::Status::kEligible);
+}
+
+// Contract: capacity selection, persisted state owner ranges, and live
+// assessment all share one aligned physical layout rule covering per-sequence
+// payload alignment, fixed metadata, and inter-owner padding; charged state
+// bytes never exceed `cache_budget_bytes` and every sequence payload is
+// aligned.
+TEST_F(PlannerTest, AlignedStateLayoutGovernsCapacityAdmissionAndStrides) {
+  const ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+
+  // 1. Qwen3 at context 64: 2 KV owners, each 1,024 payload bytes (64 tokens *
+  // 16 B/token = 1,024 B), 16 metadata bytes, 256-byte alignment.
+  // Independent fixture arithmetic:
+  //   aligned per-sequence stride = ceil((1024 + 16) / 256) * 256 = 1,280 B
+  //   1-sequence total (2 owners) = 2 * 1,280 = 2,560 B
+  //   2-sequence total (2 owners) = 2 * 2,560 = 5,120 B
+  //   naive unaligned 2-seq sum   = 2 * 2 * (1024 + 16) = 4,160 B (must admit
+  //   1)
+  auto base_state =
+      registry_.implementations()[0]->requirements(*model_, device_);
+  ASSERT_TRUE(base_state) << base_state.error().detail;
+  ASSERT_EQ(base_state->state.size(), 2U);
+  std::vector<StateRequirement> aligned_state = base_state->state;
+  for (StateRequirement& st : aligned_state) {
+    st.alignment = 256;
+    st.fixed_metadata_bytes = 16;
+  }
+  testing::TestOnlyExecution::Options align_opts;
+  align_opts.state_builder = [aligned_state](const models::ResolvedModel&) {
+    return aligned_state;
+  };
+  ExecutionRegistry align_reg;
+  align_reg.add(std::make_shared<testing::TestOnlyExecution>(align_opts));
+
+  struct BoundaryCase {
+    const char* name;
+    std::uint64_t budget;
+    bool expect_eligible;
+    std::uint32_t expected_sequences;
+    std::uint64_t expected_state_bytes;
+  };
+  const std::vector<BoundaryCase> stride_cases = {
+      {.name = "one_byte_below_one_seq",
+       .budget = 2559,
+       .expect_eligible = false,
+       .expected_sequences = 0,
+       .expected_state_bytes = 0},
+      {.name = "exact_one_seq",
+       .budget = 2560,
+       .expect_eligible = true,
+       .expected_sequences = 1,
+       .expected_state_bytes = 2560},
+      {.name = "unaligned_two_seq_repro_budget",
+       .budget = 4160,
+       .expect_eligible = true,
+       .expected_sequences = 1,
+       .expected_state_bytes = 2560},
+      {.name = "one_byte_below_two_seqs",
+       .budget = 5119,
+       .expect_eligible = true,
+       .expected_sequences = 1,
+       .expected_state_bytes = 2560},
+      {.name = "exact_two_seqs",
+       .budget = 5120,
+       .expect_eligible = true,
+       .expected_sequences = 2,
+       .expected_state_bytes = 5120},
+  };
+
+  // Order-independent state range invariant checker: matches every primary
+  // owner by `owner_id`, verifies alias coverage, per-sequence alignment,
+  // pairwise disjointness within each buffer, and adherence to `budget`.
+  struct StateRangeCheck {
+    std::uint32_t seqs = 0;
+    std::uint64_t budget = 0;
+    std::uint64_t charged_bytes = 0;
+  };
+  const auto assert_state_ranges_valid =
+      [](const std::vector<StateOwnerRange>& ranges,
+         const std::vector<StateRequirement>& reqs, StateRangeCheck check) {
+        EXPECT_LE(check.charged_bytes, check.budget);
+        std::map<std::uint32_t, const StateOwnerRange*> by_owner;
+        for (const StateOwnerRange& r : ranges) {
+          ASSERT_TRUE(by_owner.emplace(r.owner_id, &r).second)
+              << "duplicate StateOwnerRange for owner " << r.owner_id;
+          EXPECT_GT(r.alignment, 0U);
+          EXPECT_EQ(r.offset % r.alignment, 0U);
+          EXPECT_EQ(r.per_sequence_bytes % r.alignment, 0U);
+          EXPECT_EQ(r.total_bytes, r.per_sequence_bytes * check.seqs);
+          for (std::uint32_t s = 0; s < check.seqs; ++s) {
+            EXPECT_EQ((r.offset + s * r.per_sequence_bytes) % r.alignment, 0U);
+          }
+          EXPECT_LE(r.offset + r.total_bytes, check.charged_bytes);
+        }
+        std::set<std::uint32_t> expected_owners;
+        for (const StateRequirement& req : reqs) {
+          ASSERT_TRUE(by_owner.contains(req.owner_id))
+              << "missing StateOwnerRange for owner " << req.owner_id;
+          const StateOwnerRange& r = *by_owner.at(req.owner_id);
+          EXPECT_EQ(r.alignment, req.alignment);
+          if (!req.alias_of_state_id.has_value()) {
+            expected_owners.insert(req.owner_id);
+          }
+        }
+        EXPECT_EQ(by_owner.size(), expected_owners.size());
+        for (std::size_t i = 0; i < ranges.size(); ++i) {
+          for (std::size_t j = i + 1; j < ranges.size(); ++j) {
+            if (ranges[i].buffer_index != ranges[j].buffer_index) {
+              continue;
+            }
+            const bool disjoint =
+                ranges[i].offset + ranges[i].total_bytes <= ranges[j].offset ||
+                ranges[j].offset + ranges[j].total_bytes <= ranges[i].offset;
+            EXPECT_TRUE(disjoint)
+                << "overlapping state owners " << ranges[i].owner_id << " and "
+                << ranges[j].owner_id;
+          }
+        }
+      };
+
+  for (const BoundaryCase& tc : stride_cases) {
+    SCOPED_TRACE(tc.name);
+    const WorkloadSettings ws = settings(tc.budget, 2, 64);
+    const Assessment assessed = assess(*model_, device_, align_reg, ws, ledger);
+    if (!tc.expect_eligible) {
+      EXPECT_EQ(assessed.status, Assessment::Status::kIneligible);
+      EXPECT_FALSE(assessed.plan.has_value());
+      continue;
+    }
+    ASSERT_EQ(assessed.status, Assessment::Status::kEligible);
+    if (!assessed.plan.has_value()) {
+      GTEST_FAIL() << "missing eligible aligned plan";
+    }
+    const LoadPlan& lp = *assessed.plan;
+    EXPECT_EQ(lp.max_sequences(), tc.expected_sequences);
+    EXPECT_EQ(lp.estimate().state_bytes, tc.expected_state_bytes);
+    assert_state_ranges_valid(
+        lp.state_owner_ranges(), aligned_state,
+        StateRangeCheck{.seqs = tc.expected_sequences,
+                        .budget = tc.budget,
+                        .charged_bytes = lp.estimate().state_bytes});
+    for (const StateOwnerRange& r : lp.state_owner_ranges()) {
+      EXPECT_GE(r.per_sequence_bytes, 1024U + 16U);
+    }
+  }
+
+  // Verify persisted, reopened, and live-assessed ranges agree by owner_id.
+  auto cfg = configure_model(store_, *model_, device_, align_reg,
+                             settings(4160, 2, 64), std::stop_token{});
+  ASSERT_TRUE(cfg) << cfg.error().detail;
+  models::ModelStore reopened = testing::open_store(dir_.path());
+  auto loaded =
+      load_active_configuration(reopened, *model_, device_, align_reg);
+  ASSERT_TRUE(loaded) << loaded.error().detail;
+  const Assessment live = assess(*loaded, *model_, device_, align_reg, ledger);
+  ASSERT_EQ(live.status, Assessment::Status::kEligible);
+  if (!live.plan.has_value()) {
+    GTEST_FAIL() << "missing live aligned plan";
+  }
+  EXPECT_EQ(loaded->effective_max_sequences(), 1U);
+  EXPECT_EQ(live.plan->max_sequences(), 1U);
+  EXPECT_EQ(loaded->estimate().state_bytes, 2560U);
+  assert_state_ranges_valid(
+      live.plan->state_owner_ranges(), aligned_state,
+      StateRangeCheck{.seqs = 1U,
+                      .budget = 4160U,
+                      .charged_bytes = live.plan->estimate().state_bytes});
+  std::map<std::uint32_t, StateOwnerRange> loaded_by_owner;
+  for (const StateOwnerRange& r : loaded->state_owner_ranges()) {
+    loaded_by_owner.emplace(r.owner_id, r);
+  }
+  ASSERT_EQ(loaded_by_owner.size(), live.plan->state_owner_ranges().size());
+  for (const StateOwnerRange& r : live.plan->state_owner_ranges()) {
+    ASSERT_TRUE(loaded_by_owner.contains(r.owner_id));
+    EXPECT_EQ(loaded_by_owner.at(r.owner_id), r);
+  }
+
+  // 2. Mixed alignments (64 B aligned to 64 and 256 B aligned to 256) with
+  // order-independent assertions: 319 B is below the 320 B minimum in any
+  // packing order; 512 B fits at least 1 sequence and 768 B fits 2 sequences
+  // regardless of owner placement order, with every owner matched by owner_id
+  // and respecting alignment, disjointness, and budget.
+  std::vector<StateRequirement> mixed_align = base_state->state;
+  mixed_align[0].alignment = 64;
+  mixed_align[0].fixed_metadata_bytes = 0;
+  mixed_align[0].retention =
+      FullHistoryStateAllocation{.bytes_per_block = 16, .block_tokens = 16};
+  mixed_align[1].alignment = 256;
+  mixed_align[1].fixed_metadata_bytes = 0;
+  mixed_align[1].retention =
+      FullHistoryStateAllocation{.bytes_per_block = 64, .block_tokens = 16};
+  testing::TestOnlyExecution::Options pad_opts;
+  pad_opts.state_builder = [mixed_align](const models::ResolvedModel&) {
+    return mixed_align;
+  };
+  ExecutionRegistry pad_reg;
+  pad_reg.add(std::make_shared<testing::TestOnlyExecution>(pad_opts));
+
+  // Below the order-independent sum (64 + 256 = 320 B) cannot fit 1 sequence.
+  const Assessment impossible =
+      assess(*model_, device_, pad_reg, settings(319, 2, 64), ledger);
+  EXPECT_EQ(impossible.status, Assessment::Status::kIneligible);
+  EXPECT_FALSE(impossible.plan.has_value());
+
+  for (const std::pair<std::uint64_t, std::uint32_t> bc :
+       std::vector<std::pair<std::uint64_t, std::uint32_t>>{{512, 1},
+                                                            {768, 2}}) {
+    SCOPED_TRACE(bc.first);
+    const Assessment assessed =
+        assess(*model_, device_, pad_reg, settings(bc.first, 2, 64), ledger);
+    ASSERT_EQ(assessed.status, Assessment::Status::kEligible);
+    if (!assessed.plan.has_value()) {
+      GTEST_FAIL() << "missing eligible mixed-alignment plan";
+    }
+    const LoadPlan& lp = *assessed.plan;
+    EXPECT_GE(lp.max_sequences(), bc.second);
+    EXPECT_LE(lp.max_sequences(), 2U);
+    assert_state_ranges_valid(
+        lp.state_owner_ranges(), mixed_align,
+        StateRangeCheck{.seqs = lp.max_sequences(),
+                        .budget = bc.first,
+                        .charged_bytes = lp.estimate().state_bytes});
+  }
+}
+
+// Contract: table-driven (fresh, resumed) Metal/ANE prefill placement persists
+// separate compiled variants when fresh and resumed targets differ (and shares
+// identical variants), attaches bindable program assets to each schedule,
+// keeps output projection and decode on Metal, reconciles backed workspaces
+// with charged bytes, reports signed steady and peak deltas against Metal-only
+// baselines, and honors chunk/padding/position/overlap handoff contracts.
+TEST_F(PlannerTest, AnePrefillPlacementMatrixReopenedSchedulesAndCosts) {
+  constexpr std::uint64_t kMiB = 1ULL << 20U;
+  constexpr std::uint64_t kKiB = 1ULL << 10U;
+  const ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+
+  // 1. Ineligible ANE (missing final normalized row export) rejects Enabled.
+  {
+    testing::TestOnlyExecution::Options inelig_opts;
+    AnePrefillCapability inelig_cap;
+    inelig_cap.full_graph_coverage = true;
+    inelig_cap.exports_all_state_to_metal = true;
+    inelig_cap.exports_final_normalized_row = false;
+    inelig_cap.masks_last_chunk_padding = true;
+    inelig_cap.max_chunk_tokens = 256;
+    inelig_opts.ane_capability = inelig_cap;
+    ExecutionRegistry inelig_reg;
+    inelig_reg.add(std::make_shared<testing::TestOnlyExecution>(inelig_opts));
+
+    WorkloadSettings s_en = settings(kGiB, 2, 64);
+    s_en.ane_prefill = AnePrefillPolicy::kEnabled;
+    auto prev =
+        preview_configuration(store_, *model_, device_, inelig_reg, s_en);
+    ASSERT_TRUE(prev) << prev.error().detail;
+    EXPECT_TRUE(prev->ane_available);
+    EXPECT_FALSE(prev->ane_fresh_eligible);
+    EXPECT_FALSE(prev->policy_accepted);
+    const Assessment a = assess(*model_, device_, inelig_reg, s_en, ledger);
+    EXPECT_EQ(a.status, Assessment::Status::kIneligible);
+  }
+
+  // 2. Table-driven 4-way (fresh, resumed) placement combinations, inspected
+  // after store reopen and live assessment (no builder invocation counters).
+  struct PlacementCase {
+    const char* name;
+    AnePrefillPolicy policy;
+    bool imports_prefix;
+    bool prefers_fresh;
+    bool prefers_resumed;
+    bool shares_weights;
+    bool direct_shared;
+    bool supports_overlap;
+    std::uint64_t ane_ws_bytes;
+    std::uint64_t metal_ws_bytes;
+    std::uint64_t staging_bytes;
+    std::uint64_t fallback_bytes;
+    std::uint64_t ane_prep_peak;
+    ExecutionTarget expected_fresh;
+    ExecutionTarget expected_resumed;
+    std::uint64_t expected_metal_scratch;
+    std::uint64_t expected_ane_scratch;
+    std::uint64_t expected_ane_weight;
+    std::int64_t expected_steady_delta;
+    std::int64_t expected_peak_delta;
+  };
+  const std::vector<PlacementCase> cases = {
+      {.name = "Metal_Metal_Disabled",
+       .policy = AnePrefillPolicy::kDisabled,
+       .imports_prefix = true,
+       .prefers_fresh = true,
+       .prefers_resumed = true,
+       .shares_weights = false,
+       .direct_shared = false,
+       .supports_overlap = true,
+       .ane_ws_bytes = 8 * kKiB,
+       .metal_ws_bytes = 4 * kKiB,
+       .staging_bytes = 32 * kKiB,
+       .fallback_bytes = 2 * kKiB,
+       .ane_prep_peak = 8 * kMiB,
+       .expected_fresh = ExecutionTarget::kMetal,
+       .expected_resumed = ExecutionTarget::kMetal,
+       // Metal baseline: prefill(4) + decode(1) overlapping on [0, body_last];
+       // proj(1) at [proj, proj] reuses inside 5 KiB.
+       .expected_metal_scratch = 5 * kKiB,
+       .expected_ane_scratch = 0,
+       .expected_ane_weight = 0,
+       .expected_steady_delta = 0,
+       .expected_peak_delta = 0},
+      {.name = "ANE_Metal_FreshOnly",
+       .policy = AnePrefillPolicy::kEnabled,
+       .imports_prefix = false,
+       .prefers_fresh = false,
+       .prefers_resumed = false,
+       .shares_weights = false,
+       .direct_shared = false,
+       .supports_overlap = false,
+       .ane_ws_bytes = 8 * kKiB,
+       .metal_ws_bytes = 4 * kKiB,
+       .staging_bytes = 32 * kKiB,
+       .fallback_bytes = 2 * kKiB,
+       .ane_prep_peak = 8 * kMiB,
+       .expected_fresh = ExecutionTarget::kAne,
+       .expected_resumed = ExecutionTarget::kMetal,
+       // Metal: non-CPU arena = prefill(4) + fallback(2) + decode(1) = 7 KiB
+       // (proj(1) at proj step reuses inside 7 KiB); CPU arena = staging(32).
+       .expected_metal_scratch = 7 * kKiB + 32 * kKiB,
+       .expected_ane_scratch = 8 * kKiB,
+       .expected_ane_weight = 64 * kMiB,
+       .expected_steady_delta = static_cast<std::int64_t>(64 * kMiB + 8 * kKiB +
+                                                          32 * kKiB + 2 * kKiB),
+       .expected_peak_delta = static_cast<std::int64_t>(
+           64 * kMiB + 8 * kKiB + 32 * kKiB + 2 * kKiB + 8 * kMiB)},
+      {.name = "Metal_ANE_ResumedOnly_NoOverlap",
+       .policy = AnePrefillPolicy::kAuto,
+       .imports_prefix = true,
+       .prefers_fresh = false,
+       .prefers_resumed = true,
+       .shares_weights = false,
+       .direct_shared = false,
+       .supports_overlap = false,
+       .ane_ws_bytes = 8 * kKiB,
+       .metal_ws_bytes = 4 * kKiB,
+       .staging_bytes = 32 * kKiB,
+       .fallback_bytes = 2 * kKiB,
+       .ane_prep_peak = 8 * kMiB,
+       .expected_fresh = ExecutionTarget::kMetal,
+       .expected_resumed = ExecutionTarget::kAne,
+       .expected_metal_scratch = 7 * kKiB + 32 * kKiB,
+       .expected_ane_scratch = 8 * kKiB,
+       .expected_ane_weight = 64 * kMiB,
+       .expected_steady_delta = static_cast<std::int64_t>(64 * kMiB + 8 * kKiB +
+                                                          32 * kKiB + 2 * kKiB),
+       .expected_peak_delta = static_cast<std::int64_t>(
+           64 * kMiB + 8 * kKiB + 32 * kKiB + 2 * kKiB + 8 * kMiB)},
+      {.name = "ANE_ANE_SharedWeights_NegativeSteadyDelta",
+       .policy = AnePrefillPolicy::kAuto,
+       .imports_prefix = true,
+       .prefers_fresh = true,
+       .prefers_resumed = true,
+       .shares_weights = true,
+       .direct_shared = true,
+       .supports_overlap = true,
+       .ane_ws_bytes = 8 * kKiB,
+       .metal_ws_bytes = 64 * kKiB,
+       .staging_bytes = 0,
+       .fallback_bytes = 2 * kKiB,
+       .ane_prep_peak = 4 * kKiB,
+       .expected_fresh = ExecutionTarget::kAne,
+       .expected_resumed = ExecutionTarget::kAne,
+       // Selected overlap Metal scratch: fallback(2) + decode(1) + proj(1) =
+       // 4 KiB (all three conflict under overlap); Metal baseline = 64 + 1 =
+       // 65 KiB => steady delta = (4 + 8) - 65 = -53 KiB, peak delta = -49 KiB.
+       .expected_metal_scratch = 4 * kKiB,
+       .expected_ane_scratch = 8 * kKiB,
+       .expected_ane_weight = 0,
+       .expected_steady_delta = -static_cast<std::int64_t>(53 * kKiB),
+       .expected_peak_delta = -static_cast<std::int64_t>(49 * kKiB)},
+  };
+
+  models::ResolvedModel long_ctx_model = *model_;
+  long_ctx_model.max_context = 2048;
+  auto base_graph = compile_logical_graph(long_ctx_model);
+  ASSERT_TRUE(base_graph) << base_graph.error().detail;
+  std::optional<std::int32_t> proj_step_opt;
+  for (std::size_t i = 0; i < base_graph->ops.size(); ++i) {
+    if (base_graph->ops[i].kind == GraphOpKind::kOutputProjection) {
+      proj_step_opt = static_cast<std::int32_t>(i);
+    }
+  }
+  if (!proj_step_opt.has_value()) {
+    GTEST_FAIL() << "graph missing kOutputProjection op";
+  }
+  const std::int32_t proj_step = *proj_step_opt;
+  ASSERT_GT(proj_step, 1);
+
+  for (const PlacementCase& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    testing::TestOnlyExecution::Options opts;
+    AnePrefillCapability cap;
+    cap.full_graph_coverage = true;
+    cap.exports_all_state_to_metal = true;
+    cap.exports_final_normalized_row = true;
+    cap.masks_last_chunk_padding = true;
+    cap.imports_prefix_from_metal = tc.imports_prefix;
+    cap.direct_shared_backing = tc.direct_shared;
+    cap.max_chunk_tokens = 256;
+    cap.ane_weight_bytes = 64 * kMiB;
+    cap.shares_resident_weights_with_metal = tc.shares_weights;
+    cap.ane_scratch_bytes = tc.ane_ws_bytes;
+    cap.handoff_staging_bytes = tc.staging_bytes;
+    cap.retained_metal_fallback_bytes = tc.fallback_bytes;
+    cap.ane_preparation_peak_bytes = tc.ane_prep_peak;
+    cap.supports_overlap_with_decode = tc.supports_overlap;
+    if (tc.prefers_fresh || tc.prefers_resumed) {
+      MeasuredPlacementEvidence ev;
+      ev.prefers_ane_fresh = tc.prefers_fresh;
+      ev.prefers_ane_resumed = tc.prefers_resumed;
+      ev.rationale = tc.name;
+      cap.measured_evidence = std::move(ev);
+    }
+    opts.ane_capability = cap;
+    opts.scratch_schedule_builder =
+        [&](const models::ResolvedModel&, const ShapeEnvelope&,
+            ExecutionTarget target) -> Result<ScratchScheduleSpec> {
+      ScratchScheduleSpec s;
+      if (target == ExecutionTarget::kMetal) {
+        ScratchBufferSpec pre;
+        pre.id = 1;
+        pre.name = "metal_prefill_ws";
+        pre.phase = ExecutionPhase::kPrefill;
+        pre.target = ExecutionTarget::kMetal;
+        pre.size_bytes = tc.metal_ws_bytes;
+        pre.alignment = 256;
+        pre.first_step = 0;
+        pre.last_step = proj_step - 1;
+        pre.metal_resident = true;
+        s.buffers.push_back(std::move(pre));
+
+        ScratchBufferSpec dec;
+        dec.id = 2;
+        dec.name = "metal_decode_ws";
+        dec.phase = ExecutionPhase::kDecode;
+        dec.target = ExecutionTarget::kMetal;
+        dec.size_bytes = kKiB;
+        dec.alignment = 256;
+        dec.first_step = 0;
+        dec.last_step = proj_step - 1;
+        dec.metal_resident = true;
+        s.buffers.push_back(std::move(dec));
+
+        ScratchBufferSpec proj;
+        proj.id = 3;
+        proj.name = "metal_projection_ws";
+        proj.phase = ExecutionPhase::kProjectAndSample;
+        proj.target = ExecutionTarget::kMetal;
+        proj.size_bytes = kKiB;
+        proj.alignment = 256;
+        proj.first_step = 0;
+        proj.last_step = 0;
+        proj.metal_resident = true;
+        s.buffers.push_back(std::move(proj));
+      } else {
+        ScratchBufferSpec ane;
+        ane.id = 4;
+        ane.name = "ane_prefill_ws";
+        ane.phase = ExecutionPhase::kPrefill;
+        ane.target = ExecutionTarget::kAne;
+        ane.size_bytes = tc.ane_ws_bytes;
+        ane.alignment = 256;
+        ane.first_step = 0;
+        ane.last_step = proj_step - 1;
+        ane.metal_resident = false;
+        ane.role = ScratchBufferRole::kPrediction;
+        ane.slot_index = 0;
+        s.buffers.push_back(std::move(ane));
+      }
+      return s;
+    };
+    opts.program_asset_builder =
+        [&](const models::ResolvedModel&, const DeviceCapabilities&,
+            const ShapeEnvelope&, ExecutionTarget target,
+            const std::filesystem::path& derived_root,
+            const std::stop_token&) -> Result<std::vector<std::string>> {
+      const std::string key = std::string("programs/") + tc.name + "_" +
+                              std::string(execution_target_name(target)) +
+                              ".bin";
+      const std::filesystem::path out = derived_root / key;
+      std::error_code ec;
+      std::filesystem::create_directories(out.parent_path(), ec);
+      std::ofstream f(out, std::ios::binary | std::ios::trunc);
+      f << "prog-" << execution_target_name(target);
+      return std::vector<std::string>{key};
+    };
+
+    auto impl = std::make_shared<testing::TestOnlyExecution>(opts);
+    ExecutionRegistry reg;
+    reg.add(impl);
+    WorkloadSettings ws = settings(kGiB, 2, 2048);
+    ws.ane_prefill = tc.policy;
+
+    const testing::TempDir case_dir;
+    models::ModelStore case_store = testing::open_store(case_dir.path());
+    auto cfg = configure_model(case_store, long_ctx_model, device_, reg, ws,
+                               std::stop_token{});
+    ASSERT_TRUE(cfg) << cfg.error().detail;
+
+    // Reopen fresh store and assess into live LoadPlan.
+    models::ModelStore reopened = testing::open_store(case_dir.path());
+    auto loaded =
+        load_active_configuration(reopened, long_ctx_model, device_, reg);
+    ASSERT_TRUE(loaded) << loaded.error().detail;
+    const Assessment live =
+        assess(*loaded, long_ctx_model, device_, reg, ledger);
+    ASSERT_EQ(live.status, Assessment::Status::kEligible);
+    if (!live.plan.has_value()) {
+      GTEST_FAIL() << "missing live LoadPlan";
+    }
+    const LoadPlan& live_plan = *live.plan;
+
+    // Inspect reopened fresh, resumed, fallback, and decode schedules by
+    // behavior, operations, required workspaces, and fixture program keys (no
+    // pointer identity assumptions).
+    const PhaseSchedule& fresh_sched = live_plan.select_prefill_schedule(0);
+    const PhaseSchedule& resumed_sched = live_plan.select_prefill_schedule(128);
+    const PhaseSchedule* fallback_sched = live_plan.fallback_prefill_schedule();
+    const PhaseSchedule& decode_sched = live_plan.decode_schedule();
+    EXPECT_EQ(fresh_sched.default_target, tc.expected_fresh);
+    EXPECT_EQ(resumed_sched.default_target, tc.expected_resumed);
+    ASSERT_NE(fallback_sched, nullptr);
+    EXPECT_EQ(fallback_sched->default_target, ExecutionTarget::kMetal);
+    EXPECT_EQ(decode_sched.default_target, ExecutionTarget::kMetal);
+
+    const std::string metal_prog_key =
+        std::string("programs/") + tc.name + "_metal.bin";
+    const std::string ane_prog_key =
+        std::string("programs/") + tc.name + "_ane.bin";
+
+    const auto verify_schedule_bindings = [&](const PhaseSchedule& sched,
+                                              ExecutionTarget expected_body,
+                                              bool expect_handoff_staging) {
+      ASSERT_FALSE(sched.steps.empty());
+      bool saw_embed = false;
+      bool saw_attn = false;
+      bool saw_ffn = false;
+      bool saw_metal_projection = false;
+      int body_with_scratch = 0;
+      int proj_with_metal_scratch = 0;
+      int proj_with_handoff_scratch = 0;
+
+      for (const ScheduledStep& step : sched.steps) {
+        if (step.op_kind == GraphOpKind::kTokenEmbedding) saw_embed = true;
+        if (step.op_kind == GraphOpKind::kAttention) saw_attn = true;
+        if (step.op_kind == GraphOpKind::kFeedForward) saw_ffn = true;
+        if (step.op_kind == GraphOpKind::kOutputProjection) {
+          EXPECT_EQ(step.target, ExecutionTarget::kMetal);
+          saw_metal_projection = true;
+        } else {
+          EXPECT_EQ(step.target, expected_body);
+        }
+        // Required scratch bindings must be non-empty on every step and
+        // must obey target and declared [first_step, last_step] lifetimes.
+        ASSERT_FALSE(step.scratch_buffer_ids.empty())
+            << "missing scratch binding at step " << step.step_index << " ("
+            << step.name << ")";
+        for (const std::uint32_t bid : step.scratch_buffer_ids) {
+          const auto it = std::find_if(
+              live_plan.scratch_layout().placements.begin(),
+              live_plan.scratch_layout().placements.end(),
+              [bid](const ScratchPlacement& p) { return p.buffer_id == bid; });
+          ASSERT_NE(it, live_plan.scratch_layout().placements.end());
+          EXPECT_EQ(it->target, step.target);
+          EXPECT_GE(static_cast<std::int32_t>(step.step_index), it->first_step);
+          EXPECT_LE(static_cast<std::int32_t>(step.step_index), it->last_step);
+          if (step.op_kind == GraphOpKind::kOutputProjection) {
+            if (it->target == ExecutionTarget::kMetal) {
+              ++proj_with_metal_scratch;
+            }
+            if (it->phase == ExecutionPhase::kHandoff) {
+              ++proj_with_handoff_scratch;
+            }
+          } else if (it->target == expected_body) {
+            ++body_with_scratch;
+          }
+        }
+      }
+      EXPECT_TRUE(saw_embed);
+      EXPECT_TRUE(saw_attn);
+      EXPECT_TRUE(saw_ffn);
+      EXPECT_TRUE(saw_metal_projection);
+      EXPECT_GT(body_with_scratch, 0);
+      EXPECT_GT(proj_with_metal_scratch, 0);
+      if (expect_handoff_staging) {
+        EXPECT_GT(proj_with_handoff_scratch, 0);
+      }
+
+      // Required fixture program keys for the selected path must be present
+      // and bindable (never trivially passing on an empty list).
+      ASSERT_FALSE(sched.program_assets.empty());
+      EXPECT_NE(std::find(sched.program_assets.begin(),
+                          sched.program_assets.end(), metal_prog_key),
+                sched.program_assets.end());
+      if (expected_body == ExecutionTarget::kAne) {
+        EXPECT_NE(std::find(sched.program_assets.begin(),
+                            sched.program_assets.end(), ane_prog_key),
+                  sched.program_assets.end());
+      } else {
+        EXPECT_EQ(std::find(sched.program_assets.begin(),
+                            sched.program_assets.end(), ane_prog_key),
+                  sched.program_assets.end());
+      }
+      for (const std::string& key : sched.program_assets) {
+        auto bound = impl->bind_program_asset(long_ctx_model,
+                                              case_dir.path() / "derived", key,
+                                              std::stop_token{});
+        ASSERT_TRUE(bound) << bound.error().detail;
+        EXPECT_EQ((*bound)->asset_key(), key);
+      }
+    };
+    verify_schedule_bindings(
+        fresh_sched, tc.expected_fresh,
+        tc.expected_fresh == ExecutionTarget::kAne && tc.staging_bytes > 0);
+    verify_schedule_bindings(
+        resumed_sched, tc.expected_resumed,
+        tc.expected_resumed == ExecutionTarget::kAne && tc.staging_bytes > 0);
+    verify_schedule_bindings(*fallback_sched, ExecutionTarget::kMetal, false);
+    verify_schedule_bindings(decode_sched, ExecutionTarget::kMetal, false);
+
+    // Verify independent cost reconciliation and signed Metal-relative deltas.
+    EXPECT_EQ(live_plan.estimate().scratch_bytes,
+              live_plan.scratch_layout().total_metal_bytes);
+    EXPECT_EQ(live_plan.estimate().ane_scratch_bytes,
+              live_plan.scratch_layout().total_ane_bytes);
+    EXPECT_EQ(live_plan.estimate().scratch_bytes, tc.expected_metal_scratch);
+    EXPECT_EQ(live_plan.estimate().ane_scratch_bytes, tc.expected_ane_scratch);
+    EXPECT_EQ(live_plan.estimate().ane_weight_bytes, tc.expected_ane_weight);
+    EXPECT_EQ(live_plan.prefill_preview().steady_delta_bytes,
+              tc.expected_steady_delta);
+    EXPECT_EQ(live_plan.prefill_preview().peak_delta_bytes,
+              tc.expected_peak_delta);
+
+    // Check fresh and resumed handoff contracts, including chunk/padding math
+    // and honest overlap declaration.
+    auto h_fresh = plan_prefill_handoff(*loaded, 0, 600);
+    ASSERT_TRUE(h_fresh) << h_fresh.error().detail;
+    EXPECT_EQ(h_fresh->prefill_target, tc.expected_fresh);
+    EXPECT_EQ(h_fresh->projection_and_decode_target, ExecutionTarget::kMetal);
+    EXPECT_FALSE(h_fresh->imports_retained_prefix);
+    EXPECT_EQ(h_fresh->state_position_after, 600U);
+    EXPECT_EQ(h_fresh->final_normalized_row_position, 599U);
+
+    auto h_resumed = plan_prefill_handoff(*loaded, 128, 600);
+    ASSERT_TRUE(h_resumed) << h_resumed.error().detail;
+    EXPECT_EQ(h_resumed->prefill_target, tc.expected_resumed);
+    EXPECT_EQ(h_resumed->imports_retained_prefix,
+              tc.expected_resumed == ExecutionTarget::kAne);
+    EXPECT_EQ(h_resumed->state_position_after, 728U);
+    EXPECT_EQ(h_resumed->final_normalized_row_position, 727U);
+    if (tc.expected_resumed == ExecutionTarget::kAne) {
+      EXPECT_EQ(h_resumed->chunk_tokens, 256U);
+      EXPECT_EQ(h_resumed->chunk_count, 3U);
+      EXPECT_EQ(h_resumed->last_chunk_valid_tokens, 88U);
+      EXPECT_EQ(h_resumed->last_chunk_padding_tokens, 168U);
+      EXPECT_EQ(h_resumed->independent_decode_runnable_during_handoff,
+                tc.supports_overlap);
+    }
+  }
+}
+
+// Contract: a configured overlap-capable ANE-prefill / Metal-decode plan
+// assigns disjoint backed scratch ranges (with accurate declared lifetimes) to
+// both explicit handoff and automatic staging alongside equal-storage Metal
+// decode at different local step indices; mapping public placements into shared
+// fixture arena storage lets a held handoff row survive concurrent decode
+// writes and deterministic cancellation without device inference claims.
+TEST_F(PlannerTest,
+       ConfiguredOverlapPathAllowsConcurrentDecodeDuringHeldHandoff) {
+  constexpr std::uint64_t kKiB = 1ULL << 10U;
+  testing::Qwen3Shape st_shape = shape_;
+  st_shape.vocabulary = 264;
+  auto files = testing::qwen3_safetensors(st_shape);
+  for (auto& f : files) {
+    if (f.path == "tokenizer.json") {
+      f.bytes = testing::to_bytes(testing::minimal_qwen3_tokenizer_json());
+    }
+  }
+  const models::ArtifactId st_id =
+      testing::publish_files(store_, files).manifest().id;
+  auto indexed = models::describe(store_, st_id, models::ParseLimits{});
+  ASSERT_TRUE(indexed && indexed->inspection);
+  auto resolved =
+      models::AdapterRegistry::default_adapters().resolve(*indexed->inspection);
+  ASSERT_TRUE(resolved) << resolved.error().detail;
+  resolved->tokenizer.eos_tokens = {256, 258};
+  auto lease = store_.open_artifact(st_id);
+  ASSERT_TRUE(lease) << lease.error().detail;
+  auto compiled_tok = tokenizer::compile_tokenizer(
+      store_, *lease, *resolved,
+      tokenizer::CompileTokenizerOptions{.chat_template_override =
+                                             "{% include 'metallm/qwen3' %}"},
+      std::stop_token{});
+  ASSERT_TRUE(compiled_tok) << compiled_tok.error().detail;
+  auto prepared_tok =
+      tokenizer::PreparedTokenizer::load_compiled(compiled_tok->path);
+  ASSERT_TRUE(prepared_tok) << prepared_tok.error().detail;
+
+  auto graph = compile_logical_graph(*resolved);
+  ASSERT_TRUE(graph) << graph.error().detail;
+  std::optional<std::int32_t> proj_step_opt;
+  for (std::size_t i = 0; i < graph->ops.size(); ++i) {
+    if (graph->ops[i].kind == GraphOpKind::kOutputProjection) {
+      proj_step_opt = static_cast<std::int32_t>(i);
+    }
+  }
+  if (!proj_step_opt.has_value()) {
+    GTEST_FAIL() << "graph missing kOutputProjection op";
+  }
+  const std::int32_t proj_step = *proj_step_opt;
+  ASSERT_GT(proj_step, 1);
+
+  // Fixture-only TurnExecutor that maps every public ScratchPlacement into
+  // shared per-arena host byte buffers to verify concurrent handoff-vs-decode
+  // non-aliasing without claiming device execution.
+  class SharedArenaOverlapExecutor final : public inference::TurnExecutor {
+   public:
+    struct Config {
+      ScratchPlacement handoff;
+      ScratchPlacement decode;
+      std::size_t hold_prompt_min_tokens = 0;
+    };
+    SharedArenaOverlapExecutor(const ExecutionPlan& plan, Config cfg)
+        : plan_(plan),
+          handoff_(std::move(cfg.handoff)),
+          decode_(std::move(cfg.decode)),
+          hold_prompt_min_tokens_(cfg.hold_prompt_min_tokens) {
+      for (const ScratchArenaSpec& arena : plan.scratch_layout().arenas) {
+        arenas_.emplace(arena.arena_id,
+                        std::vector<std::byte>(arena.size_bytes, std::byte{0}));
+      }
+    }
+
+    Result<void> run_turn(
+        const inference::TurnExecutionInput& input,
+        inference::TurnExecutionSink& sink,
+        const inference::TurnCancellation& cancel) const override {
+      auto handoff =
+          plan_prefill_handoff(plan_, input.resume_plan.resume_position,
+                               input.resume_plan.replay_tokens);
+      if (!handoff) {
+        return std::unexpected(handoff.error());
+      }
+      if (handoff->prefill_target == ExecutionTarget::kAne &&
+          handoff->independent_decode_runnable_during_handoff &&
+          input.prompt_tokens.size() >= hold_prompt_min_tokens_) {
+        std::span<std::byte> row_slice = slice_for(handoff_);
+        std::fill(row_slice.begin(), row_slice.end(), std::byte{0xA5});
+        bool released = false;
+        {
+          std::unique_lock lock(mu);
+          handoff_entered = true;
+          cv.notify_all();
+          released = cancel.wait(cv, lock, [&] { return release_handoff; });
+        }
+        const bool intact =
+            std::all_of(row_slice.begin(), row_slice.end(),
+                        [](std::byte b) { return b == std::byte{0xA5}; });
+        {
+          const std::scoped_lock lock(mu);
+          handoff_row_intact = intact;
+          handoff_checked = true;
+        }
+        cv.notify_all();
+        if (!intact) {
+          return std::unexpected(
+              Error{.stage = Stage::kInference,
+                    .code = ErrorCode::kIntegrity,
+                    .retryability = Retryability::kPermanent,
+                    .artifact = {},
+                    .file = {},
+                    .detail = "held handoff row was clobbered by decode"});
+        }
+        if (!released || cancel.stop_requested()) {
+          return std::unexpected(Error{.stage = Stage::kInference,
+                                       .code = ErrorCode::kCancelled,
+                                       .retryability = Retryability::kTransient,
+                                       .artifact = {},
+                                       .file = {},
+                                       .detail = "handoff cancelled"});
+        }
+        sink.on_prefill_complete(input.prompt_tokens.size());
+        (void)sink.on_token('o', false);
+        (void)sink.on_token('k', false);
+        (void)sink.on_token(258, false);
+        return {};
+      }
+
+      // Independent decode writes a distinct pattern across its assigned decode
+      // placement inside the shared fixture arena storage while handoff holds
+      // its row.
+      std::span<std::byte> dec_slice = slice_for(decode_);
+      std::fill(dec_slice.begin(), dec_slice.end(), std::byte{0x5A});
+      sink.on_prefill_complete(input.prompt_tokens.size());
+      (void)sink.on_token('o', false);
+      (void)sink.on_token('k', false);
+      (void)sink.on_token(258, false);
+      return {};
+    }
+
+    ExecutionPlan plan_;
+    ScratchPlacement handoff_;
+    ScratchPlacement decode_;
+    std::size_t hold_prompt_min_tokens_ = 0;
+    mutable std::map<std::uint32_t, std::vector<std::byte>> arenas_;
+    mutable std::mutex mu;
+    mutable std::condition_variable cv;
+    mutable bool handoff_entered = false;
+    mutable bool handoff_checked = false;
+    mutable bool handoff_row_intact = false;
+    bool release_handoff = false;
+
+   private:
+    std::span<std::byte> slice_for(const ScratchPlacement& p) const {
+      auto& buf = arenas_.at(p.arena_id);
+      return std::span<std::byte>(buf.data() + p.offset, p.size_bytes);
+    }
+  };
+
+  for (const bool explicit_staging : {true, false}) {
+    SCOPED_TRACE(explicit_staging ? "explicit_handoff" : "automatic_staging");
+    const testing::TempDir case_dir;
+    models::ModelStore case_store = testing::open_store(case_dir.path());
+    const models::ArtifactId case_id =
+        testing::publish_files(case_store, files).manifest().id;
+    auto case_idx =
+        models::describe(case_store, case_id, models::ParseLimits{});
+    ASSERT_TRUE(case_idx && case_idx->inspection);
+    auto case_res = models::AdapterRegistry::default_adapters().resolve(
+        *case_idx->inspection);
+    ASSERT_TRUE(case_res) << case_res.error().detail;
+    case_res->tokenizer.eos_tokens = {256, 258};
+
+    // Equal CPU-visible Metal storage (8 KiB each) at different local step
+    // intervals ([proj_step-1, proj_step] vs [0, 0]) so aliasing or truncated
+    // staging lifetimes fail immediately.
+    testing::TestOnlyExecution::Options opts;
+    AnePrefillCapability cap;
+    cap.full_graph_coverage = true;
+    cap.exports_all_state_to_metal = true;
+    cap.exports_final_normalized_row = true;
+    cap.masks_last_chunk_padding = true;
+    cap.imports_prefix_from_metal = false;
+    cap.direct_shared_backing = false;
+    cap.max_chunk_tokens = 32;
+    cap.ane_weight_bytes = 64 * kKiB;
+    cap.ane_scratch_bytes = 8 * kKiB;
+    cap.handoff_staging_bytes = explicit_staging ? 0 : (8 * kKiB);
+    cap.supports_overlap_with_decode = true;
+    MeasuredPlacementEvidence ev;
+    ev.prefers_ane_fresh = true;
+    ev.prefers_ane_resumed = false;
+    ev.rationale = "overlap-test";
+    cap.measured_evidence = std::move(ev);
+    opts.ane_capability = cap;
+    opts.scratch_schedule_builder =
+        [&](const models::ResolvedModel&, const ShapeEnvelope&,
+            ExecutionTarget target) -> Result<ScratchScheduleSpec> {
+      ScratchScheduleSpec s;
+      s.allow_prefill_decode_overlap = true;
+      if (target == ExecutionTarget::kMetal) {
+        ScratchBufferSpec dec;
+        dec.id = 1;
+        dec.name = "metal_decode_ws";
+        dec.phase = ExecutionPhase::kDecode;
+        dec.target = ExecutionTarget::kMetal;
+        dec.size_bytes = 8 * kKiB;
+        dec.alignment = 256;
+        dec.first_step = 0;
+        dec.last_step = 0;
+        dec.cpu_visible = true;
+        dec.metal_resident = true;
+        s.buffers.push_back(std::move(dec));
+      } else {
+        ScratchBufferSpec ane;
+        ane.id = 2;
+        ane.name = "ane_prefill_ws";
+        ane.phase = ExecutionPhase::kPrefill;
+        ane.target = ExecutionTarget::kAne;
+        ane.size_bytes = 8 * kKiB;
+        ane.alignment = 256;
+        ane.first_step = 0;
+        ane.last_step = proj_step - 1;
+        ane.metal_resident = false;
+        ane.role = ScratchBufferRole::kPrediction;
+        ane.slot_index = 0;
+        s.buffers.push_back(std::move(ane));
+        if (explicit_staging) {
+          ScratchBufferSpec handoff;
+          handoff.id = 3;
+          handoff.name = "ane_handoff_row";
+          handoff.phase = ExecutionPhase::kHandoff;
+          handoff.target = ExecutionTarget::kMetal;
+          handoff.size_bytes = 8 * kKiB;
+          handoff.alignment = 256;
+          handoff.first_step = proj_step - 1;
+          handoff.last_step = proj_step;
+          handoff.cpu_visible = true;
+          handoff.metal_resident = true;
+          handoff.role = ScratchBufferRole::kOutputHandoff;
+          handoff.slot_index = 0;
+          s.buffers.push_back(std::move(handoff));
+        }
+      }
+      return s;
+    };
+
+    ExecutionRegistry reg;
+    reg.add(std::make_shared<testing::TestOnlyExecution>(opts));
+    WorkloadSettings ws = settings(kGiB, 2, 64);
+    ws.ane_prefill = AnePrefillPolicy::kAuto;
+    auto cfg = configure_model(case_store, *case_res, device_, reg, ws,
+                               std::stop_token{}, (*prepared_tok)->resources());
+    ASSERT_TRUE(cfg) << cfg.error().detail;
+
+    models::ModelStore reopened = testing::open_store(case_dir.path());
+    auto saved = load_active_configuration(reopened, *case_res, device_, reg);
+    ASSERT_TRUE(saved) << saved.error().detail;
+    const Assessment live =
+        assess(*saved, *case_res, device_, reg, ReservationLedger(8 * kGiB));
+    ASSERT_EQ(live.status, Assessment::Status::kEligible);
+    if (!live.plan.has_value()) {
+      GTEST_FAIL() << "missing live overlap LoadPlan";
+    }
+    const LoadPlan& live_plan = *live.plan;
+    ASSERT_TRUE(live_plan.scratch_layout().prefill_decode_overlap);
+
+    // Locate handoff and decode placements semantically by operation, phase,
+    // target, and role (never by vector front/back assumptions).
+    const PhaseSchedule& prefill_sched = live_plan.select_prefill_schedule(0);
+    const PhaseSchedule& decode_sched = live_plan.decode_schedule();
+    ASSERT_EQ(prefill_sched.default_target, ExecutionTarget::kAne);
+    ASSERT_EQ(decode_sched.default_target, ExecutionTarget::kMetal);
+
+    const auto locate_by_phase =
+        [&](const PhaseSchedule& sched, ExecutionPhase phase,
+            std::optional<GraphOpKind> op_filter,
+            ScratchBufferRole expected_role) -> const ScratchPlacement* {
+      for (const ScheduledStep& step : sched.steps) {
+        if (op_filter.has_value() && step.op_kind != *op_filter) {
+          continue;
+        }
+        for (const std::uint32_t bid : step.scratch_buffer_ids) {
+          for (const ScratchPlacement& p :
+               live_plan.scratch_layout().placements) {
+            if (p.buffer_id == bid && p.phase == phase &&
+                p.target == ExecutionTarget::kMetal &&
+                p.role == expected_role) {
+              EXPECT_GE(static_cast<std::int32_t>(step.step_index),
+                        p.first_step);
+              EXPECT_LE(static_cast<std::int32_t>(step.step_index),
+                        p.last_step);
+              return &p;
+            }
+          }
+        }
+      }
+      return nullptr;
+    };
+
+    const ScratchPlacement* handoff_place = locate_by_phase(
+        prefill_sched, ExecutionPhase::kHandoff, GraphOpKind::kOutputProjection,
+        explicit_staging ? ScratchBufferRole::kOutputHandoff
+                         : ScratchBufferRole::kStaging);
+    const ScratchPlacement* decode_place =
+        locate_by_phase(decode_sched, ExecutionPhase::kDecode, std::nullopt,
+                        ScratchBufferRole::kGeneral);
+    ASSERT_NE(handoff_place, nullptr);
+    ASSERT_NE(decode_place, nullptr);
+    EXPECT_TRUE(handoff_place->cpu_visible);
+    EXPECT_TRUE(decode_place->cpu_visible);
+    EXPECT_EQ(handoff_place->size_bytes, 8 * kKiB);
+    EXPECT_EQ(decode_place->size_bytes, 8 * kKiB);
+    EXPECT_TRUE(handoff_place->arena_id != decode_place->arena_id ||
+                handoff_place->offset + handoff_place->size_bytes <=
+                    decode_place->offset ||
+                decode_place->offset + decode_place->size_bytes <=
+                    handoff_place->offset);
+    EXPECT_EQ(live_plan.estimate().scratch_bytes,
+              live_plan.scratch_layout().total_metal_bytes);
+    EXPECT_GE(live_plan.estimate().scratch_bytes,
+              handoff_place->size_bytes + decode_place->size_bytes);
+
+    tokenizer::PromptMessage long_msg;
+    long_msg.role = tokenizer::MessageRole::kUser;
+    long_msg.content = "handoff-prompt-1234";
+    tokenizer::PromptMessage short_msg;
+    short_msg.role = tokenizer::MessageRole::kUser;
+    short_msg.content = "hi";
+    const std::array<tokenizer::PromptMessage, 1> long_prompt{long_msg};
+    const std::array<tokenizer::PromptMessage, 1> short_prompt{short_msg};
+
+    auto overlap_exec = std::make_shared<SharedArenaOverlapExecutor>(
+        *saved,
+        SharedArenaOverlapExecutor::Config{.handoff = *handoff_place,
+                                           .decode = *decode_place,
+                                           .hold_prompt_min_tokens = 25});
+    inference::EngineConfig eng_cfg;
+    eng_cfg.model = *case_res;
+    eng_cfg.tokenizer = *prepared_tok;
+    eng_cfg.worker_limit = live_plan.max_sequences();
+    eng_cfg.max_context_tokens = live_plan.max_context_tokens();
+    eng_cfg.max_output_tokens = live_plan.host_storage_spec().max_output_tokens;
+    eng_cfg.executor = overlap_exec;
+    auto engine = inference::InferenceEngine::create(std::move(eng_cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    inference::GenerationOptions gen_opts;
+    gen_opts.max_output_tokens = 16;
+    auto held_req = (*engine)->generate(long_prompt, {}, gen_opts);
+    ASSERT_TRUE(held_req) << held_req.error().detail;
+
+    // Declare every object touched by waiter threads or cleanup BEFORE `guard`
+    // so `~ThreadAndGateGuard()` always cancels, wakes, and joins threads while
+    // all referenced state and requests are still alive.
+    std::optional<inference::GenerationRequest> decode_req_holder;
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    bool decode_done = false;
+    inference::FinishReason decode_reason = inference::FinishReason::kError;
+    std::string decode_text;
+    bool held_done = false;
+    inference::FinishReason held_reason = inference::FinishReason::kError;
+
+    struct ThreadAndGateGuard {
+      std::shared_ptr<SharedArenaOverlapExecutor> exec;
+      inference::GenerationRequest* held = nullptr;
+      std::optional<inference::GenerationRequest>* dec = nullptr;
+      std::thread decode_waiter;
+      std::thread held_waiter;
+      ~ThreadAndGateGuard() {
+        if (exec) {
+          {
+            const std::scoped_lock lock(exec->mu);
+            exec->release_handoff = true;
+          }
+          exec->cv.notify_all();
+        }
+        if (held != nullptr && *held) {
+          held->cancel();
+        }
+        if (dec != nullptr && dec->has_value() && **dec) {
+          (*dec)->cancel();
+        }
+        if (decode_waiter.joinable()) {
+          decode_waiter.join();
+        }
+        if (held_waiter.joinable()) {
+          held_waiter.join();
+        }
+      }
+    } guard{overlap_exec, &*held_req, &decode_req_holder, {}, {}};
+
+    {
+      std::unique_lock lock(overlap_exec->mu);
+      ASSERT_TRUE(overlap_exec->cv.wait_for(lock, std::chrono::seconds(5), [&] {
+        return overlap_exec->handoff_entered;
+      }));
+    }
+
+    auto decode_req = (*engine)->generate(short_prompt, {}, gen_opts);
+    ASSERT_TRUE(decode_req) << decode_req.error().detail;
+    decode_req_holder.emplace(std::move(*decode_req));
+
+    guard.decode_waiter = std::thread([&] {
+      const inference::GenerationResult& r = decode_req_holder->wait();
+      decode_reason = r.finish_reason;
+      decode_text = std::string(r.assistant_text);
+      {
+        const std::scoped_lock lock(done_mu);
+        decode_done = true;
+      }
+      done_cv.notify_all();
+    });
+    {
+      std::unique_lock lock(done_mu);
+      ASSERT_TRUE(done_cv.wait_for(lock, std::chrono::seconds(5),
+                                   [&] { return decode_done; }));
+    }
+    guard.decode_waiter.join();
+    EXPECT_EQ(decode_reason, inference::FinishReason::kEosToken);
+    EXPECT_EQ(decode_text, "ok");
+
+    // Exercise clean handoff completion on the explicit case and cancellation
+    // on the automatic-staging case; in both, the retained handoff row must
+    // survive concurrent decode writes intact.
+    if (explicit_staging) {
+      {
+        const std::scoped_lock lock(overlap_exec->mu);
+        overlap_exec->release_handoff = true;
+      }
+      overlap_exec->cv.notify_all();
+    } else {
+      held_req->cancel();
+    }
+    guard.held_waiter = std::thread([&] {
+      const inference::GenerationResult& r = held_req->wait();
+      held_reason = r.finish_reason;
+      {
+        const std::scoped_lock lock(done_mu);
+        held_done = true;
+      }
+      done_cv.notify_all();
+    });
+    {
+      std::unique_lock lock(done_mu);
+      ASSERT_TRUE(done_cv.wait_for(lock, std::chrono::seconds(5),
+                                   [&] { return held_done; }));
+    }
+    guard.held_waiter.join();
+    EXPECT_EQ(held_reason, explicit_staging
+                               ? inference::FinishReason::kEosToken
+                               : inference::FinishReason::kCancelled);
+    {
+      const std::scoped_lock lock(overlap_exec->mu);
+      EXPECT_TRUE(overlap_exec->handoff_checked);
+      EXPECT_TRUE(overlap_exec->handoff_row_intact);
+    }
+  }
+}
+
+// Contract: scratch packing preserves alignment, arena bounds, dedicated
+// whole-buffer slots, and backed concurrent slot ranges (rejecting unbacked
+// slot counts); independently identified simultaneous consumers (including
+// concurrent prefill activations vs decode projection and held handoff vs
+// decode) survive writes through shared per-arena fixture storage while ordered
+// exclusive work legally reuses space; per-operation schedule binding attaches
+// each declared workspace only to its active steps and binds projection scratch
+// to output projection in both prefill and decode.
+TEST_F(PlannerTest, ScratchLayoutPackingBackedSlotsAndPerOperationBindings) {
+  constexpr std::uint64_t kMiB = 1ULL << 20U;
+  constexpr std::uint64_t kKiB = 1ULL << 10U;
+
+  // Structural bounds/alignment/whole-buffer checks only — never duplicate
+  // production conflict rules in tests.
+  const auto assert_bounds_and_alignment = [](const ScratchLayoutPlan& layout) {
+    std::map<std::uint32_t, const ScratchArenaSpec*> arenas_by_id;
+    std::map<std::uint32_t, int> arena_occupancy;
+    for (const auto& a : layout.arenas) {
+      ASSERT_TRUE(arenas_by_id.emplace(a.arena_id, &a).second);
+    }
+    for (const auto& p : layout.placements) {
+      ASSERT_TRUE(arenas_by_id.contains(p.arena_id));
+      const ScratchArenaSpec& arena = *arenas_by_id.at(p.arena_id);
+      EXPECT_EQ(p.offset % p.alignment, 0U);
+      EXPECT_LE(p.offset + p.size_bytes, arena.size_bytes);
+      ++arena_occupancy[p.arena_id];
+      if (p.whole_buffer) {
+        EXPECT_TRUE(arena.whole_buffer);
+        EXPECT_EQ(p.offset, 0U);
+      }
+    }
+    for (const auto& p : layout.placements) {
+      if (p.whole_buffer) {
+        EXPECT_EQ(arena_occupancy[p.arena_id], 1);
+      }
+    }
+    EXPECT_GE(layout.total_metal_bytes, layout.peak_live_metal_bytes);
+    EXPECT_GE(layout.total_ane_bytes, layout.peak_live_ane_bytes);
+  };
+
+  // Maps every arena in `layout` to host fixture bytes, writes distinct
+  // patterns through two independently identified simultaneous consumers, and
+  // proves the first consumer's retained bytes survive the second write intact.
+  struct SimultaneousPair {
+    std::uint32_t first_buffer_id = 0;
+    std::uint32_t second_buffer_id = 0;
+  };
+  const auto assert_simultaneous_pair_survives =
+      [](const ScratchLayoutPlan& layout, SimultaneousPair pair) {
+        const ScratchPlacement* first = nullptr;
+        const ScratchPlacement* second = nullptr;
+        for (const auto& p : layout.placements) {
+          if (p.buffer_id == pair.first_buffer_id) first = &p;
+          if (p.buffer_id == pair.second_buffer_id) second = &p;
+        }
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(second, nullptr);
+        std::map<std::uint32_t, std::vector<std::byte>> arenas;
+        for (const auto& a : layout.arenas) {
+          arenas.emplace(a.arena_id,
+                         std::vector<std::byte>(a.size_bytes, std::byte{0}));
+        }
+        auto slice = [&](const ScratchPlacement& p) {
+          auto& buf = arenas.at(p.arena_id);
+          return std::span<std::byte>(buf.data() + p.offset, p.size_bytes);
+        };
+        const auto s1 = slice(*first);
+        const auto s2 = slice(*second);
+        std::fill(s1.begin(), s1.end(), std::byte{0xA5});
+        std::fill(s2.begin(), s2.end(), std::byte{0x5A});
+        const bool intact = std::all_of(s1.begin(), s1.end(), [](std::byte b) {
+          return b == std::byte{0xA5};
+        });
+        EXPECT_TRUE(intact) << "simultaneous consumers aliased: " << first->name
+                            << " vs " << second->name;
+      };
+
+  struct ScratchBufArgs {
+    std::uint32_t id = 0;
+    std::string name;
+    ExecutionPhase phase = ExecutionPhase::kPrefill;
+    std::uint64_t size_bytes = 0;
+    std::uint64_t alignment = 256;
+    std::int32_t first_step = 0;
+    std::int32_t last_step = 0;
+    bool whole = false;
+    bool cpu_visible = false;
+    ScratchBufferRole role = ScratchBufferRole::kGeneral;
+    std::uint32_t slot_index = 0;
+  };
+  const auto make_buf = [](ScratchBufArgs args) {
+    ScratchBufferSpec b;
+    b.id = args.id;
+    b.name = std::move(args.name);
+    b.phase = args.phase;
+    b.target = ExecutionTarget::kMetal;
+    b.size_bytes = args.size_bytes;
+    b.alignment = args.alignment;
+    b.first_step = args.first_step;
+    b.last_step = args.last_step;
+    b.whole_buffer_required = args.whole;
+    b.cpu_visible = args.cpu_visible;
+    b.metal_resident = true;
+    b.role = args.role;
+    b.slot_index = args.slot_index;
+    return b;
+  };
+
+  // 1. Declaring concurrent slot counts without backing buffers is rejected.
+  ScratchScheduleSpec unbacked;
+  unbacked.prediction_slots = 2;
+  unbacked.buffers = {
+      make_buf(
+          {1, "general_ws", ExecutionPhase::kPrefill, 64 * kMiB, 256, 0, 0}),
+  };
+  auto bad_slots = plan_scratch_layout(unbacked, kGiB);
+  ASSERT_FALSE(bad_slots);
+  EXPECT_EQ(bad_slots.error().code, ErrorCode::kInvalidArgument);
+
+  // 2. Table-driven concurrent vs ordered workloads with independently known
+  // simultaneous consumers (never derived from production conflict logic).
+  struct LayoutWorkloadCase {
+    const char* name;
+    ScratchScheduleSpec schedule;
+    std::vector<SimultaneousPair> simultaneous_pairs;
+    std::uint64_t min_peak_metal_bytes = 0;
+    std::uint64_t min_total_metal_bytes = 0;
+    std::optional<std::uint64_t> max_total_metal_bytes;
+  };
+
+  std::vector<LayoutWorkloadCase> workload_cases;
+  {
+    // Concurrent Metal prefill activations (0-9), decode workspace (0-9), and
+    // projection scratch (10): Request A prefill and Request B decode
+    // projection can run together, requiring >= 16 KiB simultaneous live bytes.
+    ScratchScheduleSpec sc;
+    sc.allow_prefill_decode_overlap = true;
+    sc.buffers = {
+        make_buf(
+            {1, "prefill_act", ExecutionPhase::kPrefill, 8 * kKiB, 256, 0, 9}),
+        make_buf(
+            {2, "decode_ws", ExecutionPhase::kDecode, 4 * kKiB, 256, 0, 9}),
+        make_buf({3, "proj_logits", ExecutionPhase::kProjectAndSample, 8 * kKiB,
+                  256, 10, 10}),
+    };
+    workload_cases.push_back(LayoutWorkloadCase{
+        .name = "overlap_prefill_vs_decode_projection",
+        .schedule = std::move(sc),
+        .simultaneous_pairs = {{1, 3}, {1, 2}, {2, 3}},
+        .min_peak_metal_bytes = 16 * kKiB,
+        .min_total_metal_bytes = 16 * kKiB,
+        .max_total_metal_bytes = std::nullopt,
+    });
+  }
+  {
+    // Exclusive control on identical buffers: ordered projection at step 10 may
+    // legally reuse step 0-9 space, fitting within 12 KiB.
+    ScratchScheduleSpec sc;
+    sc.allow_prefill_decode_overlap = false;
+    sc.buffers = {
+        make_buf(
+            {1, "prefill_act", ExecutionPhase::kPrefill, 8 * kKiB, 256, 0, 9}),
+        make_buf(
+            {2, "decode_ws", ExecutionPhase::kDecode, 4 * kKiB, 256, 0, 9}),
+        make_buf({3, "proj_logits", ExecutionPhase::kProjectAndSample, 8 * kKiB,
+                  256, 10, 10}),
+    };
+    workload_cases.push_back(LayoutWorkloadCase{
+        .name = "exclusive_ordered_projection_reuse_control",
+        .schedule = std::move(sc),
+        .simultaneous_pairs = {{1, 2}},
+        .min_peak_metal_bytes = 12 * kKiB,
+        .min_total_metal_bytes = 12 * kKiB,
+        .max_total_metal_bytes = 12 * kKiB,
+    });
+  }
+  {
+    // Equal-storage held handoff ([9, 10]) vs independent decode ([0, 0]) under
+    // overlap: simultaneous consumers must survive independent writes.
+    ScratchScheduleSpec sc;
+    sc.allow_prefill_decode_overlap = true;
+    sc.buffers = {
+        make_buf({20, "handoff_row", ExecutionPhase::kHandoff, 8 * kKiB, 256, 9,
+                  10, false, true, ScratchBufferRole::kOutputHandoff, 0}),
+        make_buf({21, "decode_ws", ExecutionPhase::kDecode, 8 * kKiB, 256, 0, 0,
+                  false, true}),
+    };
+    workload_cases.push_back(LayoutWorkloadCase{
+        .name = "overlap_held_handoff_vs_decode",
+        .schedule = std::move(sc),
+        .simultaneous_pairs = {{20, 21}},
+        .min_peak_metal_bytes = 16 * kKiB,
+        .min_total_metal_bytes = 16 * kKiB,
+        .max_total_metal_bytes = std::nullopt,
+    });
+  }
+  {
+    // Exclusive control on equal-storage handoff ([9, 10]) vs decode ([0, 0]):
+    // ordered reuse keeps total within 8 KiB.
+    ScratchScheduleSpec sc;
+    sc.allow_prefill_decode_overlap = false;
+    sc.buffers = {
+        make_buf({20, "handoff_row", ExecutionPhase::kHandoff, 8 * kKiB, 256, 9,
+                  10, false, true, ScratchBufferRole::kOutputHandoff, 0}),
+        make_buf({21, "decode_ws", ExecutionPhase::kDecode, 8 * kKiB, 256, 0, 0,
+                  false, true}),
+    };
+    workload_cases.push_back(LayoutWorkloadCase{
+        .name = "exclusive_handoff_decode_reuse_control",
+        .schedule = std::move(sc),
+        .simultaneous_pairs = {},
+        .min_peak_metal_bytes = 8 * kKiB,
+        .min_total_metal_bytes = 8 * kKiB,
+        .max_total_metal_bytes = 8 * kKiB,
+    });
+  }
+  {
+    // Backed concurrent staging slots (2 slots) + exclusive vs overlap packing.
+    ScratchScheduleSpec sc;
+    sc.allow_prefill_decode_overlap = false;
+    sc.staging_slots = 2;
+    sc.buffers = {
+        make_buf(
+            {1, "prefill_ws", ExecutionPhase::kPrefill, 64 * kKiB, 256, 0, 0}),
+        make_buf(
+            {2, "decode_ws", ExecutionPhase::kDecode, 16 * kKiB, 256, 1, 1}),
+        make_buf({3, "stage_0", ExecutionPhase::kHandoff, 4 * kKiB, 4096, 0, 1,
+                  false, true, ScratchBufferRole::kStaging, 0}),
+        make_buf({4, "stage_1", ExecutionPhase::kHandoff, 4 * kKiB, 4096, 0, 1,
+                  false, true, ScratchBufferRole::kStaging, 1}),
+    };
+    workload_cases.push_back(LayoutWorkloadCase{
+        .name = "exclusive_with_two_staging_slots",
+        .schedule = sc,
+        .simultaneous_pairs = {{3, 4}},
+        .min_peak_metal_bytes = 72 * kKiB,
+        .min_total_metal_bytes = 72 * kKiB,
+        .max_total_metal_bytes = 72 * kKiB,
+    });
+
+    sc.allow_prefill_decode_overlap = true;
+    workload_cases.push_back(LayoutWorkloadCase{
+        .name = "overlap_with_two_staging_slots",
+        .schedule = std::move(sc),
+        .simultaneous_pairs = {{1, 2}, {3, 4}},
+        .min_peak_metal_bytes = 88 * kKiB,
+        .min_total_metal_bytes = 88 * kKiB,
+        .max_total_metal_bytes = std::nullopt,
+    });
+  }
+  {
+    // Extended async reader lifetime [0, 2] stays disjoint from [1, 2], while
+    // ordered [3, 3] reuses space after the reader finishes; dedicated
+    // whole-buffer handoff keeps its own arena.
+    ScratchScheduleSpec sc;
+    sc.allow_prefill_decode_overlap = false;
+    sc.buffers = {
+        make_buf({10, "prefill_async_view", ExecutionPhase::kPrefill, 64 * kKiB,
+                  256, 0, 2}),
+        make_buf({11, "decode_during_reader", ExecutionPhase::kDecode,
+                  16 * kKiB, 256, 1, 2}),
+        make_buf({12, "after_reader_reuses", ExecutionPhase::kDecode, 16 * kKiB,
+                  256, 3, 3}),
+        make_buf({13, "dedicated_whole_handoff", ExecutionPhase::kHandoff,
+                  4 * kKiB, 4096, 0, 3, true, true}),
+    };
+    workload_cases.push_back(LayoutWorkloadCase{
+        .name = "extended_reader_and_whole_buffer_slot",
+        .schedule = std::move(sc),
+        .simultaneous_pairs = {{10, 11}, {10, 13}, {11, 13}, {12, 13}},
+        .min_peak_metal_bytes = 84 * kKiB,
+        .min_total_metal_bytes = 84 * kKiB,
+        .max_total_metal_bytes = 84 * kKiB,
+    });
+  }
+
+  for (const LayoutWorkloadCase& tc : workload_cases) {
+    SCOPED_TRACE(tc.name);
+    auto layout = plan_scratch_layout(tc.schedule, kGiB);
+    ASSERT_TRUE(layout) << layout.error().detail;
+    assert_bounds_and_alignment(*layout);
+    EXPECT_EQ(layout->staging_slots, tc.schedule.staging_slots);
+    EXPECT_GE(layout->peak_live_metal_bytes, tc.min_peak_metal_bytes);
+    EXPECT_GE(layout->total_metal_bytes, tc.min_total_metal_bytes);
+    if (tc.max_total_metal_bytes.has_value()) {
+      EXPECT_LE(layout->total_metal_bytes, *tc.max_total_metal_bytes);
+    }
+    for (const SimultaneousPair& pair : tc.simultaneous_pairs) {
+      assert_simultaneous_pair_survives(*layout, pair);
+    }
+  }
+
+  // 3. Per-operation binding after reopen: ordered prefill steps 0 and 1 plus
+  // projection step, and concurrent prefill-vs-decode-projection schedules.
+  auto graph = compile_logical_graph(*model_);
+  ASSERT_TRUE(graph) << graph.error().detail;
+  std::optional<std::int32_t> proj_step_idx;
+  for (std::size_t i = 0; i < graph->ops.size(); ++i) {
+    if (graph->ops[i].kind == GraphOpKind::kOutputProjection) {
+      proj_step_idx = static_cast<std::int32_t>(i);
+    }
+  }
+  if (!proj_step_idx.has_value()) {
+    GTEST_FAIL() << "graph missing kOutputProjection op";
+  }
+  const std::int32_t proj_idx = *proj_step_idx;
+
+  testing::TestOnlyExecution::Options bind_opts;
+  bind_opts.scratch_schedule_builder =
+      [&, proj_idx](const models::ResolvedModel&, const ShapeEnvelope&,
+                    ExecutionTarget) -> Result<ScratchScheduleSpec> {
+    ScratchScheduleSpec sc;
+    sc.buffers = {
+        make_buf(
+            {1, "step0_ws", ExecutionPhase::kPrefill, 8 * kKiB, 256, 0, 0}),
+        make_buf(
+            {2, "step1_ws", ExecutionPhase::kPrefill, 8 * kKiB, 256, 1, 1}),
+        make_buf({3, "proj_logits_ws", ExecutionPhase::kProjectAndSample,
+                  8 * kKiB, 256, proj_idx, proj_idx}),
+    };
+    return sc;
+  };
+  ExecutionRegistry bind_reg;
+  bind_reg.add(std::make_shared<testing::TestOnlyExecution>(bind_opts));
+
+  const testing::TempDir bind_dir;
+  models::ModelStore bind_store = testing::open_store(bind_dir.path());
+  auto bind_cfg = configure_model(bind_store, *model_, device_, bind_reg,
+                                  settings(kGiB, 2, 64), std::stop_token{});
+  ASSERT_TRUE(bind_cfg) << bind_cfg.error().detail;
+
+  models::ModelStore reopened = testing::open_store(bind_dir.path());
+  auto saved = load_active_configuration(reopened, *model_, device_, bind_reg);
+  ASSERT_TRUE(saved) << saved.error().detail;
+  assert_bounds_and_alignment(saved->scratch_layout());
+  // Disjoint 8 KiB intervals legally reuse arena space (8 KiB total).
+  EXPECT_LE(saved->scratch_layout().total_metal_bytes, 8 * kKiB);
+
+  const PhaseSchedule& prefill = saved->prefill_schedule();
+  const PhaseSchedule& decode = saved->decode_schedule();
+  ASSERT_GT(prefill.steps.size(), static_cast<std::size_t>(proj_idx));
+  ASSERT_GT(decode.steps.size(), static_cast<std::size_t>(proj_idx));
+
+  EXPECT_EQ(prefill.steps[0].scratch_buffer_ids,
+            (std::vector<std::uint32_t>{1U}));
+  EXPECT_EQ(prefill.steps[1].scratch_buffer_ids,
+            (std::vector<std::uint32_t>{2U}));
+  EXPECT_TRUE(decode.steps[0].scratch_buffer_ids.empty());
+  EXPECT_TRUE(decode.steps[1].scratch_buffer_ids.empty());
+
+  for (const PhaseSchedule* sched : {&prefill, &decode}) {
+    int proj_refs = 0;
+    for (const ScheduledStep& step : sched->steps) {
+      const bool has_proj_buf = std::find(step.scratch_buffer_ids.begin(),
+                                          step.scratch_buffer_ids.end(),
+                                          3U) != step.scratch_buffer_ids.end();
+      if (step.op_kind == GraphOpKind::kOutputProjection) {
+        EXPECT_TRUE(has_proj_buf);
+        ++proj_refs;
+      } else {
+        EXPECT_FALSE(has_proj_buf);
+      }
+    }
+    EXPECT_EQ(proj_refs, 1);
+  }
+
+  // 4. Reopened overlap plan with concurrent Metal prefill activations (0..p-1)
+  // and decode projection (p): locate both semantically through the public
+  // schedules and prove retained bytes survive an independent write.
+  testing::TestOnlyExecution::Options overlap_proj_opts;
+  overlap_proj_opts.scratch_schedule_builder =
+      [&, proj_idx](const models::ResolvedModel&, const ShapeEnvelope&,
+                    ExecutionTarget) -> Result<ScratchScheduleSpec> {
+    ScratchScheduleSpec sc;
+    sc.allow_prefill_decode_overlap = true;
+    sc.buffers = {
+        make_buf({1, "prefill_activations", ExecutionPhase::kPrefill, 8 * kKiB,
+                  256, 0, proj_idx - 1}),
+        make_buf({2, "decode_workspace", ExecutionPhase::kDecode, 4 * kKiB, 256,
+                  0, proj_idx - 1}),
+        make_buf({3, "logits", ExecutionPhase::kProjectAndSample, 8 * kKiB, 256,
+                  proj_idx, proj_idx}),
+    };
+    return sc;
+  };
+  ExecutionRegistry overlap_proj_reg;
+  overlap_proj_reg.add(
+      std::make_shared<testing::TestOnlyExecution>(overlap_proj_opts));
+
+  const testing::TempDir proj_dir;
+  models::ModelStore proj_store = testing::open_store(proj_dir.path());
+  auto proj_cfg =
+      configure_model(proj_store, *model_, device_, overlap_proj_reg,
+                      settings(kGiB, 2, 64), std::stop_token{});
+  ASSERT_TRUE(proj_cfg) << proj_cfg.error().detail;
+
+  models::ModelStore proj_reopened = testing::open_store(proj_dir.path());
+  auto proj_saved = load_active_configuration(proj_reopened, *model_, device_,
+                                              overlap_proj_reg);
+  ASSERT_TRUE(proj_saved) << proj_saved.error().detail;
+  const ReservationLedger proj_ledger(8 * kGiB);
+  const Assessment proj_live =
+      assess(*proj_saved, *model_, device_, overlap_proj_reg, proj_ledger);
+  ASSERT_EQ(proj_live.status, Assessment::Status::kEligible);
+  if (!proj_live.plan.has_value()) {
+    GTEST_FAIL() << "missing live projection overlap plan";
+  }
+  const LoadPlan& proj_lp = *proj_live.plan;
+  assert_bounds_and_alignment(proj_lp.scratch_layout());
+  EXPECT_GE(proj_lp.scratch_layout().peak_live_metal_bytes, 16 * kKiB);
+  EXPECT_EQ(proj_lp.estimate().scratch_bytes,
+            proj_lp.scratch_layout().total_metal_bytes);
+  EXPECT_GE(proj_lp.estimate().scratch_bytes, 16 * kKiB);
+
+  const auto locate_id =
+      [&](const PhaseSchedule& sched,
+          ExecutionPhase target_phase) -> std::optional<std::uint32_t> {
+    for (const ScheduledStep& step : sched.steps) {
+      for (const std::uint32_t bid : step.scratch_buffer_ids) {
+        for (const ScratchPlacement& p : proj_lp.scratch_layout().placements) {
+          if (p.buffer_id == bid && p.phase == target_phase) {
+            EXPECT_GE(static_cast<std::int32_t>(step.step_index), p.first_step);
+            EXPECT_LE(static_cast<std::int32_t>(step.step_index), p.last_step);
+            return bid;
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  };
+  const auto prefill_id =
+      locate_id(proj_lp.select_prefill_schedule(0), ExecutionPhase::kPrefill);
+  const auto decode_proj_id =
+      locate_id(proj_lp.decode_schedule(), ExecutionPhase::kProjectAndSample);
+  const auto decode_ws_id =
+      locate_id(proj_lp.decode_schedule(), ExecutionPhase::kDecode);
+  if (!prefill_id.has_value() || !decode_proj_id.has_value() ||
+      !decode_ws_id.has_value()) {
+    GTEST_FAIL() << "missing expected semantic scratch bindings";
+  }
+  assert_simultaneous_pair_survives(
+      proj_lp.scratch_layout(),
+      {.first_buffer_id = *prefill_id, .second_buffer_id = *decode_proj_id});
+  assert_simultaneous_pair_survives(
+      proj_lp.scratch_layout(),
+      {.first_buffer_id = *prefill_id, .second_buffer_id = *decode_ws_id});
+}
+
+// Contract: mapped weight spans charge page unions once (including wrapped
+// gaps) and split cleanly at device `max_buffer_length` while still charging
+// any shared boundary page once.
+TEST_F(PlannerTest,
+       MappedWeightSpansChargePageUnionsOnceAndSplitAtDeviceLimit) {
+  models::ResolvedModel gap_model = *model_;
+  gap_model.bindings.clear();
+  models::ManifestFile mf;
+  mf.path = "weights.bin";
+  mf.role = models::FileRole::kWeights;
+  mf.length = 64ULL * 1024ULL;
+  gap_model.artifact.manifest.files = {mf};
+  models::TensorSet set;
+  StorageRange sr;
+  sr.file_index = 0;
+  sr.offset = 0;
+  sr.length = 64ULL * 1024ULL;
+  sr.form = StorageRange::Form::kRaw;
+  set.storages.push_back(sr);
+  struct TdSpec {
+    std::string name;
+    std::uint64_t dim0;
+    std::uint64_t off;
+    std::uint64_t ext;
+  };
+  const auto make_td = [](TdSpec spec) {
+    TensorDescriptor td;
+    td.name = std::move(spec.name);
+    td.encoding = Encoding::kF16;
+    td.dims = {spec.dim0};
+    td.storage = 0;
+    td.byte_offset = spec.off;
+    td.byte_extent = spec.ext;
+    return td;
+  };
+  set.tensors = {
+      make_td({"t0", 100, 100, 200}),
+      make_td({"t1", 200, 500, 400}),
+      make_td({"t2", 1000, 24000, 2000}),
+      make_td({"t3", 9000, 30000, 18000}),
+  };
+  gap_model.artifact.tensors = std::move(set);
+  ExecutionRequirements gap_req;
+  for (std::uint32_t i = 0; i < 4; ++i) {
+    models::TensorBinding tb;
+    tb.role = models::TensorRole::kTokenEmbedding;
+    tb.tensor = i;
+    gap_model.bindings.push_back(tb);
+    WeightPlacement wp;
+    wp.binding = i;
+    wp.kind = WeightPlacement::Kind::kSourceBytes;
+    gap_req.weights.push_back(wp);
+  }
+
+  struct MappedPlanExpectation {
+    std::uint64_t page_size = 0;
+    std::uint64_t max_buf_len = 0;
+    std::uint64_t expected_union_bytes = 0;
+  };
+  const auto verify_mapped_plan = [&](const MappedWeightPlan& plan,
+                                      MappedPlanExpectation expect) {
+    ASSERT_FALSE(plan.spans.empty());
+    EXPECT_EQ(plan.total_mapped_bytes, expect.expected_union_bytes);
+    std::set<std::uint32_t> covered_bindings;
+    for (const auto& span : plan.spans) {
+      EXPECT_EQ(span.map_offset % expect.page_size, 0U);
+      EXPECT_EQ(span.map_length % expect.page_size, 0U);
+      EXPECT_GT(span.map_length, 0U);
+      EXPECT_LE(span.map_length, expect.max_buf_len);
+      for (const MappedWeightView& view : span.views) {
+        ASSERT_LT(view.binding, gap_model.bindings.size());
+        const auto& td = gap_model.artifact.tensors
+                             ->tensors[gap_model.bindings[view.binding].tensor];
+        const auto& sr = gap_model.artifact.tensors->storages[td.storage];
+        const std::uint64_t expected_file_off = sr.offset + td.byte_offset;
+        EXPECT_EQ(span.map_offset + view.offset_in_span, expected_file_off);
+        EXPECT_EQ(view.byte_length, td.byte_extent);
+        EXPECT_LE(view.offset_in_span + view.byte_length, span.map_length);
+        EXPECT_TRUE(covered_bindings.insert(view.binding).second)
+            << "duplicate mapping for binding " << view.binding;
+      }
+    }
+    EXPECT_EQ(covered_bindings.size(), gap_req.weights.size());
+  };
+
+  // Independent expected page union: the 4 tensors touch 3 distinct 16 KiB
+  // pages (pages 0, 1, and 2) = 49,152 bytes regardless of span ordering or
+  // valid splitting at the device buffer limit.
+  auto single_span =
+      derive_mapped_weight_spans(gap_model, gap_req, 16384, kGiB);
+  ASSERT_TRUE(single_span) << single_span.error().detail;
+  verify_mapped_plan(*single_span,
+                     MappedPlanExpectation{.page_size = 16384,
+                                           .max_buf_len = kGiB,
+                                           .expected_union_bytes = 49152U});
+
+  auto split_span =
+      derive_mapped_weight_spans(gap_model, gap_req, 16384, 32768);
+  ASSERT_TRUE(split_span) << split_span.error().detail;
+  EXPECT_GE(split_span->spans.size(), 2U);
+  verify_mapped_plan(*split_span,
+                     MappedPlanExpectation{.page_size = 16384,
+                                           .max_buf_len = 32768,
+                                           .expected_union_bytes = 49152U});
+}
+
+// Contract: missing backend cost data surfaces as
+// Assessment::Status::kIncomplete with no LoadPlan rather than guessing.
+TEST_F(PlannerTest, IncompleteBackendCostsReportIncompleteAssessment) {
+  testing::TestOnlyExecution::Options incomplete_opts;
+  incomplete_opts.costs_complete = false;
+  incomplete_opts.missing_cost_reason = "scratch profile missing for Qwen3";
+  ExecutionRegistry incomplete_reg;
+  incomplete_reg.add(
+      std::make_shared<testing::TestOnlyExecution>(incomplete_opts));
+  const Assessment inc =
+      assess(*model_, device_, incomplete_reg, settings(kGiB, 1, 64),
+             ReservationLedger(8 * kGiB));
+  EXPECT_EQ(inc.status, Assessment::Status::kIncomplete);
+  EXPECT_FALSE(inc.plan.has_value());
+  ASSERT_FALSE(inc.reasons.empty());
+  EXPECT_EQ(inc.reasons[0].code, ErrorCode::kIncompleteAssessment);
+}
+
+// Contract: unified capacity and combined live Metal working set are checked
+// independently at assessment and atomically at reservation; shared Metal
+// buffers participate in both checks as one allocation; zero-state models use
+// worker_limit.
+TEST_F(PlannerTest, DualBudgetAdmissionAndZeroStateWorkerLimit) {
+  constexpr std::uint64_t kMiB = 1ULL << 20U;
+
+  testing::TestOnlyExecution::Options opts;
+  opts.scratch_bytes = 64 * kMiB;
+  opts.host_overhead_bytes = 64 * kMiB;
+  opts.transient_bytes = 8 * kMiB;
+  ExecutionRegistry reg;
+  reg.add(std::make_shared<testing::TestOnlyExecution>(opts));
+
+  const WorkloadSettings cfg = settings(per_sequence(64), 1, 64);
+  const Assessment probe = assess(*model_, device_, reg, cfg,
+                                  ReservationLedger(16 * kGiB, 8 * kGiB));
+  if (probe.status != Assessment::Status::kEligible ||
+      !probe.plan.has_value()) {
+    GTEST_FAIL() << "probe assessment failed";
+  }
+  const LoadPlan& probe_plan = *probe.plan;
+  const MemoryEstimate& est = probe_plan.estimate();
+  EXPECT_GT(est.peak_bytes(), est.metal_peak_bytes);
+  EXPECT_EQ(est.steady_bytes() - est.metal_steady_bytes,
+            est.host_overhead_bytes);
+
+  const ReservationLedger metal_tight(est.peak_bytes() + 64 * kMiB,
+                                      est.metal_peak_bytes - 1);
+  EXPECT_EQ(assess(*model_, device_, reg, cfg, metal_tight).status,
+            Assessment::Status::kIneligible);
+  auto metal_res = metal_tight.reserve(probe_plan);
+  ASSERT_FALSE(metal_res);
+  EXPECT_EQ(metal_res.error().code, ErrorCode::kResourceExhausted);
+  EXPECT_EQ(metal_tight.unified_reserved(), 0U);
+  EXPECT_EQ(metal_tight.metal_working_set_reserved(), 0U);
+
+  const ReservationLedger unified_tight(est.peak_bytes() - 1,
+                                        est.metal_peak_bytes + 64 * kMiB);
+  EXPECT_EQ(assess(*model_, device_, reg, cfg, unified_tight).status,
+            Assessment::Status::kIneligible);
+  auto unified_res = unified_tight.reserve(probe_plan);
+  ASSERT_FALSE(unified_res);
+  EXPECT_EQ(unified_res.error().code, ErrorCode::kResourceExhausted);
+  EXPECT_EQ(unified_tight.unified_reserved(), 0U);
+  EXPECT_EQ(unified_tight.metal_working_set_reserved(), 0U);
+
+  const ReservationLedger dual(est.peak_bytes() + est.steady_bytes(),
+                               est.metal_peak_bytes + est.metal_steady_bytes);
+  {
+    auto r1 = dual.reserve(probe_plan);
+    ASSERT_TRUE(r1) << r1.error().detail;
+    EXPECT_EQ(dual.unified_reserved(), est.peak_bytes());
+    EXPECT_EQ(dual.metal_working_set_reserved(), est.metal_peak_bytes);
+    EXPECT_FALSE(dual.reserve(probe_plan));
+
+    r1->complete_preparation();
+    EXPECT_EQ(dual.unified_reserved(), est.steady_bytes());
+    EXPECT_EQ(dual.metal_working_set_reserved(), est.metal_steady_bytes);
+
+    auto r2 = dual.reserve(probe_plan);
+    ASSERT_TRUE(r2) << r2.error().detail;
+    EXPECT_EQ(dual.unified_reserved(), est.steady_bytes() + est.peak_bytes());
+    EXPECT_EQ(dual.metal_working_set_reserved(),
+              est.metal_steady_bytes + est.metal_peak_bytes);
+  }
+  EXPECT_EQ(dual.unified_reserved(), 0U);
+  EXPECT_EQ(dual.metal_working_set_reserved(), 0U);
+
+  models::ResolvedModel stateless = *model_;
+  stateless.state.clear();
+  const Assessment zero_state =
+      assess(stateless, device_, registry_, settings(0, 5, 64),
+             ReservationLedger(16 * kGiB, 8 * kGiB));
+  if (zero_state.status != Assessment::Status::kEligible ||
+      !zero_state.plan.has_value()) {
+    GTEST_FAIL() << "zero_state assessment failed";
+  }
+  EXPECT_EQ(zero_state.plan->max_sequences(), 5U);
+  EXPECT_EQ(zero_state.plan->estimate().state_bytes, 0U);
+}
+
+// Contract: Qwen3, Gemma 4 (global/windowed/aliased KV + pre/post norms), and
+// Qwen4 (heterogeneous DeltaNet + QSA + PLE) preserve true causal execution
+// order across sublayer norms, persist state owner ranges and phase schedules
+// surviving store reopen, reuse cached graphs without recompilation, budget
+// whole sequences, and keep backend-free acquisition intact.
+TEST_F(PlannerTest,
+       ThreeFamiliesCausalGraphSchedulesAndStateOwnersAfterReopen) {
+  // 1. Acquisition with production (empty) registry succeeds and records
+  // configuration readiness as kIncomplete without failing publication.
+  const models::ModelCatalog catalog(
+      store_, models::AdapterRegistry::default_adapters(),
+      models::ParseLimits{});
+  auto lease = store_.open_artifact(model_->artifact.manifest.id);
+  ASSERT_TRUE(lease) << lease.error().detail;
+  const ExecutionRegistry prod = ExecutionRegistry::production();
+  models::PostAcquisitionConfigOptions cfg_opts{
+      .device = device_,
+      .registry = &prod,
+      .settings = settings(kGiB, 2, 64),
+  };
+  auto post = models::prepare_acquired_artifact(
+      store_, catalog, *lease, std::stop_token{}, models::ModelSelection{},
+      cfg_opts);
+  ASSERT_TRUE(post) << post.error().detail;
+  if (!post->configuration.has_value()) {
+    GTEST_FAIL() << "missing post-acquisition configuration";
+  }
+  const auto& post_cfg = *post->configuration;
+  ASSERT_TRUE(post_cfg) << post_cfg.error().detail;
+  EXPECT_EQ(post_cfg->readiness.status,
+            ConfigurationReadiness::Status::kIncomplete);
+
+  // Helper: check transitive causal dependency `before_step` -> `after_step`.
+  struct DepPair {
+    std::uint32_t after_idx = 0;
+    std::uint32_t before_idx = 0;
+  };
+  const auto transitively_depends_on = [](const PhaseSchedule& sched,
+                                          DepPair pair) -> bool {
+    std::vector<std::uint32_t> stack{pair.after_idx};
+    std::set<std::uint32_t> visited;
+    while (!stack.empty()) {
+      const std::uint32_t cur = stack.back();
+      stack.pop_back();
+      if (!visited.insert(cur).second) {
+        continue;
+      }
+      for (const std::uint32_t dep : sched.steps[cur].dependencies) {
+        if (dep == pair.before_idx) {
+          return true;
+        }
+        stack.push_back(dep);
+      }
+    }
+    return false;
+  };
+
+  // Helper: find step containing a specific TensorRole on a given layer.
+  const auto find_step_with_role =
+      [](const models::ResolvedModel& m, const PhaseSchedule& sched,
+         std::uint32_t layer,
+         models::TensorRole role) -> std::optional<std::uint32_t> {
+    for (const ScheduledStep& st : sched.steps) {
+      if (st.layer != layer) {
+        continue;
+      }
+      for (const std::uint32_t b : st.weight_bindings) {
+        if (m.bindings[b].role == role) {
+          return st.step_index;
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
+  // 2. Qwen3: configure (reusing the graph already persisted by step 1's
+  // post-acquisition run), reopen fresh store, verify disk-first graph reuse
+  // and causal norm separation (`attn_norm` -> `attention` -> `ffn_norm` ->
+  // `ffn`).
+  auto q3_cfg = configure_model(store_, *model_, device_, registry_,
+                                settings(kGiB, 2, 64), std::stop_token{});
+  ASSERT_TRUE(q3_cfg) << q3_cfg.error().detail;
+  EXPECT_TRUE(q3_cfg->reused_graph);
+
+  models::ModelStore reopened = testing::open_store(dir_.path());
+  bool reused_graph = false;
+  auto q3_reloaded_graph =
+      load_or_compile_logical_graph(reopened, *model_, &reused_graph);
+  ASSERT_TRUE(q3_reloaded_graph) << q3_reloaded_graph.error().detail;
+  EXPECT_TRUE(reused_graph);
+
+  auto q3_reloaded =
+      load_active_configuration(reopened, *model_, device_, registry_);
+  ASSERT_TRUE(q3_reloaded) << q3_reloaded.error().detail;
+  const PhaseSchedule& q3_prefill = q3_reloaded->prefill_schedule();
+  const auto q3_attn_norm = find_step_with_role(
+      *model_, q3_prefill, 0, models::TensorRole::kAttentionNorm);
+  const auto q3_attn = find_step_with_role(
+      *model_, q3_prefill, 0, models::TensorRole::kQueryProjection);
+  const auto q3_ffn_norm = find_step_with_role(
+      *model_, q3_prefill, 0, models::TensorRole::kFeedForwardNorm);
+  const auto q3_ffn = find_step_with_role(*model_, q3_prefill, 0,
+                                          models::TensorRole::kGateProjection);
+  if (!q3_attn_norm.has_value() || !q3_attn.has_value() ||
+      !q3_ffn_norm.has_value() || !q3_ffn.has_value()) {
+    GTEST_FAIL() << "missing expected Qwen3 schedule step";
+  }
+  const std::uint32_t q3_an = *q3_attn_norm;
+  const std::uint32_t q3_a = *q3_attn;
+  const std::uint32_t q3_fn = *q3_ffn_norm;
+  const std::uint32_t q3_f = *q3_ffn;
+  EXPECT_NE(q3_an, q3_fn);
+  EXPECT_LT(q3_an, q3_a);
+  EXPECT_LT(q3_a, q3_fn);
+  EXPECT_LT(q3_fn, q3_f);
+  EXPECT_TRUE(transitively_depends_on(
+      q3_prefill, {.after_idx = q3_a, .before_idx = q3_an}));
+  EXPECT_TRUE(transitively_depends_on(
+      q3_prefill, {.after_idx = q3_fn, .before_idx = q3_a}));
+  EXPECT_TRUE(transitively_depends_on(
+      q3_prefill, {.after_idx = q3_f, .before_idx = q3_fn}));
+  EXPECT_EQ(q3_reloaded->state_owner_ranges().size(), model_->state.size());
+
+  // 3. Gemma 4: configure, reopen, verify distinct pre/post norms AND global +
+  // windowed KV owners, plus semantic KV aliasing (read-only alias step &
+  // `alias_state_ids` on target owner surviving reopen).
+  const auto g4_desc = testing::gemma4_full_schedule_description();
+  auto g4 = models::AdapterRegistry::default_adapters().resolve(g4_desc);
+  ASSERT_TRUE(g4) << g4.error().detail;
+  // Mark one compatible sliding-window layer as semantically aliasing the
+  // earliest sliding-window layer (Gemma 4 KV-sharing topology).
+  std::optional<std::uint32_t> first_sliding_id;
+  for (auto& st : g4->state) {
+    if (std::holds_alternative<models::SlidingWindowKvState>(st.geometry)) {
+      if (!first_sliding_id.has_value()) {
+        first_sliding_id = st.id;
+      } else {
+        st.alias_of_state = first_sliding_id;
+        break;
+      }
+    }
+  }
+  ASSERT_TRUE(first_sliding_id.has_value());
+
+  auto g4_cfg = configure_model(store_, *g4, device_, registry_,
+                                settings(kGiB, 2, 64), std::stop_token{});
+  ASSERT_TRUE(g4_cfg) << g4_cfg.error().detail;
+  EXPECT_FALSE(g4_cfg->reused_graph);
+  auto g4_reloaded =
+      load_active_configuration(reopened, *g4, device_, registry_);
+  ASSERT_TRUE(g4_reloaded) << g4_reloaded.error().detail;
+
+  const PhaseSchedule& g4_prefill = g4_reloaded->prefill_schedule();
+  const auto g4_pre_attn = find_step_with_role(
+      *g4, g4_prefill, 0, models::TensorRole::kAttentionNorm);
+  const auto g4_attn = find_step_with_role(
+      *g4, g4_prefill, 0, models::TensorRole::kQueryProjection);
+  const auto g4_post_attn = find_step_with_role(
+      *g4, g4_prefill, 0, models::TensorRole::kPostAttentionNorm);
+  const auto g4_pre_ffn = find_step_with_role(
+      *g4, g4_prefill, 0, models::TensorRole::kFeedForwardNorm);
+  const auto g4_post_ffn = find_step_with_role(
+      *g4, g4_prefill, 0, models::TensorRole::kPostFeedForwardNorm);
+  if (!g4_pre_attn.has_value() || !g4_attn.has_value() ||
+      !g4_post_attn.has_value() || !g4_pre_ffn.has_value() ||
+      !g4_post_ffn.has_value()) {
+    GTEST_FAIL() << "missing expected Gemma 4 schedule step";
+  }
+  const std::uint32_t g4_pa = *g4_pre_attn;
+  const std::uint32_t g4_a = *g4_attn;
+  const std::uint32_t g4_poa = *g4_post_attn;
+  const std::uint32_t g4_pf = *g4_pre_ffn;
+  const std::uint32_t g4_pof = *g4_post_ffn;
+  EXPECT_LT(g4_pa, g4_a);
+  EXPECT_LT(g4_a, g4_poa);
+  EXPECT_LT(g4_poa, g4_pf);
+  EXPECT_LT(g4_pf, g4_pof);
+  EXPECT_TRUE(transitively_depends_on(
+      g4_prefill, {.after_idx = g4_poa, .before_idx = g4_a}));
+  EXPECT_TRUE(transitively_depends_on(
+      g4_prefill, {.after_idx = g4_pf, .before_idx = g4_poa}));
+
+  bool saw_aliased_kv_owner = false;
+  for (const StateOwnerRange& r : g4_reloaded->state_owner_ranges()) {
+    if (!r.alias_state_ids.empty()) {
+      saw_aliased_kv_owner = true;
+    }
+  }
+  EXPECT_TRUE(saw_aliased_kv_owner);
+  EXPECT_EQ(g4_reloaded->state_owner_ranges().size(), g4->state.size() - 1U);
+  bool saw_read_only_alias_step = false;
+  for (const ScheduledStep& st : g4_prefill.steps) {
+    if (!st.state_owner_reads.empty() && st.state_owner_writes.empty()) {
+      saw_read_only_alias_step = true;
+    }
+  }
+  EXPECT_TRUE(saw_read_only_alias_step);
+
+  // 4. Qwen4: configure, reopen, verify heterogeneous DeltaNet / QSA / PLE
+  // steps and physical state owners.
+  const auto q4_desc = testing::qwen4_full_schedule_description();
+  auto q4 = models::AdapterRegistry::default_adapters().resolve(q4_desc);
+  ASSERT_TRUE(q4) << q4.error().detail;
+  auto q4_cfg = configure_model(store_, *q4, device_, registry_,
+                                settings(kGiB, 2, 64), std::stop_token{});
+  ASSERT_TRUE(q4_cfg) << q4_cfg.error().detail;
+  auto q4_reloaded =
+      load_active_configuration(reopened, *q4, device_, registry_);
+  ASSERT_TRUE(q4_reloaded) << q4_reloaded.error().detail;
+
+  bool saw_deltanet_step = false;
+  bool saw_qsa_step = false;
+  bool saw_ple_step = false;
+  for (const ScheduledStep& st : q4_reloaded->prefill_schedule().steps) {
+    if (st.op_kind == GraphOpKind::kLinearAttention &&
+        !st.state_owner_writes.empty()) {
+      saw_deltanet_step = true;
+    }
+    if (st.op_kind == GraphOpKind::kAttention &&
+        !st.state_owner_writes.empty()) {
+      saw_qsa_step = true;
+    }
+    if (st.op_kind == GraphOpKind::kPerLayerEmbedding) {
+      saw_ple_step = true;
+    }
+  }
+  EXPECT_TRUE(saw_deltanet_step);
+  EXPECT_TRUE(saw_qsa_step);
+  EXPECT_TRUE(saw_ple_step);
+  EXPECT_EQ(q4_reloaded->state_owner_ranges().size(), q4->state.size());
 }
 
 }  // namespace

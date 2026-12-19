@@ -1,6 +1,8 @@
 #include "metallm/runtime/planner.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -12,25 +14,48 @@
 #include <variant>
 #include <vector>
 
+#include "core/bytes.hpp"
 #include "core/checked.hpp"
 #include "core/errors.hpp"
+#include "core/json.hpp"
+#include "core/sha256.hpp"
+#include "metallm/inference/host_storage.hpp"
+#include "metallm/runtime/execution_plan.hpp"
+#include "runtime/planning/planning_internal.hpp"
 
 namespace metallm::runtime {
 
 using internal::align_up;
 using internal::checked_add;
 using internal::checked_mul;
+using internal::JsonValue;
 
 struct LoadPlan::Data {
   models::ArtifactId artifact;
   models::ModelSelection selection;
   WorkloadSettings settings;
+  std::string execution_plan_id;
   std::string implementation_id;
   std::uint32_t implementation_version = 0;
+  std::string backend_compatibility_key;
   std::uint64_t device_registry_id = 0;
   ExecutionRequirements requirements;
+  std::vector<StateOwnerRange> state_owner_ranges;
+  std::shared_ptr<const PhaseSchedule> prefill_schedule;
+  std::shared_ptr<const PhaseSchedule> resumed_prefill_schedule;
+  std::shared_ptr<const PhaseSchedule> fallback_prefill_schedule;
+  std::shared_ptr<const PhaseSchedule> decode_schedule;
+  MappedWeightPlan mapped_source_weights;
+  ScratchLayoutPlan scratch_layout;
+  std::vector<TransformAssetBinding> transform_assets;
+  std::vector<std::string> program_assets;
+  PrefillPlacementPreview prefill_preview;
   MemoryEstimate estimate;
   std::optional<tokenizer::TokenizerResourceRequirements> tokenizer_resources;
+  inference::HostStorageSpec host_storage_spec;
+  inference::HostStorageRequirements host_storage_requirements;
+  inference::SessionStorageSpec session_storage_spec;
+  inference::SessionStorageRequirements session_storage_requirements;
   std::uint32_t max_sequences = 0;
   std::uint64_t max_context_tokens = 0;
 };
@@ -57,9 +82,29 @@ std::optional<std::uint64_t> checked_steady(const MemoryEstimate& estimate) {
       checked_add(estimate.source_weight_bytes, estimate.derived_weight_bytes);
   steady = steady ? checked_add(*steady, estimate.state_bytes) : std::nullopt;
   steady = steady ? checked_add(*steady, estimate.scratch_bytes) : std::nullopt;
+  steady =
+      steady ? checked_add(*steady, estimate.ane_weight_bytes) : std::nullopt;
+  steady =
+      steady ? checked_add(*steady, estimate.ane_scratch_bytes) : std::nullopt;
   steady = steady ? checked_add(*steady, estimate.host_overhead_bytes)
                   : std::nullopt;
   return steady;
+}
+
+std::int64_t saturating_signed_delta(std::uint64_t selected,
+                                     std::uint64_t baseline) {
+  if (selected >= baseline) {
+    const std::uint64_t diff = selected - baseline;
+    return diff > static_cast<std::uint64_t>(
+                      std::numeric_limits<std::int64_t>::max())
+               ? std::numeric_limits<std::int64_t>::max()
+               : static_cast<std::int64_t>(diff);
+  }
+  const std::uint64_t diff = baseline - selected;
+  return diff > static_cast<std::uint64_t>(
+                    std::numeric_limits<std::int64_t>::max())
+             ? std::numeric_limits<std::int64_t>::min()
+             : -static_cast<std::int64_t>(diff);
 }
 
 bool retention_matches_spec(const models::StateSpec& spec,
@@ -119,11 +164,18 @@ std::optional<std::uint64_t> compute_state_owner_bytes(
   if (!payload) {
     return std::nullopt;
   }
-  const auto aligned = align_up(*payload, req.alignment);
-  if (!aligned) {
+  const auto aligned_payload = align_up(*payload, req.alignment);
+  if (!aligned_payload) {
     return std::nullopt;
   }
-  return checked_add(*aligned, req.fixed_metadata_bytes);
+  const auto with_metadata =
+      checked_add(*aligned_payload, req.fixed_metadata_bytes);
+  if (!with_metadata) {
+    return std::nullopt;
+  }
+  // Round per-sequence stride up to `req.alignment` so every sequence's
+  // payload at `offset + seq * per_sequence_bytes` satisfies `req.alignment`.
+  return align_up(*with_metadata, req.alignment);
 }
 
 bool validate_tensor_view(const models::TensorBinding& binding,
@@ -191,12 +243,14 @@ bool validate_tensor_view(const models::TensorBinding& binding,
   return false;
 }
 
-Assessment reject(Assessment::Status status,
-                  std::vector<AssessmentReason> reasons,
-                  std::optional<MemoryEstimate> estimate = std::nullopt) {
+Assessment reject(
+    Assessment::Status status, std::vector<AssessmentReason> reasons,
+    std::optional<MemoryEstimate> estimate = std::nullopt,
+    std::optional<PrefillPlacementPreview> prefill_preview = std::nullopt) {
   return Assessment{.status = status,
                     .reasons = std::move(reasons),
                     .estimate = estimate,
+                    .prefill_preview = std::move(prefill_preview),
                     .plan = std::nullopt};
 }
 
@@ -222,27 +276,607 @@ std::vector<AssessmentReason> validate_settings(
   return reasons;
 }
 
-struct ValidatedEstimate {
-  MemoryEstimate estimate;
-  std::uint32_t max_sequences = 0;
+bool ane_fresh_qualifies(const AnePrefillCapability& cap,
+                         std::vector<std::string>& reasons) {
+  bool ok = true;
+  if (!cap.full_graph_coverage) {
+    ok = false;
+    reasons.push_back(
+        "ANE prefill does not cover the full graph for this model");
+  }
+  if (!cap.exports_all_state_to_metal) {
+    ok = false;
+    reasons.push_back(
+        "ANE prefill does not export all physical sequence states to Metal");
+  }
+  if (!cap.exports_final_normalized_row) {
+    ok = false;
+    reasons.push_back(
+        "ANE prefill does not export the final normalized hidden row to Metal");
+  }
+  if (!cap.masks_last_chunk_padding) {
+    ok = false;
+    reasons.push_back(
+        "ANE prefill does not mask padding tokens in the final prefill chunk");
+  }
+  if (cap.max_chunk_tokens == 0) {
+    ok = false;
+    reasons.push_back("ANE prefill max_chunk_tokens must be positive");
+  }
+  if (!ok && !cap.ineligibility_reason.empty()) {
+    reasons.push_back(cap.ineligibility_reason);
+  }
+  return ok;
+}
+
+struct EstimateInputs {
+  std::uint64_t source_weight_bytes = 0;
+  std::uint64_t derived_weight_bytes = 0;
+  std::uint64_t state_bytes = 0;
+  std::uint64_t host_overhead_bytes = 0;
+  std::uint64_t transient_metal_prep_bytes = 0;
 };
 
-Result<ValidatedEstimate> validate_and_estimate(
-    const models::ResolvedModel& model, const DeviceCapabilities& device,
+Result<MemoryEstimate> compute_target_estimate(
+    const EstimateInputs& base, const ScratchLayoutPlan& scratch_layout,
+    const std::optional<AnePrefillCapability>& ane_cap,
+    ExecutionTarget selected_fresh, ExecutionTarget selected_resumed) {
+  const auto overflow = []() {
+    return internal::fail(Stage::kPlanning, ErrorCode::kLimitExceeded,
+                          "byte accounting overflows");
+  };
+
+  const bool uses_ane = selected_fresh == ExecutionTarget::kAne ||
+                        selected_resumed == ExecutionTarget::kAne;
+
+  // Scratch bytes come directly from the reconciled ScratchLayoutPlan arenas so
+  // estimated bytes, layout arenas, and Metal preparation agree byte-for-byte.
+  const std::uint64_t metal_scratch = scratch_layout.total_metal_bytes;
+  std::uint64_t ane_weight = 0;
+  const std::uint64_t ane_scratch =
+      uses_ane ? scratch_layout.total_ane_bytes : 0;
+  std::uint64_t ane_prep_peak = 0;
+
+  if (uses_ane && ane_cap.has_value()) {
+    if (!ane_cap->shares_resident_weights_with_metal) {
+      ane_weight = ane_cap->ane_weight_bytes;
+    }
+    ane_prep_peak = ane_cap->ane_preparation_peak_bytes;
+  }
+
+  const auto prep_peak =
+      checked_add(base.transient_metal_prep_bytes, ane_prep_peak);
+  if (!prep_peak) {
+    return overflow();
+  }
+
+  auto metal_steady =
+      checked_add(base.source_weight_bytes, base.derived_weight_bytes);
+  metal_steady = metal_steady ? checked_add(*metal_steady, base.state_bytes)
+                              : std::nullopt;
+  metal_steady =
+      metal_steady ? checked_add(*metal_steady, metal_scratch) : std::nullopt;
+  const auto metal_peak =
+      metal_steady ? checked_add(*metal_steady, base.transient_metal_prep_bytes)
+                   : std::nullopt;
+  if (!metal_steady || !metal_peak) {
+    return overflow();
+  }
+
+  MemoryEstimate est;
+  est.source_weight_bytes = base.source_weight_bytes;
+  est.derived_weight_bytes = base.derived_weight_bytes;
+  est.state_bytes = base.state_bytes;
+  est.scratch_bytes = metal_scratch;
+  est.ane_weight_bytes = ane_weight;
+  est.ane_scratch_bytes = ane_scratch;
+  est.host_overhead_bytes = base.host_overhead_bytes;
+  est.preparation_peak_bytes = *prep_peak;
+  est.metal_steady_bytes = *metal_steady;
+  est.metal_peak_bytes = *metal_peak;
+
+  const auto steady = checked_steady(est);
+  const auto peak =
+      steady ? checked_add(*steady, est.preparation_peak_bytes) : std::nullopt;
+  if (!steady || !peak) {
+    return overflow();
+  }
+  return est;
+}
+
+Result<std::pair<std::vector<StateOwnerRange>, std::uint64_t>>
+plan_state_owner_ranges(const ExecutionRequirements& requirements,
+                        const ShapeEnvelope& shape,
+                        const DeviceCapabilities& device) {
+  const std::uint64_t max_context_tokens = shape.max_context_tokens;
+  const std::uint32_t effective_sequences = shape.max_sequences;
+  const std::uint64_t max_buffer_length = device.max_buffer_length;
+  std::map<std::uint32_t, std::vector<std::uint32_t>> aliases_by_owner;
+  for (const StateRequirement& req : requirements.state) {
+    if (req.alias_of_state_id.has_value()) {
+      aliases_by_owner[req.owner_id].push_back(req.state_id);
+    }
+  }
+  for (auto& [owner_id, aliases] : aliases_by_owner) {
+    std::sort(aliases.begin(), aliases.end());
+  }
+
+  std::vector<StateOwnerRange> ranges;
+  std::vector<std::uint64_t> buffer_sizes;
+  std::uint32_t cur_buffer = 0;
+  std::uint64_t cur_offset = 0;
+
+  for (const StateRequirement& req : requirements.state) {
+    if (req.alias_of_state_id.has_value()) {
+      continue;
+    }
+    const auto per_seq = compute_state_owner_bytes(req, max_context_tokens);
+    const auto owner_total =
+        per_seq ? checked_mul(*per_seq, effective_sequences) : std::nullopt;
+    if (!per_seq || !owner_total) {
+      return internal::fail(Stage::kPlanning, ErrorCode::kLimitExceeded,
+                            "state owner byte accounting overflows");
+    }
+    if (max_buffer_length > 0 && *owner_total > max_buffer_length) {
+      return internal::fail(Stage::kPlanning, ErrorCode::kResourceExhausted,
+                            "state owner " + std::to_string(req.owner_id) +
+                                " exceeds device max_buffer_length");
+    }
+
+    std::uint64_t aligned_offset = 0;
+    if (*owner_total > 0) {
+      const auto aligned = align_up(cur_offset, req.alignment);
+      const auto end_off =
+          aligned ? checked_add(*aligned, *owner_total) : std::nullopt;
+      if (!aligned || !end_off) {
+        return internal::fail(Stage::kPlanning, ErrorCode::kLimitExceeded,
+                              "state pool offset overflows");
+      }
+      if (max_buffer_length > 0 && *end_off > max_buffer_length &&
+          cur_offset > 0) {
+        buffer_sizes.push_back(cur_offset);
+        ++cur_buffer;
+        aligned_offset = 0;
+        cur_offset = *owner_total;
+      } else {
+        aligned_offset = *aligned;
+        cur_offset = *end_off;
+      }
+    }
+
+    StateOwnerRange range;
+    range.owner_id = req.owner_id;
+    range.primary_state_id = req.state_id;
+    if (const auto it = aliases_by_owner.find(req.owner_id);
+        it != aliases_by_owner.end()) {
+      range.alias_state_ids = it->second;
+    }
+    range.buffer_index = cur_buffer;
+    range.offset = aligned_offset;
+    range.per_sequence_bytes = *per_seq;
+    range.total_bytes = *owner_total;
+    range.alignment = req.alignment;
+    range.encoding = req.encoding;
+    ranges.push_back(std::move(range));
+  }
+  if (cur_offset > 0) {
+    buffer_sizes.push_back(cur_offset);
+  }
+
+  std::uint64_t total_state_pool_bytes = 0;
+  for (const std::uint64_t sz : buffer_sizes) {
+    const auto sum = checked_add(total_state_pool_bytes, sz);
+    if (!sum) {
+      return internal::fail(Stage::kPlanning, ErrorCode::kLimitExceeded,
+                            "state pool byte total overflows");
+    }
+    total_state_pool_bytes = *sum;
+  }
+  return std::make_pair(std::move(ranges), total_state_pool_bytes);
+}
+
+struct GraphStepBounds {
+  std::int32_t first_step = 0;
+  std::int32_t last_step = 0;
+  std::int32_t first_body_step = 0;
+  std::int32_t last_body_step = 0;
+  bool has_projection = false;
+  bool step_zero_is_projection = false;
+  std::int32_t first_projection_step = 0;
+  std::int32_t last_projection_step = 0;
+  std::int32_t handoff_producer_step = 0;
+};
+
+GraphStepBounds compute_graph_step_bounds(const LogicalGraph& graph) {
+  GraphStepBounds b;
+  if (graph.ops.empty()) {
+    return b;
+  }
+  std::map<std::uint32_t, std::int32_t> op_to_step;
+  for (std::size_t i = 0; i < graph.ops.size(); ++i) {
+    op_to_step[graph.ops[i].id] = static_cast<std::int32_t>(i);
+  }
+  b.first_step = 0;
+  b.last_step = static_cast<std::int32_t>(graph.ops.size() - 1);
+  bool saw_body = false;
+  bool saw_handoff_dep = false;
+  for (std::size_t i = 0; i < graph.ops.size(); ++i) {
+    const auto step_idx = static_cast<std::int32_t>(i);
+    const GraphOp& op = graph.ops[i];
+    if (op.kind == GraphOpKind::kOutputProjection) {
+      if (i == 0) {
+        b.step_zero_is_projection = true;
+      }
+      if (!b.has_projection) {
+        b.has_projection = true;
+        b.first_projection_step = step_idx;
+        b.last_projection_step = step_idx;
+      } else {
+        b.last_projection_step = step_idx;
+      }
+      for (const std::uint32_t dep_id : op.dependencies) {
+        if (const auto it = op_to_step.find(dep_id); it != op_to_step.end()) {
+          if (!saw_handoff_dep) {
+            b.handoff_producer_step = it->second;
+            saw_handoff_dep = true;
+          } else {
+            b.handoff_producer_step =
+                std::min(b.handoff_producer_step, it->second);
+          }
+        }
+      }
+    } else {
+      if (!saw_body) {
+        saw_body = true;
+        b.first_body_step = step_idx;
+        b.last_body_step = step_idx;
+      } else {
+        b.last_body_step = step_idx;
+      }
+    }
+  }
+  if (!saw_body) {
+    b.first_body_step = b.first_step;
+    b.last_body_step = b.last_step;
+  }
+  if (!saw_handoff_dep) {
+    b.handoff_producer_step = b.last_body_step;
+  }
+  return b;
+}
+
+// Resolves generic [0, 0] projection/handoff consumer lifetimes against the
+// compiled logical graph BEFORE scratch packing so interval packing, byte
+// accounting, step binding, persistence, and preparation all observe the exact
+// same [first_step, last_step] intervals.
+void normalize_scratch_schedule_lifetimes(ScratchScheduleSpec& schedule,
+                                          const LogicalGraph& graph) {
+  const GraphStepBounds bounds = compute_graph_step_bounds(graph);
+  if (!bounds.has_projection || bounds.step_zero_is_projection) {
+    return;
+  }
+  for (ScratchBufferSpec& buf : schedule.buffers) {
+    if (buf.phase == ExecutionPhase::kProjectAndSample && buf.first_step == 0 &&
+        buf.last_step == 0) {
+      buf.first_step = bounds.first_projection_step;
+      buf.last_step = bounds.last_projection_step;
+    } else if (buf.phase == ExecutionPhase::kHandoff &&
+               buf.target == ExecutionTarget::kMetal && buf.first_step == 0 &&
+               buf.last_step == 0) {
+      buf.first_step = bounds.handoff_producer_step;
+      buf.last_step = bounds.last_projection_step;
+    }
+  }
+}
+
+PhaseSchedule build_phase_schedule(const LogicalGraph& graph,
+                                   const ExecutionRequirements& requirements,
+                                   const ScratchLayoutPlan& scratch_layout,
+                                   ExecutionPhase phase,
+                                   ExecutionTarget default_target) {
+  std::map<std::uint32_t, const StateRequirement*> state_reqs;
+  for (const StateRequirement& req : requirements.state) {
+    state_reqs[req.state_id] = &req;
+  }
+  std::map<std::uint32_t, std::uint32_t> graph_op_to_step;
+  for (std::size_t i = 0; i < graph.ops.size(); ++i) {
+    graph_op_to_step[graph.ops[i].id] = static_cast<std::uint32_t>(i);
+  }
+
+  PhaseSchedule sched;
+  sched.phase = phase;
+  sched.default_target = default_target;
+  sched.steps.reserve(graph.ops.size());
+
+  for (std::size_t i = 0; i < graph.ops.size(); ++i) {
+    const auto step_idx = static_cast<std::int32_t>(i);
+    const GraphOp& op = graph.ops[i];
+    ScheduledStep step;
+    step.step_index = static_cast<std::uint32_t>(i);
+    step.graph_op_id = op.id;
+    step.layer = op.layer;
+    step.op_kind = op.kind;
+    step.name = op.name;
+    // Output projection always stays on Metal even during ANE prefill.
+    step.target = (op.kind == GraphOpKind::kOutputProjection)
+                      ? ExecutionTarget::kMetal
+                      : default_target;
+    step.weight_bindings = op.weight_bindings;
+
+    // Bind scratch strictly by consumer operation, target, and declared live
+    // interval [first_step, last_step]. Never bind outside a placement's live
+    // interval.
+    for (const ScratchPlacement& p : scratch_layout.placements) {
+      if (step_idx < p.first_step || step_idx > p.last_step) {
+        continue;
+      }
+      bool bind = false;
+      if (p.phase == ExecutionPhase::kProjectAndSample) {
+        bind = (op.kind == GraphOpKind::kOutputProjection &&
+                p.target == step.target);
+      } else if (p.phase == ExecutionPhase::kHandoff) {
+        bind = (phase == ExecutionPhase::kPrefill &&
+                default_target == ExecutionTarget::kAne &&
+                p.target == step.target);
+      } else if (p.phase == phase) {
+        // ANE prefill's Metal output-projection step consumes projection and
+        // handoff buffers, not Metal prefill body/fallback buffers.
+        const bool is_ane_prefill_proj =
+            phase == ExecutionPhase::kPrefill &&
+            default_target == ExecutionTarget::kAne &&
+            op.kind == GraphOpKind::kOutputProjection;
+        bind = (!is_ane_prefill_proj && p.target == step.target);
+      }
+      if (bind) {
+        step.scratch_buffer_ids.push_back(p.buffer_id);
+      }
+    }
+
+    for (const std::uint32_t dep_op_id : op.dependencies) {
+      if (const auto it = graph_op_to_step.find(dep_op_id);
+          it != graph_op_to_step.end()) {
+        step.dependencies.push_back(it->second);
+      }
+    }
+
+    for (const std::uint32_t sid : op.state_ids) {
+      if (const auto it = state_reqs.find(sid); it != state_reqs.end()) {
+        const StateRequirement& req = *it->second;
+        if (std::find(step.state_owner_reads.begin(),
+                      step.state_owner_reads.end(),
+                      req.owner_id) == step.state_owner_reads.end()) {
+          step.state_owner_reads.push_back(req.owner_id);
+        }
+        if (!req.alias_of_state_id.has_value() &&
+            std::find(step.state_owner_writes.begin(),
+                      step.state_owner_writes.end(),
+                      req.owner_id) == step.state_owner_writes.end()) {
+          step.state_owner_writes.push_back(req.owner_id);
+        }
+      }
+    }
+    sched.steps.push_back(std::move(step));
+  }
+  return sched;
+}
+
+// Combines the scratch schedules for every selected target (fresh, resumed,
+// and Metal decode/fallback) and materializes explicit backing buffers for
+// ANE workspaces, handoff staging, retained Metal fallback, and concurrent
+// slots using true logical-graph consumer intervals so `ScratchLayoutPlan`,
+// `PhaseSchedule`, and `MemoryEstimate` agree byte-for-byte and step-for-step.
+ScratchScheduleSpec build_combined_scratch_schedule(
+    const ScratchScheduleSpec& metal_schedule,
+    const std::optional<ScratchScheduleSpec>& ane_schedule,
+    const std::optional<AnePrefillCapability>& ane_cap,
+    ExecutionTarget selected_fresh, ExecutionTarget selected_resumed,
+    const LogicalGraph& graph) {
+  const bool uses_metal_prefill = selected_fresh == ExecutionTarget::kMetal ||
+                                  selected_resumed == ExecutionTarget::kMetal;
+  const bool uses_ane_prefill = selected_fresh == ExecutionTarget::kAne ||
+                                selected_resumed == ExecutionTarget::kAne;
+
+  ScratchScheduleSpec combined;
+  std::uint32_t next_id = 1;
+  auto append_unique = [&](const ScratchBufferSpec& raw) {
+    const auto dup = std::find_if(
+        combined.buffers.begin(), combined.buffers.end(),
+        [&](const ScratchBufferSpec& existing) {
+          return existing.name == raw.name && existing.phase == raw.phase &&
+                 existing.target == raw.target &&
+                 existing.size_bytes == raw.size_bytes &&
+                 existing.alignment == raw.alignment &&
+                 existing.first_step == raw.first_step &&
+                 existing.last_step == raw.last_step &&
+                 existing.whole_buffer_required == raw.whole_buffer_required &&
+                 existing.cpu_visible == raw.cpu_visible &&
+                 existing.metal_resident == raw.metal_resident &&
+                 existing.role == raw.role &&
+                 existing.slot_index == raw.slot_index;
+        });
+    if (dup != combined.buffers.end()) {
+      return;
+    }
+    ScratchBufferSpec copy = raw;
+    copy.id = next_id++;
+    combined.buffers.push_back(std::move(copy));
+  };
+
+  if (!uses_ane_prefill) {
+    combined = metal_schedule;
+    return combined;
+  }
+
+  // Include Metal prefill/decode buffers when Metal is used for fresh or
+  // resumed prefill, and always preserve Metal decode buffers.
+  for (const ScratchBufferSpec& buf : metal_schedule.buffers) {
+    if (uses_metal_prefill || buf.phase == ExecutionPhase::kDecode ||
+        buf.phase == ExecutionPhase::kProjectAndSample) {
+      append_unique(buf);
+    }
+  }
+  if (ane_schedule.has_value()) {
+    for (const ScratchBufferSpec& buf : ane_schedule->buffers) {
+      append_unique(buf);
+    }
+  }
+
+  const GraphStepBounds bounds = compute_graph_step_bounds(graph);
+  const std::int32_t handoff_first =
+      bounds.has_projection ? bounds.handoff_producer_step : bounds.first_step;
+  const std::int32_t handoff_last =
+      bounds.has_projection ? bounds.last_projection_step : bounds.last_step;
+
+  combined.allow_prefill_decode_overlap =
+      metal_schedule.allow_prefill_decode_overlap ||
+      (ane_schedule.has_value() &&
+       ane_schedule->allow_prefill_decode_overlap) ||
+      (ane_cap.has_value() && ane_cap->supports_overlap_with_decode);
+
+  combined.prediction_slots =
+      ane_cap.has_value()
+          ? std::max<std::uint32_t>(1, ane_cap->max_concurrent_predictions)
+          : 1U;
+  combined.output_slots =
+      ane_cap.has_value()
+          ? std::max<std::uint32_t>(1, ane_cap->output_handoff_slots)
+          : 1U;
+  combined.state_slots =
+      ane_cap.has_value()
+          ? std::max<std::uint32_t>(1, ane_cap->state_transfer_slots)
+          : 1U;
+  combined.staging_slots =
+      ane_cap.has_value() ? std::max<std::uint32_t>(1, ane_cap->staging_slots)
+                          : 1U;
+
+  if (ane_cap.has_value()) {
+    // 1. Ensure ANE workspace is explicitly backed in the scratch layout.
+    bool has_ane_buf = false;
+    for (const ScratchBufferSpec& buf : combined.buffers) {
+      if (!buf.metal_resident) {
+        has_ane_buf = true;
+        break;
+      }
+    }
+    if (!has_ane_buf && ane_cap->ane_scratch_bytes > 0) {
+      const std::uint32_t slots = combined.prediction_slots;
+      const std::uint64_t base_sz = ane_cap->ane_scratch_bytes / slots;
+      const std::uint64_t rem = ane_cap->ane_scratch_bytes % slots;
+      for (std::uint32_t s = 0; s < slots; ++s) {
+        const std::uint64_t sz = base_sz + (s == 0 ? rem : 0ULL);
+        if (sz == 0) {
+          continue;
+        }
+        append_unique(ScratchBufferSpec{
+            .id = 0,
+            .name = slots == 1 ? "ane_workspace"
+                               : ("ane_prediction_slot_" + std::to_string(s)),
+            .phase = ExecutionPhase::kPrefill,
+            .target = ExecutionTarget::kAne,
+            .size_bytes = sz,
+            .alignment = 256,
+            .first_step = bounds.first_body_step,
+            .last_step = bounds.last_body_step,
+            .whole_buffer_required = false,
+            .cpu_visible = false,
+            .metal_resident = false,
+            .role = ScratchBufferRole::kPrediction,
+            .slot_index = s,
+        });
+      }
+    }
+
+    // 2. Ensure handoff staging is explicitly backed as Metal CPU-visible
+    // buffers when direct shared backing is unavailable, spanning from the
+    // final prefill producer through Metal output projection.
+    if (!ane_cap->direct_shared_backing && ane_cap->handoff_staging_bytes > 0) {
+      const std::uint32_t slots = combined.staging_slots;
+      const std::uint64_t base_sz = ane_cap->handoff_staging_bytes / slots;
+      const std::uint64_t rem = ane_cap->handoff_staging_bytes % slots;
+      for (std::uint32_t s = 0; s < slots; ++s) {
+        const std::uint64_t sz = base_sz + (s == 0 ? rem : 0ULL);
+        if (sz == 0) {
+          continue;
+        }
+        append_unique(ScratchBufferSpec{
+            .id = 0,
+            .name = slots == 1 ? "handoff_staging"
+                               : ("handoff_staging_slot_" + std::to_string(s)),
+            .phase = ExecutionPhase::kHandoff,
+            .target = ExecutionTarget::kMetal,
+            .size_bytes = sz,
+            .alignment = 256,
+            .first_step = handoff_first,
+            .last_step = handoff_last,
+            .whole_buffer_required = false,
+            .cpu_visible = true,
+            .metal_resident = true,
+            .role = ScratchBufferRole::kStaging,
+            .slot_index = s,
+        });
+      }
+    }
+
+    // 3. Ensure retained Metal fallback workspace is explicitly backed.
+    if (ane_cap->retained_metal_fallback_bytes > 0) {
+      append_unique(ScratchBufferSpec{
+          .id = 0,
+          .name = "metal_prefill_fallback",
+          .phase = ExecutionPhase::kPrefill,
+          .target = ExecutionTarget::kMetal,
+          .size_bytes = ane_cap->retained_metal_fallback_bytes,
+          .alignment = 256,
+          .first_step = bounds.first_step,
+          .last_step = bounds.last_step,
+          .whole_buffer_required = false,
+          .cpu_visible = false,
+          .metal_resident = true,
+          .role = ScratchBufferRole::kGeneral,
+          .slot_index = 0,
+      });
+    }
+  }
+
+  return combined;
+}
+
+Result<ExecutionPlan> build_plan_for_implementation(
     const ExecutionImplementation& implementation,
-    const WorkloadSettings& settings, const ExecutionRequirements& requirements,
+    const models::ResolvedModel& model, const DeviceCapabilities& device,
+    const WorkloadSettings& settings,
     const std::optional<tokenizer::TokenizerResourceRequirements>&
-        tokenizer_resources) {
+        tokenizer_resources,
+    const LogicalGraph& graph,
+    const ExecutionPlan* active_plan_for_reload_check,
+    bool* is_incomplete_out) {
+  if (is_incomplete_out != nullptr) {
+    *is_incomplete_out = false;
+  }
   const auto fail = [](ErrorCode code, ErrorDetail message) {
     return internal::fail(Stage::kPlanning, code, std::move(message));
   };
+
+  auto requirements = implementation.requirements(model, device);
+  if (!requirements) {
+    return std::unexpected(requirements.error());
+  }
+  if (!requirements->costs_complete) {
+    if (is_incomplete_out != nullptr) {
+      *is_incomplete_out = true;
+    }
+    return fail(ErrorCode::kIncompleteAssessment,
+                requirements->missing_cost_reason.empty()
+                    ? "execution implementation is missing required cost data"
+                    : requirements->missing_cost_reason);
+  }
+
   const models::TensorSet* tensors =
       (model.artifact.tensors ? &*model.artifact.tensors : nullptr);
   if (tensors == nullptr) {
     return fail(ErrorCode::kUnsupported, "artifact has no tensor set");
   }
 
-  // Validate model bindings, TensorView bounds, and auxiliary descriptors.
+  // 1. Validate bindings, TensorView bounds, and auxiliary descriptors.
   for (std::size_t b = 0; b < model.bindings.size(); ++b) {
     const models::TensorBinding& binding = model.bindings[b];
     if (binding.tensor >= tensors->tensors.size()) {
@@ -269,9 +903,11 @@ Result<ValidatedEstimate> validate_and_estimate(
     }
   }
 
-  // Validate declared TransformOutputSpecs.
+  // 2. Validate declared TransformOutputSpecs and compute derived keys.
   std::map<std::uint32_t, const TransformOutputSpec*> transforms_by_id;
-  for (const TransformOutputSpec& spec : requirements.transforms) {
+  std::vector<TransformAssetBinding> transform_assets;
+  transform_assets.reserve(requirements->transforms.size());
+  for (const TransformOutputSpec& spec : requirements->transforms) {
     if (!transforms_by_id.emplace(spec.id, &spec).second) {
       return fail(ErrorCode::kInvalidArgument,
                   "duplicate transform output id " + std::to_string(spec.id));
@@ -293,33 +929,38 @@ Result<ValidatedEstimate> validate_and_estimate(
                   "transform output has no declared inputs");
     }
     std::set<std::string_view> input_names;
+    std::vector<planning_internal::TensorLocation> input_locations;
+    input_locations.reserve(spec.inputs.size());
     for (const TransformInput& in : spec.inputs) {
       if (in.name.empty() || !input_names.insert(in.name).second) {
         return fail(ErrorCode::kInvalidArgument,
                     "transform input names must be non-empty and unique");
       }
-      if (in.tensor >= tensors->tensors.size()) {
-        return fail(ErrorCode::kInvalidArgument,
-                    "transform input refers to an unknown tensor");
+      auto loc = planning_internal::locate_tensor_slice(
+          model,
+          planning_internal::TensorSliceRef{.tensor = in.tensor,
+                                            .byte_offset = in.byte_offset,
+                                            .byte_length = in.byte_length},
+          Stage::kPlanning);
+      if (!loc) {
+        return std::unexpected(loc.error());
       }
-      const TensorDescriptor& desc = tensors->tensors[in.tensor];
-      const std::uint64_t effective_len =
-          (in.byte_length == 0 && in.byte_offset == 0) ? desc.byte_extent
-                                                       : in.byte_length;
-      if (!internal::range_within(in.byte_offset, effective_len,
-                                  desc.byte_extent)) {
-        return fail(ErrorCode::kInvalidArgument,
-                    "transform input byte range exceeds tensor extent");
-      }
+      input_locations.push_back(*loc);
     }
+    transform_assets.push_back(TransformAssetBinding{
+        .transform_id = spec.id,
+        .derived_key = planning_internal::compute_transform_derived_key(
+            model, *tensors, model.selection, implementation.id(),
+            implementation.version(), device.registry_id, spec,
+            input_locations),
+        .output_bytes = spec.output_bytes,
+        .alignment = spec.alignment,
+        .output_encoding = spec.output_encoding,
+        .metal_resident = true,
+    });
   }
 
-  // Validate weight placements: every model binding must be covered exactly
-  // once as a primary placement, every auxiliary on a binding must either be
-  // explicitly placed or consumed as a TransformInput of that binding's
-  // transform, and physical source extents / shared transform outputs are
-  // counted once.
-  std::optional<std::uint64_t> source = 0;
+  // 3. Validate weight placements and auxiliary completeness.
   std::optional<std::uint64_t> derived = 0;
   std::set<std::pair<std::uint32_t, std::optional<std::string>>>
       covered_placements;
@@ -327,11 +968,9 @@ Result<ValidatedEstimate> validate_and_estimate(
   std::set<std::pair<std::uint32_t, std::string>> placed_auxiliaries;
   std::map<std::uint32_t, const TransformOutputSpec*>
       primary_transform_by_binding;
-  std::set<std::tuple<std::uint32_t, std::uint64_t, std::uint64_t>>
-      counted_source_ranges;
   std::set<std::uint32_t> counted_transforms;
 
-  for (const WeightPlacement& placement : requirements.weights) {
+  for (const WeightPlacement& placement : requirements->weights) {
     if (placement.binding >= model.bindings.size()) {
       return fail(ErrorCode::kInvalidArgument,
                   "placement refers to an unknown binding");
@@ -343,7 +982,6 @@ Result<ValidatedEstimate> validate_and_estimate(
                       std::to_string(placement.binding));
     }
     const models::TensorBinding& binding = model.bindings[placement.binding];
-    std::uint32_t target_tensor = binding.tensor;
     if (placement.auxiliary_name.has_value()) {
       const auto aux_it =
           std::find_if(binding.auxiliaries.begin(), binding.auxiliaries.end(),
@@ -356,30 +994,12 @@ Result<ValidatedEstimate> validate_and_estimate(
                         *placement.auxiliary_name + "' on binding " +
                         std::to_string(placement.binding));
       }
-      target_tensor = aux_it->tensor;
       placed_auxiliaries.emplace(placement.binding, *placement.auxiliary_name);
     } else {
       covered_primary_bindings.insert(placement.binding);
     }
 
-    if (placement.kind == WeightPlacement::Kind::kSourceBytes) {
-      const TensorDescriptor& tensor = tensors->tensors[target_tensor];
-      if (tensor.storage >= tensors->storages.size()) {
-        return fail(ErrorCode::kInvalidArgument,
-                    "tensor refers to an unknown storage");
-      }
-      const StorageRange& storage = tensors->storages[tensor.storage];
-      const auto abs_offset = checked_add(storage.offset, tensor.byte_offset);
-      if (!abs_offset) {
-        return fail(ErrorCode::kLimitExceeded,
-                    "source weight offset overflows");
-      }
-      if (counted_source_ranges
-              .emplace(storage.file_index, *abs_offset, tensor.byte_extent)
-              .second) {
-        source = source ? checked_add(*source, tensor.byte_extent) : source;
-      }
-    } else {
+    if (placement.kind == WeightPlacement::Kind::kTransformed) {
       const auto it = transforms_by_id.find(placement.transform_output);
       if (it == transforms_by_id.end()) {
         return fail(ErrorCode::kInvalidArgument,
@@ -437,7 +1057,14 @@ Result<ValidatedEstimate> validate_and_estimate(
     }
   }
 
-  // Validate state requirements against model.state.
+  // 4. Derive mapped source weight spans ONCE for both planner and preparation.
+  auto mapped_weights = derive_mapped_weight_spans(
+      model, *requirements, device.page_size, device.max_buffer_length);
+  if (!mapped_weights) {
+    return std::unexpected(mapped_weights.error());
+  }
+
+  // 5. Validate state requirements, owner uniqueness, and semantic aliasing.
   std::map<std::uint32_t, const models::StateSpec*> specs_by_id;
   for (const models::StateSpec& spec : model.state) {
     if (!specs_by_id.emplace(spec.id, &spec).second) {
@@ -447,7 +1074,7 @@ Result<ValidatedEstimate> validate_and_estimate(
     }
   }
   std::map<std::uint32_t, const StateRequirement*> reqs_by_id;
-  for (const StateRequirement& req : requirements.state) {
+  for (const StateRequirement& req : requirements->state) {
     if (!specs_by_id.contains(req.state_id)) {
       return fail(ErrorCode::kInvalidArgument,
                   "state requirement refers to unknown state id " +
@@ -473,10 +1100,8 @@ Result<ValidatedEstimate> validate_and_estimate(
                 "state requirements do not cover every model state");
   }
 
-  // Validate owner uniqueness for non-aliases and semantic + physical target
-  // validity for aliases, then sum distinct physical owners once per sequence.
   std::set<std::uint32_t> primary_owners;
-  for (const StateRequirement& req : requirements.state) {
+  for (const StateRequirement& req : requirements->state) {
     if (!req.alias_of_state_id) {
       if (!primary_owners.insert(req.owner_id).second) {
         return fail(ErrorCode::kInvalidArgument,
@@ -486,7 +1111,7 @@ Result<ValidatedEstimate> validate_and_estimate(
     }
   }
   std::optional<std::uint64_t> per_sequence = 0;
-  for (const StateRequirement& req : requirements.state) {
+  for (const StateRequirement& req : requirements->state) {
     if (req.alias_of_state_id) {
       const models::StateSpec& spec = *specs_by_id.at(req.state_id);
       if (!spec.alias_of_state.has_value() ||
@@ -524,7 +1149,7 @@ Result<ValidatedEstimate> validate_and_estimate(
         return fail(ErrorCode::kInvalidArgument,
                     "state alias is incompatible with its target owner");
       }
-      continue;  // Counted once on the primary owner.
+      continue;
     }
     const auto owner_bytes =
         compute_state_owner_bytes(req, settings.max_context_tokens);
@@ -533,152 +1158,949 @@ Result<ValidatedEstimate> validate_and_estimate(
                        : std::nullopt;
   }
 
-  if (!source || !derived || !per_sequence) {
+  if (!derived || !per_sequence) {
     return fail(ErrorCode::kLimitExceeded, "byte accounting overflows");
   }
 
-  std::uint64_t sequences = settings.worker_limit;
-  if (*per_sequence > 0) {
-    sequences = std::min<std::uint64_t>(
-        sequences, settings.cache_budget_bytes / *per_sequence);
-  }
-  if (sequences == 0) {
-    return fail(ErrorCode::kResourceExhausted,
-                "cache budget " + std::to_string(settings.cache_budget_bytes) +
-                    " bytes is below one sequence at the requested context (" +
-                    std::to_string(*per_sequence) + " bytes)");
-  }
-  const auto state = checked_mul(sequences, *per_sequence);
-  auto scratch = implementation.scratch_bytes(
-      model,
-      ShapeEnvelope{.max_sequences = static_cast<std::uint32_t>(sequences),
-                    .max_batch_tokens = settings.max_batch_tokens,
-                    .max_context_tokens = settings.max_context_tokens});
-  if (!scratch) {
-    return fail(scratch.error().code, scratch.error().detail);
+  // Select the largest whole sequence count in [1, worker_limit] whose actual
+  // aligned physical state layout (including per-sequence alignment, metadata,
+  // inter-owner alignment padding, and device buffer splits) fits within
+  // `settings.cache_budget_bytes`.
+  std::uint32_t effective_sequences = 0;
+  std::vector<StateOwnerRange> state_owner_ranges;
+  std::uint64_t planned_state_bytes = 0;
+
+  if (*per_sequence == 0) {
+    effective_sequences = settings.worker_limit;
+    const ShapeEnvelope zero_shape{
+        .max_sequences = effective_sequences,
+        .max_batch_tokens = settings.max_batch_tokens,
+        .max_context_tokens = settings.max_context_tokens};
+    auto zero_layout =
+        plan_state_owner_ranges(*requirements, zero_shape, device);
+    if (!zero_layout) {
+      return std::unexpected(zero_layout.error());
+    }
+    state_owner_ranges = std::move(zero_layout->first);
+    planned_state_bytes = zero_layout->second;
+  } else {
+    const auto try_layout = [&](std::uint32_t candidate_seqs) {
+      const ShapeEnvelope cand_shape{
+          .max_sequences = candidate_seqs,
+          .max_batch_tokens = settings.max_batch_tokens,
+          .max_context_tokens = settings.max_context_tokens};
+      return plan_state_owner_ranges(*requirements, cand_shape, device);
+    };
+
+    const std::uint64_t upper_bound = std::min<std::uint64_t>(
+        settings.worker_limit, settings.cache_budget_bytes / *per_sequence);
+    if (upper_bound == 0) {
+      auto one = try_layout(1);
+      if (!one) {
+        return std::unexpected(one.error());
+      }
+      return fail(
+          ErrorCode::kResourceExhausted,
+          "cache budget " + std::to_string(settings.cache_budget_bytes) +
+              " bytes is below one sequence at the requested context (" +
+              std::to_string(one->second) + " aligned layout bytes)");
+    }
+
+    // Fast path: try `upper_bound` first (succeeds directly when no inter-owner
+    // padding pushes the layout past `cache_budget_bytes`).
+    const auto hi_u32 = static_cast<std::uint32_t>(upper_bound);
+    auto hi_layout = try_layout(hi_u32);
+    if (hi_layout && hi_layout->second <= settings.cache_budget_bytes) {
+      effective_sequences = hi_u32;
+      state_owner_ranges = std::move(hi_layout->first);
+      planned_state_bytes = hi_layout->second;
+    } else {
+      // Binary search [1, hi_u32 - 1] using the exact same layout function.
+      std::uint32_t lo = 1;
+      std::uint32_t hi = hi_u32 > 1 ? hi_u32 - 1 : 0;
+      std::optional<std::pair<std::vector<StateOwnerRange>, std::uint64_t>>
+          best_layout;
+      while (lo <= hi) {
+        const std::uint32_t mid = lo + (hi - lo) / 2U;
+        auto cand = try_layout(mid);
+        if (cand && cand->second <= settings.cache_budget_bytes) {
+          effective_sequences = mid;
+          best_layout = std::move(*cand);
+          lo = mid + 1;
+        } else {
+          if (mid == 1) {
+            break;
+          }
+          hi = mid - 1;
+        }
+      }
+      if (!best_layout.has_value()) {
+        auto one = try_layout(1);
+        if (!one) {
+          return std::unexpected(one.error());
+        }
+        return fail(
+            ErrorCode::kResourceExhausted,
+            "cache budget " + std::to_string(settings.cache_budget_bytes) +
+                " bytes is below one sequence at the requested context (" +
+                std::to_string(one->second) + " aligned layout bytes)");
+      }
+      state_owner_ranges = std::move(best_layout->first);
+      planned_state_bytes = best_layout->second;
+    }
   }
 
-  std::optional<std::uint64_t> host_overhead = requirements.host_overhead_bytes;
-  if (tokenizer_resources) {
-    const auto shared = checked_add(tokenizer_resources->resident_mapped_bytes,
-                                    tokenizer_resources->runtime_binding_bytes);
-    const auto encode_scratch =
-        checked_mul(tokenizer_resources->scratch_bytes_per_encode, sequences);
-    const auto decode_streams =
-        checked_mul(tokenizer_resources->decoder_bytes_per_stream, sequences);
-    const auto per_seq_history =
-        checked_mul(settings.max_context_tokens, sizeof(std::uint32_t));
-    const auto history_bytes = per_seq_history
-                                   ? checked_mul(*per_seq_history, sequences)
-                                   : std::nullopt;
-    auto tok_total = shared && encode_scratch
-                         ? checked_add(*shared, *encode_scratch)
-                         : std::nullopt;
-    tok_total = tok_total && decode_streams
-                    ? checked_add(*tok_total, *decode_streams)
-                    : std::nullopt;
-    tok_total = tok_total && history_bytes
-                    ? checked_add(*tok_total, *history_bytes)
-                    : std::nullopt;
-    host_overhead = host_overhead && tok_total
-                        ? checked_add(*host_overhead, *tok_total)
-                        : std::nullopt;
+  const ShapeEnvelope shape{.max_sequences = effective_sequences,
+                            .max_batch_tokens = settings.max_batch_tokens,
+                            .max_context_tokens = settings.max_context_tokens};
+
+  // 6. Derive Round 1 host & session storage requirements once.
+  const inference::HostStorageSpec host_spec = derive_host_storage_spec(
+      model, settings, effective_sequences, tokenizer_resources);
+  const inference::HostStorageRequirements host_req =
+      inference::compute_host_storage_requirements(host_spec);
+  const inference::SessionStorageSpec session_spec =
+      derive_session_storage_spec(settings, host_spec);
+  const inference::SessionStorageRequirements session_req =
+      inference::compute_session_storage_requirements(session_spec);
+
+  std::optional<std::uint64_t> total_session_bytes = 0;
+  if (settings.reserved_sessions > 0) {
+    total_session_bytes = checked_mul(session_req.total_session_bytes,
+                                      settings.reserved_sessions);
   }
+  std::optional<std::uint64_t> host_overhead =
+      checked_add(requirements->host_overhead_bytes, host_req.total_host_bytes);
+  host_overhead = host_overhead && total_session_bytes
+                      ? checked_add(*host_overhead, *total_session_bytes)
+                      : std::nullopt;
   if (!host_overhead) {
     return fail(ErrorCode::kLimitExceeded, "byte accounting overflows");
   }
 
-  MemoryEstimate estimate;
-  estimate.source_weight_bytes = *source;
-  estimate.derived_weight_bytes = *derived;
-  estimate.state_bytes = state.value_or(0);
-  estimate.scratch_bytes = *scratch;
-  estimate.host_overhead_bytes = *host_overhead;
-  estimate.preparation_peak_bytes = requirements.transient_preparation_bytes;
+  const EstimateInputs base_inputs{
+      .source_weight_bytes = mapped_weights->total_mapped_bytes,
+      .derived_weight_bytes = *derived,
+      .state_bytes = planned_state_bytes,
+      .host_overhead_bytes = *host_overhead,
+      .transient_metal_prep_bytes = requirements->transient_preparation_bytes,
+  };
 
-  const auto steady = state ? checked_steady(estimate) : std::nullopt;
-  const auto peak = steady
-                        ? checked_add(*steady, estimate.preparation_peak_bytes)
-                        : std::nullopt;
-  if (!peak) {
-    return fail(ErrorCode::kLimitExceeded, "byte accounting overflows");
+  // 7. Compute Metal-only baseline at identical limits for preview deltas.
+  auto metal_schedule =
+      implementation.scratch_schedule(model, shape, ExecutionTarget::kMetal);
+  if (!metal_schedule) {
+    return std::unexpected(metal_schedule.error());
+  }
+  normalize_scratch_schedule_lifetimes(*metal_schedule, graph);
+  auto metal_scratch_layout =
+      plan_scratch_layout(*metal_schedule, device.max_buffer_length);
+  if (!metal_scratch_layout) {
+    return std::unexpected(metal_scratch_layout.error());
+  }
+  auto metal_baseline_est =
+      compute_target_estimate(base_inputs, *metal_scratch_layout, std::nullopt,
+                              ExecutionTarget::kMetal, ExecutionTarget::kMetal);
+  if (!metal_baseline_est) {
+    return std::unexpected(metal_baseline_est.error());
   }
 
-  return ValidatedEstimate{
-      .estimate = estimate,
-      .max_sequences = static_cast<std::uint32_t>(sequences)};
+  // 8. Evaluate ANE prefill policy, recommendations, and eligibility.
+  const std::optional<AnePrefillCapability> ane_cap =
+      implementation.ane_prefill_capability(model, device, shape);
+
+  PrefillPlacementPreview preview;
+  preview.requested_policy = settings.ane_prefill;
+  preview.ane_available = ane_cap.has_value();
+  preview.metal_only_steady_bytes = metal_baseline_est->steady_bytes();
+  preview.metal_only_peak_bytes = metal_baseline_est->peak_bytes();
+
+  if (ane_cap.has_value()) {
+    preview.ane_fresh_eligible = ane_fresh_qualifies(*ane_cap, preview.reasons);
+    preview.ane_resumed_eligible =
+        preview.ane_fresh_eligible && ane_cap->imports_prefix_from_metal;
+    if (preview.ane_fresh_eligible && !preview.ane_resumed_eligible) {
+      preview.reasons.push_back(
+          "ANE prefill supports fresh prompts only; resumed prompts use Metal "
+          "because prefix import from Metal is unavailable");
+    }
+    preview.measured_evidence = ane_cap->measured_evidence;
+    if (ane_cap->measured_evidence.has_value()) {
+      if (preview.ane_fresh_eligible &&
+          ane_cap->measured_evidence->prefers_ane_fresh) {
+        preview.recommended_fresh_target = ExecutionTarget::kAne;
+      }
+      if (preview.ane_resumed_eligible &&
+          ane_cap->measured_evidence->prefers_ane_resumed) {
+        preview.recommended_resumed_target = ExecutionTarget::kAne;
+      }
+      if (!ane_cap->measured_evidence->rationale.empty()) {
+        preview.reasons.push_back(ane_cap->measured_evidence->rationale);
+      }
+    } else if (preview.ane_fresh_eligible) {
+      preview.reasons.push_back(
+          "no measured placement evidence favors ANE for this shape; auto "
+          "defaults to Metal");
+    }
+  } else {
+    preview.reasons.push_back(
+        "execution implementation does not provide an ANE prefill path");
+  }
+
+  switch (settings.ane_prefill) {
+    case AnePrefillPolicy::kDisabled:
+      preview.selected_fresh_target = ExecutionTarget::kMetal;
+      preview.selected_resumed_target = ExecutionTarget::kMetal;
+      preview.policy_accepted = true;
+      preview.reasons.push_back(
+          "ANE prefill disabled by policy; using Metal exclusively with zero "
+          "ANE memory reserved");
+      break;
+    case AnePrefillPolicy::kAuto:
+      preview.selected_fresh_target = preview.recommended_fresh_target;
+      preview.selected_resumed_target = preview.recommended_resumed_target;
+      preview.policy_accepted = true;
+      break;
+    case AnePrefillPolicy::kEnabled:
+      if (!preview.ane_fresh_eligible) {
+        preview.selected_fresh_target = ExecutionTarget::kMetal;
+        preview.selected_resumed_target = ExecutionTarget::kMetal;
+        preview.policy_accepted = false;
+        preview.reasons.push_back(
+            "ANE prefill policy 'enabled' rejected because no full ANE prefill "
+            "path qualifies");
+      } else {
+        preview.selected_fresh_target = ExecutionTarget::kAne;
+        preview.selected_resumed_target = preview.ane_resumed_eligible
+                                              ? ExecutionTarget::kAne
+                                              : ExecutionTarget::kMetal;
+        preview.policy_accepted = true;
+        if (preview.recommended_fresh_target == ExecutionTarget::kMetal) {
+          preview.reasons.push_back(
+              "ANE prefill forced by 'enabled' policy even though Metal is "
+              "recommended");
+        }
+      }
+      break;
+  }
+
+  // 9. Compute selected scratch layout across the union of EVERY selected
+  // execution target (fresh, resumed, and Metal decode/fallback) and compute
+  // the final reconciled MemoryEstimate.
+  const bool uses_ane =
+      preview.selected_fresh_target == ExecutionTarget::kAne ||
+      preview.selected_resumed_target == ExecutionTarget::kAne;
+  ScratchLayoutPlan selected_scratch_layout = *metal_scratch_layout;
+  if (uses_ane) {
+    auto ane_schedule =
+        implementation.scratch_schedule(model, shape, ExecutionTarget::kAne);
+    if (!ane_schedule) {
+      return std::unexpected(ane_schedule.error());
+    }
+    ScratchScheduleSpec combined_schedule = build_combined_scratch_schedule(
+        *metal_schedule, *ane_schedule, ane_cap, preview.selected_fresh_target,
+        preview.selected_resumed_target, graph);
+    normalize_scratch_schedule_lifetimes(combined_schedule, graph);
+    auto planned =
+        plan_scratch_layout(combined_schedule, device.max_buffer_length);
+    if (!planned) {
+      return std::unexpected(planned.error());
+    }
+    selected_scratch_layout = std::move(*planned);
+  }
+
+  auto selected_est = compute_target_estimate(
+      base_inputs, selected_scratch_layout, ane_cap,
+      preview.selected_fresh_target, preview.selected_resumed_target);
+  if (!selected_est) {
+    return std::unexpected(selected_est.error());
+  }
+
+  preview.selected_steady_bytes = selected_est->steady_bytes();
+  preview.selected_peak_bytes = selected_est->peak_bytes();
+  preview.steady_delta_bytes = saturating_signed_delta(
+      preview.selected_steady_bytes, preview.metal_only_steady_bytes);
+  preview.peak_delta_bytes = saturating_signed_delta(
+      preview.selected_peak_bytes, preview.metal_only_peak_bytes);
+
+  auto fresh_prefill_schedule =
+      std::make_shared<const PhaseSchedule>(build_phase_schedule(
+          graph, *requirements, selected_scratch_layout,
+          ExecutionPhase::kPrefill, preview.selected_fresh_target));
+  std::shared_ptr<const PhaseSchedule> resumed_prefill_schedule;
+  if (preview.selected_resumed_target == preview.selected_fresh_target) {
+    // Share the identical compiled schedule when fresh and resumed targets
+    // match.
+    resumed_prefill_schedule = fresh_prefill_schedule;
+  } else {
+    resumed_prefill_schedule =
+        std::make_shared<const PhaseSchedule>(build_phase_schedule(
+            graph, *requirements, selected_scratch_layout,
+            ExecutionPhase::kPrefill, preview.selected_resumed_target));
+  }
+  std::shared_ptr<const PhaseSchedule> fallback_prefill_schedule;
+  if (preview.selected_fresh_target == ExecutionTarget::kMetal) {
+    fallback_prefill_schedule = fresh_prefill_schedule;
+  } else if (preview.selected_resumed_target == ExecutionTarget::kMetal) {
+    fallback_prefill_schedule = resumed_prefill_schedule;
+  } else if (ane_cap.has_value() &&
+             ane_cap->retained_metal_fallback_bytes > 0) {
+    fallback_prefill_schedule =
+        std::make_shared<const PhaseSchedule>(build_phase_schedule(
+            graph, *requirements, selected_scratch_layout,
+            ExecutionPhase::kPrefill, ExecutionTarget::kMetal));
+  }
+  auto decode_schedule = std::make_shared<const PhaseSchedule>(
+      build_phase_schedule(graph, *requirements, selected_scratch_layout,
+                           ExecutionPhase::kDecode, ExecutionTarget::kMetal));
+
+  ExecutionPlan::Data plan_data;
+  plan_data.format_version = planning_internal::kExecutionPlanFormatVersion;
+  plan_data.graph_id = graph.graph_id;
+  plan_data.artifact_id = model.artifact.manifest.id;
+  plan_data.selection = model.selection;
+  plan_data.implementation_id = std::string(implementation.id());
+  plan_data.implementation_version = implementation.version();
+  plan_data.backend_compatibility_key =
+      implementation.backend_compatibility_key(device);
+  plan_data.device_registry_id = device.registry_id;
+  plan_data.device_page_size = device.page_size;
+  plan_data.device_max_buffer_length = device.max_buffer_length;
+  plan_data.os_build = device.os_build;
+  plan_data.diagnostic_mode = settings.diagnostic_mode;
+  plan_data.settings = settings;
+  plan_data.requested_ane_prefill_policy = settings.ane_prefill;
+  plan_data.effective_max_sequences = effective_sequences;
+  plan_data.ane_capability = ane_cap;
+  plan_data.mapped_source_weights = std::move(*mapped_weights);
+  plan_data.transform_assets = std::move(transform_assets);
+  plan_data.requirements = std::move(*requirements);
+  plan_data.state_owner_ranges = std::move(state_owner_ranges);
+  plan_data.prefill_schedule = std::move(fresh_prefill_schedule);
+  plan_data.resumed_prefill_schedule = std::move(resumed_prefill_schedule);
+  plan_data.fallback_prefill_schedule = std::move(fallback_prefill_schedule);
+  plan_data.decode_schedule = std::move(decode_schedule);
+  plan_data.scratch_layout = std::move(selected_scratch_layout);
+  plan_data.tokenizer_resources = tokenizer_resources;
+  plan_data.host_storage_spec = host_spec;
+  plan_data.host_storage_requirements = host_req;
+  plan_data.session_storage_spec = session_spec;
+  plan_data.session_storage_requirements = session_req;
+  plan_data.estimate = *selected_est;
+  plan_data.prefill_preview = std::move(preview);
+  plan_data.plan_id =
+      planning_internal::compute_execution_plan_id(model, plan_data);
+
+  if (active_plan_for_reload_check != nullptr) {
+    plan_data.prefill_preview.reload_required =
+        (active_plan_for_reload_check->plan_id() != plan_data.plan_id);
+  } else {
+    plan_data.prefill_preview.reload_required = false;
+  }
+
+  return planning_internal::ExecutionPlanAccess::make(std::move(plan_data));
 }
 
-struct Candidate {
-  std::shared_ptr<const LoadPlan::Data> data;
-  std::optional<MemoryEstimate> estimate;
+std::vector<AssessmentReason> check_live_budgets(
+    const MemoryEstimate& estimate, const DeviceCapabilities& device,
+    const ReservationLedger& ledger, std::string_view label_prefix) {
   std::vector<AssessmentReason> reasons;
-};
+  const std::uint64_t unified_peak = estimate.peak_bytes();
+  const std::uint64_t metal_peak = estimate.metal_peak_bytes;
 
-Candidate evaluate(
-    const ExecutionImplementation& implementation,
-    const models::ResolvedModel& model, const DeviceCapabilities& device,
-    const WorkloadSettings& settings, const ReservationLedger& ledger,
-    const std::optional<tokenizer::TokenizerResourceRequirements>&
-        tokenizer_resources) {
-  Candidate candidate;
-  const std::string label = std::string(implementation.id()) + " v" +
-                            std::to_string(implementation.version());
-  const auto fail = [&](ErrorCode code, const ErrorDetail& message) {
-    candidate.reasons.push_back({code, label + ": " + message});
-    return std::move(candidate);
-  };
-  auto requirements = implementation.requirements(model, device);
-  if (!requirements) {
-    return fail(requirements.error().code, requirements.error().detail);
+  if (device.unified_memory_bytes > 0 &&
+      unified_peak > device.unified_memory_bytes) {
+    reasons.push_back({ErrorCode::kResourceExhausted,
+                       std::string(label_prefix) + "unified load peak " +
+                           std::to_string(unified_peak) +
+                           " bytes exceeds device unified memory " +
+                           std::to_string(device.unified_memory_bytes)});
   }
-  auto validated =
-      validate_and_estimate(model, device, implementation, settings,
-                            *requirements, tokenizer_resources);
-  if (!validated) {
-    return fail(validated.error().code, validated.error().detail);
+  if (metal_peak > device.recommended_max_working_set) {
+    reasons.push_back(
+        {ErrorCode::kResourceExhausted,
+         std::string(label_prefix) + "Metal peak " +
+             std::to_string(metal_peak) +
+             " bytes exceeds the device's recommended working set " +
+             std::to_string(device.recommended_max_working_set)});
   }
-  const MemoryEstimate& estimate = validated->estimate;
-  const std::uint64_t peak = estimate.peak_bytes();
-  candidate.estimate = estimate;
+  const std::uint64_t unified_remaining =
+      ledger.unified_capacity() - ledger.unified_reserved();
+  if (unified_peak > unified_remaining) {
+    reasons.push_back({ErrorCode::kResourceExhausted,
+                       std::string(label_prefix) + "unified peak " +
+                           std::to_string(unified_peak) +
+                           " bytes exceeds the " +
+                           std::to_string(unified_remaining) +
+                           " unified bytes not currently reserved"});
+  }
+  const std::uint64_t metal_remaining =
+      ledger.metal_working_set_capacity() - ledger.metal_working_set_reserved();
+  if (metal_peak > metal_remaining) {
+    reasons.push_back({ErrorCode::kResourceExhausted,
+                       std::string(label_prefix) + "Metal working set peak " +
+                           std::to_string(metal_peak) + " bytes exceeds the " +
+                           std::to_string(metal_remaining) +
+                           " Metal working set bytes not currently reserved"});
+  }
+  return reasons;
+}
 
-  if (peak > device.recommended_max_working_set) {
-    return fail(ErrorCode::kResourceExhausted,
-                "peak " + std::to_string(peak) +
-                    " bytes exceeds the device's recommended working set " +
-                    std::to_string(device.recommended_max_working_set));
-  }
-  const std::uint64_t unreserved = ledger.capacity() - ledger.reserved();
-  if (peak > unreserved) {
-    return fail(ErrorCode::kResourceExhausted,
-                "peak " + std::to_string(peak) + " bytes exceeds the " +
-                    std::to_string(unreserved) +
-                    " bytes not currently reserved");
-  }
-  candidate.data = std::make_shared<const LoadPlan::Data>(
-      LoadPlan::Data{.artifact = model.artifact.manifest.id,
-                     .selection = model.selection,
-                     .settings = settings,
-                     .implementation_id = std::string(implementation.id()),
-                     .implementation_version = implementation.version(),
-                     .device_registry_id = device.registry_id,
-                     .requirements = std::move(*requirements),
-                     .estimate = estimate,
-                     .tokenizer_resources = tokenizer_resources,
-                     .max_sequences = validated->max_sequences,
-                     .max_context_tokens = settings.max_context_tokens});
-  return candidate;
+std::shared_ptr<const LoadPlan::Data> make_load_plan_data(
+    const ExecutionPlan& plan, bool clear_execution_plan_id = false) {
+  const ExecutionPlan::Data& d =
+      planning_internal::ExecutionPlanAccess::data(plan);
+  return std::make_shared<const LoadPlan::Data>(LoadPlan::Data{
+      .artifact = d.artifact_id,
+      .selection = d.selection,
+      .settings = d.settings,
+      .execution_plan_id = clear_execution_plan_id ? std::string{} : d.plan_id,
+      .implementation_id = d.implementation_id,
+      .implementation_version = d.implementation_version,
+      .backend_compatibility_key = d.backend_compatibility_key,
+      .device_registry_id = d.device_registry_id,
+      .requirements = d.requirements,
+      .state_owner_ranges = d.state_owner_ranges,
+      .prefill_schedule = d.prefill_schedule,
+      .resumed_prefill_schedule = d.resumed_prefill_schedule,
+      .fallback_prefill_schedule = d.fallback_prefill_schedule,
+      .decode_schedule = d.decode_schedule,
+      .mapped_source_weights = d.mapped_source_weights,
+      .scratch_layout = d.scratch_layout,
+      .transform_assets = d.transform_assets,
+      .program_assets = d.program_assets,
+      .prefill_preview = d.prefill_preview,
+      .estimate = d.estimate,
+      .tokenizer_resources = d.tokenizer_resources,
+      .host_storage_spec = d.host_storage_spec,
+      .host_storage_requirements = d.host_storage_requirements,
+      .session_storage_spec = d.session_storage_spec,
+      .session_storage_requirements = d.session_storage_requirements,
+      .max_sequences = d.effective_max_sequences,
+      .max_context_tokens = d.settings.max_context_tokens,
+  });
 }
 
 }  // namespace
 
+namespace planning_internal {
+
+std::string compute_execution_plan_id(const models::ResolvedModel& model,
+                                      const ExecutionPlan::Data& plan) {
+  std::vector<JsonValue> extra_components;
+  extra_components.reserve(plan.selection.extra_components.size());
+  for (const models::ComponentKind comp : plan.selection.extra_components) {
+    extra_components.push_back(
+        JsonValue::make_unsigned(static_cast<std::uint64_t>(comp)));
+  }
+
+  std::vector<JsonValue> transform_keys;
+  transform_keys.reserve(plan.transform_assets.size());
+  for (const TransformAssetBinding& tx : plan.transform_assets) {
+    transform_keys.push_back(JsonValue::make_object({
+        {"id", JsonValue::make_unsigned(tx.transform_id)},
+        {"key", JsonValue::make_string(tx.derived_key)},
+        {"bytes", JsonValue::make_unsigned(tx.output_bytes)},
+        {"align", JsonValue::make_unsigned(tx.alignment)},
+        {"enc", JsonValue::make_unsigned(
+                    static_cast<std::uint64_t>(tx.output_encoding))},
+    }));
+  }
+
+  std::vector<JsonValue> span_summary;
+  span_summary.reserve(plan.mapped_source_weights.spans.size());
+  for (const MappedWeightSpan& span : plan.mapped_source_weights.spans) {
+    span_summary.push_back(JsonValue::make_object({
+        {"file", JsonValue::make_unsigned(span.file_index)},
+        {"off", JsonValue::make_unsigned(span.map_offset)},
+        {"len", JsonValue::make_unsigned(span.map_length)},
+    }));
+  }
+
+  std::vector<JsonValue> state_summary;
+  state_summary.reserve(plan.state_owner_ranges.size());
+  for (const StateOwnerRange& range : plan.state_owner_ranges) {
+    std::vector<JsonValue> aliases;
+    aliases.reserve(range.alias_state_ids.size());
+    for (const std::uint32_t aid : range.alias_state_ids) {
+      aliases.push_back(JsonValue::make_unsigned(aid));
+    }
+    state_summary.push_back(JsonValue::make_object({
+        {"owner", JsonValue::make_unsigned(range.owner_id)},
+        {"primary", JsonValue::make_unsigned(range.primary_state_id)},
+        {"aliases", JsonValue::make_array(std::move(aliases))},
+        {"buf", JsonValue::make_unsigned(range.buffer_index)},
+        {"off", JsonValue::make_unsigned(range.offset)},
+        {"per_seq", JsonValue::make_unsigned(range.per_sequence_bytes)},
+        {"total", JsonValue::make_unsigned(range.total_bytes)},
+        {"align", JsonValue::make_unsigned(range.alignment)},
+        {"enc",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(range.encoding))},
+    }));
+  }
+
+  std::vector<JsonValue> scratch_arenas_summary;
+  scratch_arenas_summary.reserve(plan.scratch_layout.arenas.size());
+  for (const ScratchArenaSpec& arena : plan.scratch_layout.arenas) {
+    scratch_arenas_summary.push_back(JsonValue::make_object({
+        {"id", JsonValue::make_unsigned(arena.arena_id)},
+        {"target",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(arena.target))},
+        {"whole", JsonValue::make_bool(arena.whole_buffer)},
+        {"cpu", JsonValue::make_bool(arena.cpu_visible)},
+        {"metal", JsonValue::make_bool(arena.metal_resident)},
+        {"bytes", JsonValue::make_unsigned(arena.size_bytes)},
+        {"align", JsonValue::make_unsigned(arena.alignment)},
+    }));
+  }
+
+  std::vector<JsonValue> scratch_placements_summary;
+  scratch_placements_summary.reserve(plan.scratch_layout.placements.size());
+  for (const ScratchPlacement& p : plan.scratch_layout.placements) {
+    scratch_placements_summary.push_back(JsonValue::make_object({
+        {"id", JsonValue::make_unsigned(p.buffer_id)},
+        {"arena", JsonValue::make_unsigned(p.arena_id)},
+        {"off", JsonValue::make_unsigned(p.offset)},
+        {"sz", JsonValue::make_unsigned(p.size_bytes)},
+        {"phase",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(p.phase))},
+        {"target",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(p.target))},
+        {"role", JsonValue::make_unsigned(static_cast<std::uint64_t>(p.role))},
+        {"slot", JsonValue::make_unsigned(p.slot_index)},
+    }));
+  }
+
+  const auto summarize_schedule = [](const PhaseSchedule* sched) {
+    if (sched == nullptr) {
+      return JsonValue::make_object({{"present", JsonValue::make_bool(false)}});
+    }
+    std::vector<JsonValue> steps;
+    steps.reserve(sched->steps.size());
+    for (const ScheduledStep& s : sched->steps) {
+      std::vector<JsonValue> scratch_ids;
+      scratch_ids.reserve(s.scratch_buffer_ids.size());
+      for (const std::uint32_t bid : s.scratch_buffer_ids) {
+        scratch_ids.push_back(JsonValue::make_unsigned(bid));
+      }
+      steps.push_back(JsonValue::make_object({
+          {"idx", JsonValue::make_unsigned(s.step_index)},
+          {"op", JsonValue::make_unsigned(s.graph_op_id)},
+          {"tgt",
+           JsonValue::make_unsigned(static_cast<std::uint64_t>(s.target))},
+          {"scratch", JsonValue::make_array(std::move(scratch_ids))},
+      }));
+    }
+    return JsonValue::make_object({
+        {"present", JsonValue::make_bool(true)},
+        {"phase",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(sched->phase))},
+        {"default_target", JsonValue::make_unsigned(static_cast<std::uint64_t>(
+                               sched->default_target))},
+        {"steps", JsonValue::make_array(std::move(steps))},
+    });
+  };
+
+  // Note: requested `settings.ane_prefill` policy is intentionally EXCLUDED
+  // from `plan_id` so switching policies that resolve to the identical
+  // effective targets and layout (e.g. Auto -> Disabled on Metal) reuses the
+  // exact immutable plan without triggering reload.
+  std::vector<JsonValue::Member> members = {
+      {"format_version", JsonValue::make_unsigned(plan.format_version)},
+      {"graph_id", JsonValue::make_string(plan.graph_id)},
+      {"artifact_id", JsonValue::make_string(plan.artifact_id.hex)},
+      {"family", JsonValue::make_string(model.family)},
+      {"architecture", JsonValue::make_string(model.architecture)},
+      {"entry_point", JsonValue::make_unsigned(static_cast<std::uint64_t>(
+                          plan.selection.entry_point))},
+      {"extra_components", JsonValue::make_array(std::move(extra_components))},
+      {"implementation_id", JsonValue::make_string(plan.implementation_id)},
+      {"implementation_version",
+       JsonValue::make_unsigned(plan.implementation_version)},
+      {"backend_compatibility_key",
+       JsonValue::make_string(plan.backend_compatibility_key)},
+      {"device_registry_id", JsonValue::make_unsigned(plan.device_registry_id)},
+      {"device_page_size", JsonValue::make_unsigned(plan.device_page_size)},
+      {"device_max_buffer_length",
+       JsonValue::make_unsigned(plan.device_max_buffer_length)},
+      {"os_build", JsonValue::make_string(plan.os_build)},
+      {"diagnostic_mode", JsonValue::make_bool(plan.diagnostic_mode)},
+      {"selected_fresh_target",
+       JsonValue::make_unsigned(static_cast<std::uint64_t>(
+           plan.prefill_preview.selected_fresh_target))},
+      {"selected_resumed_target",
+       JsonValue::make_unsigned(static_cast<std::uint64_t>(
+           plan.prefill_preview.selected_resumed_target))},
+      {"ane_fresh_eligible",
+       JsonValue::make_bool(plan.prefill_preview.ane_fresh_eligible)},
+      {"ane_resumed_eligible",
+       JsonValue::make_bool(plan.prefill_preview.ane_resumed_eligible)},
+      {"cache_budget_bytes",
+       JsonValue::make_unsigned(plan.settings.cache_budget_bytes)},
+      {"worker_limit", JsonValue::make_unsigned(plan.settings.worker_limit)},
+      {"effective_max_sequences",
+       JsonValue::make_unsigned(plan.effective_max_sequences)},
+      {"max_context_tokens",
+       JsonValue::make_unsigned(plan.settings.max_context_tokens)},
+      {"max_batch_tokens",
+       JsonValue::make_unsigned(plan.settings.max_batch_tokens)},
+      {"max_output_tokens",
+       JsonValue::make_unsigned(plan.host_storage_spec.max_output_tokens)},
+      {"max_output_text_bytes",
+       JsonValue::make_unsigned(plan.host_storage_spec.max_output_text_bytes)},
+      {"max_output_queue_bytes",
+       JsonValue::make_unsigned(plan.host_storage_spec.max_output_queue_bytes)},
+      {"max_in_flight_requests",
+       JsonValue::make_unsigned(plan.host_storage_spec.max_in_flight_requests)},
+      {"scratch_pool_size",
+       JsonValue::make_unsigned(plan.host_storage_spec.scratch_pool_size)},
+      {"max_cache_entries",
+       JsonValue::make_unsigned(plan.host_storage_spec.max_cache_entries)},
+      {"max_state_owners",
+       JsonValue::make_unsigned(plan.host_storage_spec.max_state_owners)},
+      {"max_checkpoints_per_owner",
+       JsonValue::make_unsigned(
+           plan.host_storage_spec.max_checkpoints_per_owner)},
+      {"max_stop_strings",
+       JsonValue::make_unsigned(plan.host_storage_spec.max_stop_strings)},
+      {"max_stop_string_bytes",
+       JsonValue::make_unsigned(plan.host_storage_spec.max_stop_string_bytes)},
+      {"max_stop_tokens",
+       JsonValue::make_unsigned(plan.host_storage_spec.max_stop_tokens)},
+      {"reserved_sessions",
+       JsonValue::make_unsigned(plan.settings.reserved_sessions)},
+      {"session_max_history_messages",
+       JsonValue::make_unsigned(
+           plan.session_storage_spec.max_history_messages)},
+      {"session_max_history_text_bytes",
+       JsonValue::make_unsigned(
+           plan.session_storage_spec.max_history_text_bytes)},
+      {"session_tool_count",
+       JsonValue::make_unsigned(plan.session_storage_spec.tool_count)},
+      {"session_retained_tool_text_bytes",
+       JsonValue::make_unsigned(
+           plan.session_storage_spec.retained_tool_text_bytes)},
+      {"session_shared_prefix_scope_bytes",
+       JsonValue::make_unsigned(
+           plan.session_storage_spec.shared_prefix_scope_bytes)},
+      {"tokenizer_resident_bytes",
+       JsonValue::make_unsigned(
+           plan.host_storage_spec.tokenizer_resources.resident_mapped_bytes)},
+      {"tokenizer_binding_bytes",
+       JsonValue::make_unsigned(
+           plan.host_storage_spec.tokenizer_resources.runtime_binding_bytes)},
+      {"tokenizer_encode_scratch_bytes",
+       JsonValue::make_unsigned(plan.host_storage_spec.tokenizer_resources
+                                    .scratch_bytes_per_encode)},
+      {"tokenizer_decode_state_bytes",
+       JsonValue::make_unsigned(plan.host_storage_spec.tokenizer_resources
+                                    .decoder_bytes_per_stream)},
+      {"prefill_decode_overlap",
+       JsonValue::make_bool(plan.scratch_layout.prefill_decode_overlap)},
+      {"prediction_slots",
+       JsonValue::make_unsigned(plan.scratch_layout.prediction_slots)},
+      {"output_slots",
+       JsonValue::make_unsigned(plan.scratch_layout.output_slots)},
+      {"state_slots",
+       JsonValue::make_unsigned(plan.scratch_layout.state_slots)},
+      {"staging_slots",
+       JsonValue::make_unsigned(plan.scratch_layout.staging_slots)},
+      {"prefill_schedule", summarize_schedule(plan.prefill_schedule.get())},
+      {"resumed_prefill_schedule",
+       summarize_schedule(plan.resumed_prefill_schedule.get())},
+      {"fallback_prefill_schedule",
+       summarize_schedule(plan.fallback_prefill_schedule.get())},
+      {"decode_schedule", summarize_schedule(plan.decode_schedule.get())},
+      {"mapped_spans", JsonValue::make_array(std::move(span_summary))},
+      {"transforms", JsonValue::make_array(std::move(transform_keys))},
+      {"state_ranges", JsonValue::make_array(std::move(state_summary))},
+      {"scratch_arenas",
+       JsonValue::make_array(std::move(scratch_arenas_summary))},
+      {"scratch_placements",
+       JsonValue::make_array(std::move(scratch_placements_summary))},
+  };
+  if (plan.ane_capability.has_value() &&
+      (plan.prefill_preview.selected_fresh_target == ExecutionTarget::kAne ||
+       plan.prefill_preview.selected_resumed_target == ExecutionTarget::kAne)) {
+    const AnePrefillCapability& c = *plan.ane_capability;
+    members.emplace_back(
+        "ane_effective_cap",
+        JsonValue::make_object({
+            {"max_chunk_tokens", JsonValue::make_unsigned(c.max_chunk_tokens)},
+            {"direct_shared", JsonValue::make_bool(c.direct_shared_backing)},
+            {"shares_weights",
+             JsonValue::make_bool(c.shares_resident_weights_with_metal)},
+            {"ane_weight_bytes", JsonValue::make_unsigned(c.ane_weight_bytes)},
+            {"ane_prep_peak",
+             JsonValue::make_unsigned(c.ane_preparation_peak_bytes)},
+            {"supports_overlap",
+             JsonValue::make_bool(c.supports_overlap_with_decode)},
+        }));
+  }
+  const std::string canonical =
+      internal::write_json(JsonValue::make_object(std::move(members)));
+  return internal::to_hex(internal::sha256(internal::as_bytes(canonical)));
+}
+
+CompiledCandidatePlan compile_candidate_plan(
+    const models::ResolvedModel& model, const DeviceCapabilities& device,
+    const ExecutionRegistry& registry, const WorkloadSettings& settings,
+    const std::optional<tokenizer::TokenizerResourceRequirements>&
+        tokenizer_resources,
+    const LogicalGraph& graph,
+    const ExecutionPlan* active_plan_for_reload_check) {
+  CompiledCandidatePlan out;
+  if (auto setting_reasons = validate_settings(model, settings);
+      !setting_reasons.empty()) {
+    out.outcome = CompiledCandidatePlan::Outcome::kIneligible;
+    out.reasons = std::move(setting_reasons);
+    return out;
+  }
+  if (registry.implementations().empty()) {
+    out.outcome = CompiledCandidatePlan::Outcome::kIncomplete;
+    out.reasons.push_back(
+        {ErrorCode::kIncompleteAssessment,
+         "no execution implementation is registered for family " +
+             model.family +
+             "; Metal kernels do not exist yet, so memory requirements cannot "
+             "be determined"});
+    return out;
+  }
+
+  bool saw_incomplete = false;
+  for (const auto& implementation : registry.implementations()) {
+    const std::string label = std::string(implementation->id()) + " v" +
+                              std::to_string(implementation->version());
+    bool impl_incomplete = false;
+    auto built = build_plan_for_implementation(
+        *implementation, model, device, settings, tokenizer_resources, graph,
+        active_plan_for_reload_check, &impl_incomplete);
+    if (!built) {
+      if (impl_incomplete ||
+          built.error().code == ErrorCode::kIncompleteAssessment) {
+        saw_incomplete = true;
+      }
+      out.reasons.push_back(
+          {built.error().code, label + ": " + built.error().detail});
+      continue;
+    }
+    if (!built->prefill_preview().policy_accepted) {
+      out.preview = built->prefill_preview();
+      out.plan = std::move(*built);
+      out.reasons.push_back({ErrorCode::kUnsupported,
+                             label + ": " +
+                                 (out.preview->reasons.empty()
+                                      ? "ANE prefill policy 'enabled' rejected"
+                                      : out.preview->reasons.back())});
+      continue;
+    }
+    out.outcome = CompiledCandidatePlan::Outcome::kValid;
+    out.preview = built->prefill_preview();
+    out.plan = std::move(*built);
+    out.implementation = implementation;
+    out.reasons.clear();
+    return out;
+  }
+
+  out.outcome = saw_incomplete ? CompiledCandidatePlan::Outcome::kIncomplete
+                               : CompiledCandidatePlan::Outcome::kIneligible;
+  return out;
+}
+
+}  // namespace planning_internal
+
+// --- ExecutionPlan immutable handle ----------------------------------------
+
+ExecutionPlan::ExecutionPlan(std::shared_ptr<const Data> data)
+    : data_(std::move(data)) {}
+
+std::uint32_t ExecutionPlan::format_version() const {
+  return data_->format_version;
+}
+std::string_view ExecutionPlan::plan_id() const { return data_->plan_id; }
+std::string_view ExecutionPlan::graph_id() const { return data_->graph_id; }
+const models::ArtifactId& ExecutionPlan::artifact_id() const {
+  return data_->artifact_id;
+}
+const models::ModelSelection& ExecutionPlan::selection() const {
+  return data_->selection;
+}
+std::string_view ExecutionPlan::implementation_id() const {
+  return data_->implementation_id;
+}
+std::uint32_t ExecutionPlan::implementation_version() const {
+  return data_->implementation_version;
+}
+std::string_view ExecutionPlan::backend_compatibility_key() const {
+  return data_->backend_compatibility_key;
+}
+std::uint64_t ExecutionPlan::device_registry_id() const {
+  return data_->device_registry_id;
+}
+std::uint64_t ExecutionPlan::device_page_size() const {
+  return data_->device_page_size;
+}
+std::uint64_t ExecutionPlan::device_max_buffer_length() const {
+  return data_->device_max_buffer_length;
+}
+std::string_view ExecutionPlan::os_build() const { return data_->os_build; }
+bool ExecutionPlan::diagnostic_mode() const { return data_->diagnostic_mode; }
+const WorkloadSettings& ExecutionPlan::settings() const {
+  return data_->settings;
+}
+AnePrefillPolicy ExecutionPlan::requested_ane_prefill_policy() const {
+  return data_->requested_ane_prefill_policy;
+}
+std::uint32_t ExecutionPlan::effective_max_sequences() const {
+  return data_->effective_max_sequences;
+}
+const PrefillPlacementPreview& ExecutionPlan::prefill_preview() const {
+  return data_->prefill_preview;
+}
+const std::optional<AnePrefillCapability>& ExecutionPlan::ane_capability()
+    const {
+  return data_->ane_capability;
+}
+const MappedWeightPlan& ExecutionPlan::mapped_source_weights() const {
+  return data_->mapped_source_weights;
+}
+const std::vector<TransformAssetBinding>& ExecutionPlan::transform_assets()
+    const {
+  return data_->transform_assets;
+}
+const std::vector<std::string>& ExecutionPlan::program_assets() const {
+  return data_->program_assets;
+}
+const ExecutionRequirements& ExecutionPlan::requirements() const {
+  return data_->requirements;
+}
+const std::vector<StateOwnerRange>& ExecutionPlan::state_owner_ranges() const {
+  return data_->state_owner_ranges;
+}
+const PhaseSchedule& ExecutionPlan::prefill_schedule() const {
+  return *data_->prefill_schedule;
+}
+const PhaseSchedule& ExecutionPlan::resumed_prefill_schedule() const {
+  return *data_->resumed_prefill_schedule;
+}
+const PhaseSchedule* ExecutionPlan::fallback_prefill_schedule() const {
+  return data_->fallback_prefill_schedule.get();
+}
+const PhaseSchedule& ExecutionPlan::select_prefill_schedule(
+    std::uint64_t prefix_position, bool use_metal_fallback) const {
+  if (use_metal_fallback && data_->fallback_prefill_schedule != nullptr) {
+    return *data_->fallback_prefill_schedule;
+  }
+  return prefix_position == 0 ? *data_->prefill_schedule
+                              : *data_->resumed_prefill_schedule;
+}
+const PhaseSchedule& ExecutionPlan::decode_schedule() const {
+  return *data_->decode_schedule;
+}
+const ScratchLayoutPlan& ExecutionPlan::scratch_layout() const {
+  return data_->scratch_layout;
+}
+const std::optional<tokenizer::TokenizerResourceRequirements>&
+ExecutionPlan::tokenizer_resources() const {
+  return data_->tokenizer_resources;
+}
+const inference::HostStorageSpec& ExecutionPlan::host_storage_spec() const {
+  return data_->host_storage_spec;
+}
+const inference::HostStorageRequirements&
+ExecutionPlan::host_storage_requirements() const {
+  return data_->host_storage_requirements;
+}
+const inference::SessionStorageSpec& ExecutionPlan::session_storage_spec()
+    const {
+  return data_->session_storage_spec;
+}
+const inference::SessionStorageRequirements&
+ExecutionPlan::session_storage_requirements() const {
+  return data_->session_storage_requirements;
+}
+const MemoryEstimate& ExecutionPlan::estimate() const {
+  return data_->estimate;
+}
+
+bool operator==(const ExecutionPlan& lhs, const ExecutionPlan& rhs) {
+  if (lhs.data_ == rhs.data_) {
+    return true;
+  }
+  return lhs.plan_id() == rhs.plan_id() &&
+         lhs.requested_ane_prefill_policy() ==
+             rhs.requested_ane_prefill_policy() &&
+         lhs.program_assets() == rhs.program_assets();
+}
+
+// --- Prefill handoff contract ----------------------------------------------
+
+Result<PrefillHandoffContract> plan_prefill_handoff(
+    const ExecutionPlan& plan, std::uint64_t prefix_position,
+    std::uint64_t suffix_tokens) {
+  constexpr Stage kStage = Stage::kPlanning;
+  if (suffix_tokens == 0) {
+    return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                          "prefill suffix_tokens must be positive");
+  }
+  const auto end_pos = checked_add(prefix_position, suffix_tokens);
+  if (!end_pos || *end_pos > plan.settings().max_context_tokens) {
+    return internal::fail(
+        kStage, ErrorCode::kInvalidArgument,
+        "prefill prefix_position + suffix_tokens exceeds max_context_tokens");
+  }
+
+  const bool is_resumed = prefix_position > 0;
+  const ExecutionTarget target =
+      is_resumed ? plan.prefill_preview().selected_resumed_target
+                 : plan.prefill_preview().selected_fresh_target;
+
+  std::uint32_t chunk_tokens =
+      std::max<std::uint32_t>(1, plan.settings().max_batch_tokens);
+  bool direct_shared = false;
+  bool masks_padding = true;
+  bool independent_decode = plan.scratch_layout().prefill_decode_overlap;
+  if (target == ExecutionTarget::kAne && plan.ane_capability().has_value()) {
+    chunk_tokens =
+        std::max<std::uint32_t>(1, plan.ane_capability()->max_chunk_tokens);
+    direct_shared = plan.ane_capability()->direct_shared_backing;
+    masks_padding = plan.ane_capability()->masks_last_chunk_padding;
+    independent_decode = plan.ane_capability()->supports_overlap_with_decode &&
+                         plan.scratch_layout().prefill_decode_overlap;
+  }
+
+  const std::uint64_t chunks = (suffix_tokens - 1) / chunk_tokens + 1;
+  const std::uint32_t rem = static_cast<std::uint32_t>(
+      suffix_tokens % static_cast<std::uint64_t>(chunk_tokens));
+  const std::uint32_t last_valid = (rem == 0) ? chunk_tokens : rem;
+  const std::uint32_t last_pad =
+      (target == ExecutionTarget::kAne) ? (chunk_tokens - last_valid) : 0U;
+
+  return PrefillHandoffContract{
+      .prefix_position = prefix_position,
+      .suffix_tokens = suffix_tokens,
+      .chunk_tokens = chunk_tokens,
+      .chunk_count = static_cast<std::uint32_t>(chunks),
+      .last_chunk_valid_tokens = last_valid,
+      .last_chunk_padding_tokens = last_pad,
+      .state_position_after = *end_pos,
+      .final_normalized_row_position = *end_pos - 1,
+      .prefill_target = target,
+      .projection_and_decode_target = ExecutionTarget::kMetal,
+      .imports_retained_prefix =
+          is_resumed && (target == ExecutionTarget::kAne),
+      .direct_shared_backing = direct_shared,
+      .masks_last_chunk_padding = masks_padding,
+      .independent_decode_runnable_during_handoff = independent_decode,
+  };
+}
+
 // --- MemoryEstimate --------------------------------------------------------
 
-// Estimates are built with checked arithmetic (see assess), so these sums
-// cannot overflow for an estimate the planner produced.
 std::uint64_t MemoryEstimate::steady_bytes() const {
   return source_weight_bytes + derived_weight_bytes + state_bytes +
-         scratch_bytes + host_overhead_bytes;
+         scratch_bytes + ane_weight_bytes + ane_scratch_bytes +
+         host_overhead_bytes;
 }
 
 std::uint64_t MemoryEstimate::peak_bytes() const {
@@ -694,11 +2116,17 @@ const models::ModelSelection& LoadPlan::selection() const {
   return data_->selection;
 }
 const WorkloadSettings& LoadPlan::settings() const { return data_->settings; }
+std::string_view LoadPlan::execution_plan_id() const {
+  return data_->execution_plan_id;
+}
 std::string_view LoadPlan::implementation_id() const {
   return data_->implementation_id;
 }
 std::uint32_t LoadPlan::implementation_version() const {
   return data_->implementation_version;
+}
+std::string_view LoadPlan::backend_compatibility_key() const {
+  return data_->backend_compatibility_key;
 }
 std::uint64_t LoadPlan::device_registry_id() const {
   return data_->device_registry_id;
@@ -706,29 +2134,87 @@ std::uint64_t LoadPlan::device_registry_id() const {
 const ExecutionRequirements& LoadPlan::requirements() const {
   return data_->requirements;
 }
+const std::vector<StateOwnerRange>& LoadPlan::state_owner_ranges() const {
+  return data_->state_owner_ranges;
+}
+const PhaseSchedule& LoadPlan::prefill_schedule() const {
+  return *data_->prefill_schedule;
+}
+const PhaseSchedule& LoadPlan::resumed_prefill_schedule() const {
+  return *data_->resumed_prefill_schedule;
+}
+const PhaseSchedule* LoadPlan::fallback_prefill_schedule() const {
+  return data_->fallback_prefill_schedule.get();
+}
+const PhaseSchedule& LoadPlan::select_prefill_schedule(
+    std::uint64_t prefix_position, bool use_metal_fallback) const {
+  if (use_metal_fallback && data_->fallback_prefill_schedule != nullptr) {
+    return *data_->fallback_prefill_schedule;
+  }
+  return prefix_position == 0 ? *data_->prefill_schedule
+                              : *data_->resumed_prefill_schedule;
+}
+const PhaseSchedule& LoadPlan::decode_schedule() const {
+  return *data_->decode_schedule;
+}
+const MappedWeightPlan& LoadPlan::mapped_source_weights() const {
+  return data_->mapped_source_weights;
+}
+const ScratchLayoutPlan& LoadPlan::scratch_layout() const {
+  return data_->scratch_layout;
+}
+const std::vector<TransformAssetBinding>& LoadPlan::transform_assets() const {
+  return data_->transform_assets;
+}
+const std::vector<std::string>& LoadPlan::program_assets() const {
+  return data_->program_assets;
+}
+const PrefillPlacementPreview& LoadPlan::prefill_preview() const {
+  return data_->prefill_preview;
+}
 const MemoryEstimate& LoadPlan::estimate() const { return data_->estimate; }
 const std::optional<tokenizer::TokenizerResourceRequirements>&
 LoadPlan::tokenizer_resources() const {
   return data_->tokenizer_resources;
+}
+const inference::HostStorageSpec& LoadPlan::host_storage_spec() const {
+  return data_->host_storage_spec;
+}
+const inference::HostStorageRequirements& LoadPlan::host_storage_requirements()
+    const {
+  return data_->host_storage_requirements;
+}
+const inference::SessionStorageSpec& LoadPlan::session_storage_spec() const {
+  return data_->session_storage_spec;
+}
+const inference::SessionStorageRequirements&
+LoadPlan::session_storage_requirements() const {
+  return data_->session_storage_requirements;
 }
 std::uint32_t LoadPlan::max_sequences() const { return data_->max_sequences; }
 std::uint64_t LoadPlan::max_context_tokens() const {
   return data_->max_context_tokens;
 }
 
-// --- Reservations ----------------------------------------------------------
+// --- Reservations (Dual-Budget: Unified + Metal Working Set) ---------------
 
 struct Reservation::LedgerState {
-  explicit LedgerState(std::uint64_t total) : capacity(total) {}
-  const std::uint64_t capacity;
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+  LedgerState(std::uint64_t unified_cap, std::uint64_t metal_cap)
+      : unified_capacity(unified_cap), metal_working_set_capacity(metal_cap) {}
+  const std::uint64_t unified_capacity;
+  const std::uint64_t metal_working_set_capacity;
   mutable std::mutex mutex;
-  std::uint64_t reserved = 0;  // Guarded by mutex.
+  std::uint64_t unified_reserved = 0;            // Guarded by mutex.
+  std::uint64_t metal_working_set_reserved = 0;  // Guarded by mutex.
 };
 
 Reservation::Reservation(std::shared_ptr<LedgerState> ledger, Charge charge)
     : ledger_(std::move(ledger)),
       steady_bytes_(charge.steady),
       held_bytes_(charge.peak),
+      metal_steady_bytes_(charge.metal_steady),
+      metal_held_bytes_(charge.metal_peak),
       plan_(std::move(charge.plan)),
       phase_(Phase::kPreparing) {}
 
@@ -736,6 +2222,8 @@ Reservation::Reservation(Reservation&& other) noexcept
     : ledger_(std::move(other.ledger_)),
       steady_bytes_(std::exchange(other.steady_bytes_, 0)),
       held_bytes_(std::exchange(other.held_bytes_, 0)),
+      metal_steady_bytes_(std::exchange(other.metal_steady_bytes_, 0)),
+      metal_held_bytes_(std::exchange(other.metal_held_bytes_, 0)),
       plan_(std::move(other.plan_)),
       phase_(std::exchange(other.phase_, Phase::kEmpty)) {}
 
@@ -745,6 +2233,8 @@ Reservation& Reservation::operator=(Reservation&& other) noexcept {
     ledger_ = std::move(other.ledger_);
     steady_bytes_ = std::exchange(other.steady_bytes_, 0);
     held_bytes_ = std::exchange(other.held_bytes_, 0);
+    metal_steady_bytes_ = std::exchange(other.metal_steady_bytes_, 0);
+    metal_held_bytes_ = std::exchange(other.metal_held_bytes_, 0);
     plan_ = std::move(other.plan_);
     phase_ = std::exchange(other.phase_, Phase::kEmpty);
   }
@@ -759,57 +2249,128 @@ void Reservation::complete_preparation() noexcept {
   if (phase_ != Phase::kPreparing || ledger_ == nullptr) {
     return;
   }
-  const std::uint64_t release = held_bytes_ - steady_bytes_;
-  if (release > 0) {
+  const std::uint64_t unified_release = held_bytes_ - steady_bytes_;
+  const std::uint64_t metal_release = metal_held_bytes_ - metal_steady_bytes_;
+  if (unified_release > 0 || metal_release > 0) {
     const std::scoped_lock lock(ledger_->mutex);
-    ledger_->reserved -= release;
+    ledger_->unified_reserved -= unified_release;
+    ledger_->metal_working_set_reserved -= metal_release;
   }
   held_bytes_ = steady_bytes_;
+  metal_held_bytes_ = metal_steady_bytes_;
   phase_ = Phase::kSteady;
+}
+
+bool Reservation::try_charge_additional_unified(std::uint64_t bytes) noexcept {
+  if (bytes == 0) {
+    return true;
+  }
+  if (ledger_ == nullptr || phase_ == Phase::kEmpty) {
+    return false;
+  }
+  const std::scoped_lock lock(ledger_->mutex);
+  const std::uint64_t remaining =
+      ledger_->unified_capacity - ledger_->unified_reserved;
+  if (bytes > remaining) {
+    return false;
+  }
+  ledger_->unified_reserved += bytes;
+  held_bytes_ += bytes;
+  return true;
+}
+
+void Reservation::release_additional_unified(std::uint64_t bytes) noexcept {
+  if (bytes == 0 || ledger_ == nullptr || phase_ == Phase::kEmpty) {
+    return;
+  }
+  const std::scoped_lock lock(ledger_->mutex);
+  const std::uint64_t extra_held =
+      held_bytes_ >= steady_bytes_ ? (held_bytes_ - steady_bytes_) : 0;
+  const std::uint64_t release = std::min<std::uint64_t>(bytes, extra_held);
+  ledger_->unified_reserved -= release;
+  held_bytes_ -= release;
 }
 
 Reservation::~Reservation() {
   if (ledger_ != nullptr) {
     const std::scoped_lock lock(ledger_->mutex);
-    ledger_->reserved -= held_bytes_;
+    ledger_->unified_reserved -= held_bytes_;
+    ledger_->metal_working_set_reserved -= metal_held_bytes_;
   }
 }
 
 ReservationLedger::ReservationLedger(std::uint64_t capacity)
-    : state_(std::make_shared<Reservation::LedgerState>(capacity)) {}
+    : ReservationLedger(capacity, capacity) {}
 
-std::uint64_t ReservationLedger::capacity() const { return state_->capacity; }
+ReservationLedger::ReservationLedger(std::uint64_t unified_capacity,
+                                     std::uint64_t metal_working_set_capacity)
+    : state_(std::make_shared<Reservation::LedgerState>(
+          unified_capacity, metal_working_set_capacity)) {}
 
-std::uint64_t ReservationLedger::reserved() const {
+std::uint64_t ReservationLedger::capacity() const {
+  return state_->unified_capacity;
+}
+
+std::uint64_t ReservationLedger::reserved() const { return unified_reserved(); }
+
+std::uint64_t ReservationLedger::unified_capacity() const {
+  return state_->unified_capacity;
+}
+
+std::uint64_t ReservationLedger::unified_reserved() const {
   const std::scoped_lock lock(state_->mutex);
-  return state_->reserved;
+  return state_->unified_reserved;
+}
+
+std::uint64_t ReservationLedger::metal_working_set_capacity() const {
+  return state_->metal_working_set_capacity;
+}
+
+std::uint64_t ReservationLedger::metal_working_set_reserved() const {
+  const std::scoped_lock lock(state_->mutex);
+  return state_->metal_working_set_reserved;
 }
 
 Result<Reservation> ReservationLedger::reserve(const LoadPlan& plan) const {
-  const auto steady = checked_steady(plan.estimate());
+  const MemoryEstimate& est = plan.estimate();
+  const auto steady = checked_steady(est);
   const auto peak =
-      steady ? checked_add(*steady, plan.estimate().preparation_peak_bytes)
-             : std::nullopt;
-  if (!peak) {
+      steady ? checked_add(*steady, est.preparation_peak_bytes) : std::nullopt;
+  if (!peak || est.metal_steady_bytes > est.metal_peak_bytes) {
     return internal::fail(Stage::kPlanning, ErrorCode::kLimitExceeded,
-                          "plan memory estimate overflows");
+                          "plan memory estimate overflows or is inconsistent");
   }
   const std::scoped_lock lock(state_->mutex);
-  const std::uint64_t remaining = state_->capacity - state_->reserved;
-  if (*peak > remaining) {
+  const std::uint64_t unified_remaining =
+      state_->unified_capacity - state_->unified_reserved;
+  if (*peak > unified_remaining) {
+    return internal::fail(
+        Stage::kPlanning, ErrorCode::kResourceExhausted,
+        "plan needs " + std::to_string(*peak) + " unified bytes at peak but " +
+            std::to_string(unified_remaining) + " remain unreserved",
+        {}, Retryability::kTransient);
+  }
+  const std::uint64_t metal_remaining =
+      state_->metal_working_set_capacity - state_->metal_working_set_reserved;
+  if (est.metal_peak_bytes > metal_remaining) {
     return internal::fail(Stage::kPlanning, ErrorCode::kResourceExhausted,
-                          "plan needs " + std::to_string(*peak) +
-                              " bytes at peak but " +
-                              std::to_string(remaining) + " remain unreserved",
+                          "plan needs " + std::to_string(est.metal_peak_bytes) +
+                              " Metal working set bytes at peak but " +
+                              std::to_string(metal_remaining) +
+                              " remain unreserved",
                           {}, Retryability::kTransient);
   }
-  state_->reserved += *peak;
+  state_->unified_reserved += *peak;
+  state_->metal_working_set_reserved += est.metal_peak_bytes;
   return Reservation(state_,
-                     Reservation::Charge{
-                         .steady = *steady, .peak = *peak, .plan = plan.data_});
+                     Reservation::Charge{.steady = *steady,
+                                         .peak = *peak,
+                                         .metal_steady = est.metal_steady_bytes,
+                                         .metal_peak = est.metal_peak_bytes,
+                                         .plan = plan.data_});
 }
 
-// --- assess ----------------------------------------------------------------
+// --- assess (ad-hoc & from persisted ExecutionPlan) ------------------------
 
 Assessment assess(const models::ResolvedModel& model,
                   const DeviceCapabilities& device,
@@ -829,24 +2390,314 @@ Assessment assess(const models::ResolvedModel& model,
                         "; Metal kernels do not exist yet, so memory "
                         "requirements cannot be determined"}});
   }
+
+  auto compiled_graph = compile_logical_graph(model);
+  if (!compiled_graph) {
+    return reject(Assessment::Status::kIneligible,
+                  {{compiled_graph.error().code,
+                    std::string(compiled_graph.error().detail.view())}});
+  }
+
   std::vector<AssessmentReason> reasons;
   std::optional<MemoryEstimate> estimate;
+  std::optional<PrefillPlacementPreview> preview;
+  bool saw_incomplete = false;
+
   for (const auto& implementation : registry.implementations()) {
-    Candidate candidate = evaluate(*implementation, model, device, settings,
-                                   ledger, tokenizer_resources);
-    if (candidate.data != nullptr) {
-      return Assessment{.status = Assessment::Status::kEligible,
-                        .reasons = {},
-                        .estimate = candidate.estimate,
-                        .plan = LoadPlan(std::move(candidate.data))};
+    const std::string label = std::string(implementation->id()) + " v" +
+                              std::to_string(implementation->version());
+    bool impl_incomplete = false;
+    auto built = build_plan_for_implementation(
+        *implementation, model, device, settings, tokenizer_resources,
+        *compiled_graph, nullptr, &impl_incomplete);
+    if (!built) {
+      if (impl_incomplete ||
+          built.error().code == ErrorCode::kIncompleteAssessment) {
+        saw_incomplete = true;
+      }
+      reasons.push_back(
+          {built.error().code, label + ": " + built.error().detail});
+      continue;
     }
+
     if (!estimate) {
-      estimate = candidate.estimate;
+      estimate = built->estimate();
     }
-    reasons.insert(reasons.end(), candidate.reasons.begin(),
-                   candidate.reasons.end());
+    if (!preview) {
+      preview = built->prefill_preview();
+    }
+
+    if (!built->prefill_preview().policy_accepted) {
+      reasons.push_back({ErrorCode::kUnsupported,
+                         label + ": " +
+                             (built->prefill_preview().reasons.empty()
+                                  ? "ANE prefill policy 'enabled' rejected"
+                                  : built->prefill_preview().reasons.back())});
+      continue;
+    }
+
+    auto budget_reasons =
+        check_live_budgets(built->estimate(), device, ledger, label + ": ");
+    if (!budget_reasons.empty()) {
+      reasons.insert(reasons.end(), budget_reasons.begin(),
+                     budget_reasons.end());
+      continue;
+    }
+
+    // Ad-hoc assess() does not come from a persisted plan file; clear plan_id
+    // so callers can distinguish persisted-plan admission from ad-hoc plans.
+    const MemoryEstimate final_est = built->estimate();
+    const PrefillPlacementPreview final_preview = built->prefill_preview();
+    return Assessment{
+        .status = Assessment::Status::kEligible,
+        .reasons = {},
+        .estimate = final_est,
+        .prefill_preview = final_preview,
+        .plan = LoadPlan(make_load_plan_data(*built,
+                                             /*clear_execution_plan_id=*/true)),
+    };
   }
-  return reject(Assessment::Status::kIneligible, std::move(reasons), estimate);
+
+  return reject(saw_incomplete ? Assessment::Status::kIncomplete
+                               : Assessment::Status::kIneligible,
+                std::move(reasons), estimate, std::move(preview));
+}
+
+Assessment assess(const ExecutionPlan& saved_plan,
+                  const models::ResolvedModel& model,
+                  const DeviceCapabilities& device,
+                  const ExecutionRegistry& registry,
+                  const ReservationLedger& ledger) {
+  if (registry.implementations().empty()) {
+    return reject(Assessment::Status::kIncomplete,
+                  {{ErrorCode::kIncompleteAssessment,
+                    "no execution implementation is registered for family " +
+                        model.family +
+                        "; persisted plan cannot be admitted without an "
+                        "installed compatible backend"}});
+  }
+
+  bool has_matching_backend = false;
+  for (const auto& impl : registry.implementations()) {
+    if (impl->id() == saved_plan.implementation_id() &&
+        impl->version() == saved_plan.implementation_version() &&
+        impl->backend_compatibility_key(device) ==
+            saved_plan.backend_compatibility_key()) {
+      has_matching_backend = true;
+      break;
+    }
+  }
+  if (!has_matching_backend) {
+    return reject(
+        Assessment::Status::kIneligible,
+        {{ErrorCode::kInconsistent,
+          "installed execution registry does not provide compatible backend '" +
+              std::string(saved_plan.implementation_id()) + "' v" +
+              std::to_string(saved_plan.implementation_version()) + " (" +
+              std::string(saved_plan.backend_compatibility_key()) + ")"}},
+        saved_plan.estimate(), saved_plan.prefill_preview());
+  }
+
+  std::vector<AssessmentReason> reasons;
+  if (saved_plan.format_version() !=
+      planning_internal::kExecutionPlanFormatVersion) {
+    reasons.push_back(
+        {ErrorCode::kInconsistent,
+         "persisted execution plan format version is stale or unsupported"});
+  }
+  if (saved_plan.plan_id().empty()) {
+    reasons.push_back({ErrorCode::kInvalidArgument,
+                       "persisted execution plan has an empty plan_id"});
+  }
+  if (!(saved_plan.artifact_id() == model.artifact.manifest.id)) {
+    reasons.push_back({ErrorCode::kInconsistent,
+                       "persisted execution plan was built for a different "
+                       "artifact"});
+  }
+  if (!(saved_plan.selection() == model.selection)) {
+    reasons.push_back({ErrorCode::kInconsistent,
+                       "persisted execution plan was built for a different "
+                       "model selection"});
+  }
+  if (saved_plan.device_registry_id() != device.registry_id ||
+      saved_plan.device_page_size() != device.page_size ||
+      saved_plan.device_max_buffer_length() != device.max_buffer_length ||
+      saved_plan.os_build() != device.os_build) {
+    reasons.push_back({ErrorCode::kInconsistent,
+                       "persisted execution plan does not match the installed "
+                       "device capabilities or OS build"});
+  }
+  if (!saved_plan.prefill_preview().policy_accepted) {
+    reasons.push_back({ErrorCode::kUnsupported,
+                       "persisted execution plan has an unaccepted prefill "
+                       "placement policy"});
+  }
+  if (auto setting_reasons = validate_settings(model, saved_plan.settings());
+      !setting_reasons.empty()) {
+    reasons.insert(reasons.end(), setting_reasons.begin(),
+                   setting_reasons.end());
+  }
+  // Verify compiled schedule variants, target consistency, Metal projection/
+  // decode invariants, scratch placement references, and program references.
+  const auto validate_schedule = [&](const PhaseSchedule& sched,
+                                     ExecutionTarget expected_target,
+                                     std::string_view name) {
+    if (sched.steps.empty()) {
+      reasons.push_back(
+          {ErrorCode::kInconsistent, "persisted execution plan has an empty " +
+                                         std::string(name) + " schedule"});
+      return;
+    }
+    if (sched.default_target != expected_target) {
+      reasons.push_back({ErrorCode::kInconsistent,
+                         "persisted " + std::string(name) +
+                             " schedule target disagrees with selected "
+                             "placement"});
+    }
+    for (const std::string& prog : sched.program_assets) {
+      if (std::find(saved_plan.program_assets().begin(),
+                    saved_plan.program_assets().end(),
+                    prog) == saved_plan.program_assets().end()) {
+        reasons.push_back({ErrorCode::kInconsistent,
+                           "persisted " + std::string(name) +
+                               " schedule references unbound program asset " +
+                               prog});
+      }
+    }
+    for (const ScheduledStep& step : sched.steps) {
+      if (step.op_kind == GraphOpKind::kOutputProjection &&
+          step.target != ExecutionTarget::kMetal) {
+        reasons.push_back({ErrorCode::kInconsistent,
+                           "persisted " + std::string(name) +
+                               " schedule places output projection off Metal"});
+      }
+      for (const std::uint32_t bid : step.scratch_buffer_ids) {
+        const auto it = std::find_if(
+            saved_plan.scratch_layout().placements.begin(),
+            saved_plan.scratch_layout().placements.end(),
+            [bid](const ScratchPlacement& p) { return p.buffer_id == bid; });
+        if (it == saved_plan.scratch_layout().placements.end()) {
+          reasons.push_back(
+              {ErrorCode::kInconsistent,
+               "persisted " + std::string(name) +
+                   " schedule references unknown scratch buffer " +
+                   std::to_string(bid)});
+        } else {
+          const auto s_idx = static_cast<std::int32_t>(step.step_index);
+          if (s_idx < it->first_step || s_idx > it->last_step) {
+            reasons.push_back({ErrorCode::kInconsistent,
+                               "persisted " + std::string(name) +
+                                   " schedule binds scratch " +
+                                   std::to_string(bid) + " at step " +
+                                   std::to_string(step.step_index) +
+                                   " outside its declared lifetime [" +
+                                   std::to_string(it->first_step) + ", " +
+                                   std::to_string(it->last_step) + "]"});
+          }
+        }
+      }
+    }
+  };
+  validate_schedule(saved_plan.prefill_schedule(),
+                    saved_plan.prefill_preview().selected_fresh_target,
+                    "fresh prefill");
+  validate_schedule(saved_plan.resumed_prefill_schedule(),
+                    saved_plan.prefill_preview().selected_resumed_target,
+                    "resumed prefill");
+  if (const PhaseSchedule* fb = saved_plan.fallback_prefill_schedule();
+      fb != nullptr) {
+    validate_schedule(*fb, ExecutionTarget::kMetal, "fallback prefill");
+  }
+  validate_schedule(saved_plan.decode_schedule(), ExecutionTarget::kMetal,
+                    "decode");
+  {
+    const ScratchLayoutPlan& layout = saved_plan.scratch_layout();
+    std::set<std::uint32_t> prefill_bound_ids;
+    std::set<std::uint32_t> decode_bound_ids;
+    const auto collect_ids = [](const PhaseSchedule& sched,
+                                std::set<std::uint32_t>& out) {
+      for (const ScheduledStep& step : sched.steps) {
+        out.insert(step.scratch_buffer_ids.begin(),
+                   step.scratch_buffer_ids.end());
+      }
+    };
+    collect_ids(saved_plan.prefill_schedule(), prefill_bound_ids);
+    collect_ids(saved_plan.resumed_prefill_schedule(), prefill_bound_ids);
+    if (const PhaseSchedule* fb = saved_plan.fallback_prefill_schedule();
+        fb != nullptr) {
+      collect_ids(*fb, prefill_bound_ids);
+    }
+    collect_ids(saved_plan.decode_schedule(), decode_bound_ids);
+
+    for (std::size_t i = 0; i < layout.placements.size(); ++i) {
+      const ScratchPlacement& a = layout.placements[i];
+      if (a.first_step > a.last_step) {
+        reasons.push_back(
+            {ErrorCode::kInconsistent,
+             "persisted scratch placement has inverted lifetime interval"});
+      }
+      if (a.arena_id >= layout.arenas.size() ||
+          a.size_bytes > layout.arenas[a.arena_id].size_bytes ||
+          a.offset > layout.arenas[a.arena_id].size_bytes - a.size_bytes) {
+        reasons.push_back(
+            {ErrorCode::kInconsistent,
+             "persisted scratch placement exceeds its arena bounds"});
+      }
+      for (std::size_t j = i + 1; j < layout.placements.size(); ++j) {
+        const ScratchPlacement& b = layout.placements[j];
+        if (a.arena_id != b.arena_id) {
+          continue;
+        }
+        const bool bytes_overlap = a.offset < b.offset + b.size_bytes &&
+                                   b.offset < a.offset + a.size_bytes;
+        if (!bytes_overlap) {
+          continue;
+        }
+        const bool cross_schedule_overlap =
+            layout.prefill_decode_overlap &&
+            ((prefill_bound_ids.contains(a.buffer_id) &&
+              decode_bound_ids.contains(b.buffer_id)) ||
+             (decode_bound_ids.contains(a.buffer_id) &&
+              prefill_bound_ids.contains(b.buffer_id)));
+        if (cross_schedule_overlap ||
+            planning_internal::make_scratch_use_interval(a).conflicts_with(
+                planning_internal::make_scratch_use_interval(b),
+                layout.prefill_decode_overlap)) {
+          reasons.push_back(
+              {ErrorCode::kInconsistent,
+               "persisted scratch layout aliases conflicting buffers " +
+                   std::to_string(a.buffer_id) + " and " +
+                   std::to_string(b.buffer_id)});
+        }
+      }
+    }
+  }
+  if (saved_plan.estimate().state_bytes >
+      saved_plan.settings().cache_budget_bytes) {
+    reasons.push_back({ErrorCode::kInconsistent,
+                       "persisted execution plan state bytes exceed its "
+                       "cache budget"});
+  }
+  if (!reasons.empty()) {
+    return reject(Assessment::Status::kIneligible, std::move(reasons),
+                  saved_plan.estimate(), saved_plan.prefill_preview());
+  }
+
+  const std::string prefix =
+      std::string(saved_plan.implementation_id()) + " v" +
+      std::to_string(saved_plan.implementation_version()) + ": ";
+  auto budget_reasons =
+      check_live_budgets(saved_plan.estimate(), device, ledger, prefix);
+  if (!budget_reasons.empty()) {
+    return reject(Assessment::Status::kIneligible, std::move(budget_reasons),
+                  saved_plan.estimate(), saved_plan.prefill_preview());
+  }
+
+  return Assessment{.status = Assessment::Status::kEligible,
+                    .reasons = {},
+                    .estimate = saved_plan.estimate(),
+                    .prefill_preview = saved_plan.prefill_preview(),
+                    .plan = LoadPlan(make_load_plan_data(saved_plan))};
 }
 
 }  // namespace metallm::runtime

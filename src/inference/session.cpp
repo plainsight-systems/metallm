@@ -195,17 +195,18 @@ std::size_t count_state_owners(const models::ResolvedModel& model) noexcept {
   return count;
 }
 
-std::size_t derive_output_text_bytes(const EngineConfig& cfg,
-                                     std::uint32_t eff_max_output) noexcept {
-  if (cfg.max_output_text_bytes > 0) {
-    return cfg.max_output_text_bytes;
-  }
+struct DefaultOutputTextSizing {
+  std::size_t max_output_queue_bytes = 0;
+  std::uint32_t max_output_tokens = 0;
+};
+
+std::size_t derive_output_text_bytes(DefaultOutputTextSizing sizing) noexcept {
   const std::uint64_t scaled =
-      static_cast<std::uint64_t>(eff_max_output) * 32ULL;
+      static_cast<std::uint64_t>(sizing.max_output_tokens) * 32ULL;
   const std::uint64_t clamped =
       std::min<std::uint64_t>(scaled, 4ULL << 20U);  // 4 MiB ceiling by default
   return static_cast<std::size_t>(
-      std::max<std::uint64_t>(cfg.max_output_queue_bytes, clamped));
+      std::max<std::uint64_t>(sizing.max_output_queue_bytes, clamped));
 }
 
 // Fixed-capacity circular byte ring buffer. Preallocated once per request slot;
@@ -476,18 +477,6 @@ void discard_pending_output() noexcept {
   space_cv.notify_all();
   data_cv.notify_all();
 }
-
-void publish_completion() noexcept {
-  {
-    const std::scoped_lock lock(mutex);
-    if (finished) {
-      return;
-    }
-    finished = true;
-  }
-  space_cv.notify_all();
-  data_cv.notify_all();
-}
 };  // namespace metallm::inference
 
 struct GenerationRequest::Pool {
@@ -567,16 +556,43 @@ struct GenerationRequest::Pool {
     return slot;
   }
 
+  void return_to_free_list(Slot* slot) noexcept {
+    slot->session.reset();
+    slot->base_cache_lease = SequenceCachePool::Lease{};
+    const std::scoped_lock lock(mutex);
+    if (free_count < free_stack.size()) {
+      free_stack[free_count++] = slot->index;
+    }
+    if (in_use > 0) --in_use;
+  }
+
   void release_ref(Slot* slot) noexcept {
     if (slot == nullptr) return;
     if (slot->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-      slot->session.reset();
-      slot->base_cache_lease = SequenceCachePool::Lease{};
-      const std::scoped_lock lock(mutex);
-      if (free_count < free_stack.size()) {
-        free_stack[free_count++] = slot->index;
+      return_to_free_list(slot);
+    }
+  }
+
+  // Publishes terminal completion and drops the execution owner's slot
+  // reference inside one `slot->mutex` critical section. Every caller read of
+  // `slot->finished` (`wait()`, `next_output()`, `done()`, `release()`) locks
+  // `slot->mutex`, so no caller can observe completion until both CV
+  // notifications have run and the execution ref has been released; after
+  // unlocking, the execution path never touches `slot` again.
+  void publish_completion_and_release_ref(Slot* slot) noexcept {
+    if (slot == nullptr) return;
+    bool last_ref = false;
+    {
+      const std::scoped_lock lock(slot->mutex);
+      if (!slot->finished) {
+        slot->finished = true;
       }
-      if (in_use > 0) --in_use;
+      slot->space_cv.notify_all();
+      slot->data_cv.notify_all();
+      last_ref = (slot->refs.fetch_sub(1, std::memory_order_acq_rel) == 1);
+    }
+    if (last_ref) {
+      return_to_free_list(slot);
     }
   }
 };
@@ -584,9 +600,47 @@ struct GenerationRequest::Pool {
 // --- InferenceEngine::State ------------------------------------------------
 
 struct InferenceEngine::State : GenerationRequest::EngineOwner {
+  // Owns a PreparedModel's exclusive engine binding from `try_bind_engine()`
+  // until `InferenceEngine::State` finishes cleanup, rolling back automatically
+  // if engine construction fails or throws. Nested inside
+  // `InferenceEngine::State` so friend access to `PreparedModel::unbind_engine`
+  // stays strictly encapsulated without touching public headers.
+  class EngineBinding {
+   public:
+    EngineBinding() = default;
+    explicit EngineBinding(
+        std::shared_ptr<const runtime::PreparedModel> prepared) noexcept
+        : prepared_(std::move(prepared)) {}
+    EngineBinding(EngineBinding&& other) noexcept
+        : prepared_(std::move(other.prepared_)) {}
+    EngineBinding& operator=(EngineBinding&& other) noexcept {
+      if (this != &other) {
+        reset();
+        prepared_ = std::move(other.prepared_);
+      }
+      return *this;
+    }
+    EngineBinding(const EngineBinding&) = delete;
+    EngineBinding& operator=(const EngineBinding&) = delete;
+
+    ~EngineBinding() { reset(); }
+
+    void reset() noexcept {
+      if (prepared_ != nullptr) {
+        prepared_->unbind_engine();
+        prepared_.reset();
+      }
+    }
+
+   private:
+    std::shared_ptr<const runtime::PreparedModel> prepared_;
+  };
+
   models::ResolvedModel model;
   std::shared_ptr<const tokenizer::PreparedTokenizer> tokenizer;
   std::shared_ptr<const runtime::PreparedModel> prepared_model;
+  // Declared before `workers` so worker threads always join before unbinding.
+  EngineBinding engine_binding;
   SequenceExecutionIdentity execution_identity;
   HostStorageSpec storage_spec;
   HostStorageRequirements storage_requirements;
@@ -596,6 +650,51 @@ struct InferenceEngine::State : GenerationRequest::EngineOwner {
   std::shared_ptr<SequenceCachePool> cache_pool;
   std::shared_ptr<const TurnExecutor> executor;
   std::shared_ptr<GenerationRequest::Pool> request_pool;
+
+  // Logical open session count vs physical session backing ownership against
+  // `prepared_model->plan().settings().reserved_sessions` and pre-reserved
+  // session bytes. Guarded by `session_limit_mutex` (strictly ordered before
+  // `Reservation::LedgerState::mutex`).
+  std::optional<std::uint32_t> reserved_session_limit;
+  std::uint64_t pre_reserved_session_bytes = 0;
+  mutable std::mutex session_limit_mutex;
+  std::size_t open_sessions = 0;
+  std::size_t live_session_backings = 0;
+  std::uint64_t live_session_bytes = 0;
+  std::uint64_t extra_session_charged_bytes = 0;
+
+  void release_open_session_slot() noexcept {
+    const std::scoped_lock lock(session_limit_mutex);
+    if (open_sessions > 0) {
+      --open_sessions;
+    }
+  }
+
+  void release_session_backing(std::uint64_t session_bytes,
+                               bool was_still_open) noexcept {
+    const std::scoped_lock lock(session_limit_mutex);
+    if (was_still_open && open_sessions > 0) {
+      --open_sessions;
+    }
+    if (live_session_backings > 0) {
+      --live_session_backings;
+    }
+    live_session_bytes = (live_session_bytes >= session_bytes)
+                             ? (live_session_bytes - session_bytes)
+                             : 0;
+    const std::uint64_t needed_extra =
+        live_session_bytes > pre_reserved_session_bytes
+            ? (live_session_bytes - pre_reserved_session_bytes)
+            : 0;
+    if (extra_session_charged_bytes > needed_extra) {
+      const std::uint64_t release_delta =
+          extra_session_charged_bytes - needed_extra;
+      extra_session_charged_bytes = needed_extra;
+      if (prepared_model != nullptr) {
+        prepared_model->release_overlapping_host_bytes(release_delta);
+      }
+    }
+  }
 
   // Prestarted persistent worker pool + bounded fixed-capacity submission ring.
   mutable std::mutex queue_mutex;
@@ -617,10 +716,11 @@ struct InferenceEngine::State : GenerationRequest::EngineOwner {
   std::condition_variable ready_cv;
 
   State(EngineConfig cfg, HostStorageSpec spec, HostStorageRequirements reqs,
-        std::size_t max_scratch_bytes)
+        std::size_t max_scratch_bytes, EngineBinding binding)
       : model(std::move(cfg.model)),
         tokenizer(std::move(cfg.tokenizer)),
         prepared_model(std::move(cfg.prepared_model)),
+        engine_binding(std::move(binding)),
         execution_identity(make_execution_identity(model, tokenizer.get(),
                                                    prepared_model.get())),
         storage_spec(spec),
@@ -645,6 +745,19 @@ struct InferenceEngine::State : GenerationRequest::EngineOwner {
         executor(cfg.executor ? std::move(cfg.executor)
                               : unavailable_turn_executor()),
         request_pool(std::make_shared<GenerationRequest::Pool>(spec)),
+        reserved_session_limit(
+            prepared_model
+                ? std::optional<std::uint32_t>(
+                      prepared_model->plan().settings().reserved_sessions)
+                : std::nullopt),
+        pre_reserved_session_bytes(
+            prepared_model
+                ? static_cast<std::uint64_t>(
+                      prepared_model->plan().settings().reserved_sessions) *
+                      prepared_model->plan()
+                          .session_storage_requirements()
+                          .total_session_bytes
+                : 0ULL),
         pending_queue(spec.max_in_flight_requests, nullptr) {
     this->state = this;
     // Ensure externally-provided cache pools also pre-reserve storage at init.
@@ -661,8 +774,22 @@ struct InferenceEngine::State : GenerationRequest::EngineOwner {
       wr.chunk_buf.resize(kDecodeScratchChunkBytes);
     }
     workers.reserve(worker_limit);
-    for (std::uint32_t i = 0; i < worker_limit; ++i) {
-      workers.emplace_back([this, i] { worker_loop(i); });
+    try {
+      for (std::uint32_t i = 0; i < worker_limit; ++i) {
+        workers.emplace_back([this, i] { worker_loop(i); });
+      }
+    } catch (...) {
+      {
+        const std::scoped_lock lock(queue_mutex);
+        shutting_down = true;
+      }
+      queue_cv.notify_all();
+      for (auto& t : workers) {
+        if (t.joinable()) {
+          t.join();
+        }
+      }
+      throw;
     }
     // Wait until all prestarted worker threads have entered their idle loop
     // before returning from InferenceEngine::create().
@@ -721,9 +848,71 @@ struct InferenceEngine::State : GenerationRequest::EngineOwner {
   void worker_loop(std::uint32_t worker_idx);
 };
 
+// Owns one session's provisional/live open slot and physical backing charge
+// against `InferenceEngine::State`. Acquired under `session_limit_mutex`
+// before `Session::State` construction and moved directly into
+// `Session::State`, rolling back only this attempt's claim on any failed exit.
+class SessionBackingClaim {
+ public:
+  SessionBackingClaim() = default;
+  SessionBackingClaim(std::shared_ptr<InferenceEngine::State> engine,
+                      std::uint64_t session_bytes) noexcept
+      : engine_(std::move(engine)),
+        session_bytes_(session_bytes),
+        holds_open_slot_(true) {}
+  SessionBackingClaim(SessionBackingClaim&& other) noexcept
+      : engine_(std::move(other.engine_)),
+        session_bytes_(other.session_bytes_),
+        holds_open_slot_(other.holds_open_slot_) {
+    other.session_bytes_ = 0;
+    other.holds_open_slot_ = false;
+  }
+  SessionBackingClaim& operator=(SessionBackingClaim&& other) noexcept {
+    if (this != &other) {
+      reset();
+      engine_ = std::move(other.engine_);
+      session_bytes_ = other.session_bytes_;
+      holds_open_slot_ = other.holds_open_slot_;
+      other.session_bytes_ = 0;
+      other.holds_open_slot_ = false;
+    }
+    return *this;
+  }
+  SessionBackingClaim(const SessionBackingClaim&) = delete;
+  SessionBackingClaim& operator=(const SessionBackingClaim&) = delete;
+
+  ~SessionBackingClaim() { reset(); }
+
+  bool release_open_slot_flag() noexcept {
+    const bool had = holds_open_slot_;
+    holds_open_slot_ = false;
+    return had;
+  }
+
+  void reset() noexcept {
+    if (engine_ != nullptr) {
+      const bool still_open = holds_open_slot_;
+      holds_open_slot_ = false;
+      const std::uint64_t bytes = session_bytes_;
+      session_bytes_ = 0;
+      auto eng = std::move(engine_);
+      eng->release_session_backing(bytes, still_open);
+    }
+  }
+
+ private:
+  std::shared_ptr<InferenceEngine::State> engine_;
+  std::uint64_t session_bytes_ = 0;
+  bool holds_open_slot_ = false;
+};
+
 // --- Session::State (flat preallocated append-only history arena) ----------
 
 struct Session::State {
+  // Declared first so session backing/ledger release occurs after all session
+  // arenas are freed and automatically rolls back if any member throws during
+  // construction.
+  SessionBackingClaim backing_claim;
   std::shared_ptr<InferenceEngine::State> engine;
   // Owned copies of session configuration taken once at open_session() (init
   // boundary) into a single flat text arena + tool view table, so steady-state
@@ -767,12 +956,14 @@ struct Session::State {
   std::uint64_t cache_handle_id = 0;
   GenerationRequest::Slot* active_slot = nullptr;
 
-  State(std::shared_ptr<InferenceEngine::State> eng, const SessionOptions& opts,
+  State(std::shared_ptr<InferenceEngine::State> eng, SessionBackingClaim claim,
+        const SessionOptions& opts, std::size_t resolved_max_output_queue_bytes,
         const SessionStorageSpec& spec, SessionStorageRequirements reqs)
-      : engine(std::move(eng)),
+      : backing_claim(std::move(claim)),
+        engine(std::move(eng)),
         config_text_arena(spec.shared_prefix_scope_bytes +
                           spec.retained_tool_text_bytes),
-        max_output_queue_bytes(opts.max_output_queue_bytes),
+        max_output_queue_bytes(resolved_max_output_queue_bytes),
         storage_requirements(reqs),
         max_history_messages(spec.max_history_messages),
         max_history_tool_calls(spec.max_history_messages * 2 + 16),
@@ -811,6 +1002,8 @@ struct Session::State {
     prompt.reserve(cap);
     undo.reserve(cap);
   }
+
+  ~State() = default;
 
   std::optional<std::string_view> append_text_locked(
       std::string_view s) noexcept {
@@ -1382,10 +1575,9 @@ void cancel_slot(InferenceEngine::State& eng, GenerationRequest::Slot* slot) {
     slot->result.turn_committed =
         finalize_session_slot(*slot, eng, /*should_commit=*/false);
     slot->session.reset();
-    slot->publish_completion();
-    // Release the worker's ref since the slot was removed from pending_queue
-    // and will never be dequeued by a worker.
-    eng.request_pool->release_ref(slot);
+    // Atomically publish completion and release the worker's ref since the
+    // slot was removed from pending_queue and will never be dequeued.
+    eng.request_pool->publish_completion_and_release_ref(slot);
   }
 }
 
@@ -1432,6 +1624,11 @@ void InferenceEngine::State::worker_loop(std::uint32_t worker_idx) {
       ++active_workers;
     }
 
+    runtime::PreparedModel::ActiveUse prepared_active_use;
+    if (prepared_model != nullptr) {
+      prepared_active_use = prepared_model->acquire_active_use();
+    }
+
     auto finish_worker_accounting = [&]() {
       // Clear slot->session BEFORE publishing completion while the caller's
       // GenerationRequest still pins InferenceEngine::State, guaranteeing the
@@ -1439,13 +1636,13 @@ void InferenceEngine::State::worker_loop(std::uint32_t worker_idx) {
       // reference.
       slot->base_cache_lease = SequenceCachePool::Lease{};
       slot->session.reset();
+      prepared_active_use.release();
       {
         const std::scoped_lock lock(queue_mutex);
         slot->exec_phase = SlotExecPhase::kDone;
         if (active_workers > 0) --active_workers;
       }
-      slot->publish_completion();
-      request_pool->release_ref(slot);
+      request_pool->publish_completion_and_release_ref(slot);
     };
 
 #ifdef METALLM_DIAGNOSTICS
@@ -1857,9 +2054,14 @@ void Session::close() {
   }
   GenerationRequest::Slot* active = nullptr;
   std::shared_ptr<InferenceEngine::State> eng;
+  bool release_slot = false;
   {
     const std::scoped_lock lock(state_->mutex);
     state_->closed = true;
+    if (state_->backing_claim.release_open_slot_flag()) {
+      release_slot = true;
+      eng = state_->engine;
+    }
     active = state_->active_slot;
     if (active != nullptr) {
       // Pin a temporary ref so `active` cannot be recycled while cancelling
@@ -1872,6 +2074,9 @@ void Session::close() {
   if (active != nullptr && eng) {
     cancel_slot(*eng, active);
     eng->request_pool->release_ref(active);
+  }
+  if (release_slot && eng) {
+    eng->release_open_session_slot();
   }
 }
 
@@ -1974,75 +2179,221 @@ Result<std::shared_ptr<InferenceEngine>> InferenceEngine::create(
     return internal::fail(kStage, ErrorCode::kInvalidArgument,
                           "InferenceEngine requires a non-null tokenizer");
   }
-  if (config.worker_limit == 0) {
+
+  const runtime::LoadPlan* planned_load =
+      config.prepared_model ? &config.prepared_model->plan() : nullptr;
+  const HostStorageSpec* planned_host =
+      planned_load ? &planned_load->host_storage_spec() : nullptr;
+
+  if (planned_load != nullptr) {
+    if (!(planned_load->artifact() == config.model.artifact.manifest.id) ||
+        !(planned_load->selection() == config.model.selection)) {
+      return internal::fail(
+          kStage, ErrorCode::kInvalidArgument,
+          "prepared_model does not match engine model artifact or selection");
+    }
+  }
+
+  const std::uint32_t eff_workers = config.worker_limit.value_or(
+      planned_host != nullptr ? planned_host->worker_limit : 1U);
+  if (eff_workers == 0) {
     return internal::fail(kStage, ErrorCode::kInvalidArgument,
                           "worker_limit must be at least 1");
   }
-  if (config.max_output_queue_bytes == 0) {
+  if (planned_host != nullptr && eff_workers > planned_host->worker_limit) {
+    return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                          "worker_limit exceeds prepared plan reservation");
+  }
+
+  const std::size_t eff_queue_bytes = config.max_output_queue_bytes.value_or(
+      planned_host != nullptr ? planned_host->max_output_queue_bytes
+                              : (64U << 10U));
+  if (eff_queue_bytes == 0) {
     return internal::fail(kStage, ErrorCode::kInvalidArgument,
                           "max_output_queue_bytes must be at least 1");
   }
-  const std::uint64_t eff_context = config.max_context_tokens == 0
-                                        ? config.model.max_context
-                                        : config.max_context_tokens;
+  if (planned_host != nullptr &&
+      eff_queue_bytes > planned_host->max_output_queue_bytes) {
+    return internal::fail(
+        kStage, ErrorCode::kLimitExceeded,
+        "max_output_queue_bytes exceeds prepared plan reservation");
+  }
+
+  const std::uint64_t eff_context =
+      (config.max_context_tokens.has_value() && *config.max_context_tokens != 0)
+          ? *config.max_context_tokens
+          : (planned_host != nullptr ? planned_host->max_context_tokens
+                                     : config.model.max_context);
   if (eff_context == 0 || eff_context > config.model.max_context) {
     return internal::fail(kStage, ErrorCode::kInvalidArgument,
-                          "max_context_tokens must be in 1..model.max_context");
+                          "max_context_tokens must fit model limits");
   }
-  const std::size_t scratch_slots = config.scratch_pool_size == 0
-                                        ? config.worker_limit
-                                        : config.scratch_pool_size;
-  if (scratch_slots > config.worker_limit ||
-      (config.prepared_model &&
-       config.worker_limit > config.prepared_model->plan().max_sequences())) {
+  if (planned_host != nullptr &&
+      eff_context > planned_host->max_context_tokens) {
+    return internal::fail(
+        kStage, ErrorCode::kLimitExceeded,
+        "max_context_tokens exceeds prepared plan reservation");
+  }
+
+  const std::size_t scratch_slots =
+      (config.scratch_pool_size.has_value() && *config.scratch_pool_size != 0)
+          ? *config.scratch_pool_size
+          : (planned_host != nullptr
+                 ? std::min<std::size_t>(planned_host->scratch_pool_size,
+                                         eff_workers)
+                 : static_cast<std::size_t>(eff_workers));
+  if (scratch_slots > eff_workers) {
     return internal::fail(kStage, ErrorCode::kInvalidArgument,
-                          "encode slots must fit the worker limit and workers "
-                          "must fit the prepared plan");
+                          "encode slots must fit the worker limit");
   }
+  if (planned_host != nullptr &&
+      scratch_slots > planned_host->scratch_pool_size) {
+    return internal::fail(
+        kStage, ErrorCode::kLimitExceeded,
+        "scratch_pool_size exceeds prepared plan reservation");
+  }
+
   const std::size_t max_in_flight =
-      config.max_in_flight_requests == 0
-          ? std::max<std::size_t>(
-                static_cast<std::size_t>(config.worker_limit) * 2U, 4U)
-          : config.max_in_flight_requests;
-  if (max_in_flight < config.worker_limit) {
+      (config.max_in_flight_requests.has_value() &&
+       *config.max_in_flight_requests != 0)
+          ? *config.max_in_flight_requests
+          : (planned_host != nullptr
+                 ? planned_host->max_in_flight_requests
+                 : std::max<std::size_t>(
+                       static_cast<std::size_t>(eff_workers) * 2U, 4U));
+  if (max_in_flight < eff_workers) {
     return internal::fail(kStage, ErrorCode::kInvalidArgument,
                           "max_in_flight_requests must be >= worker_limit");
   }
-  const std::uint32_t eff_max_output =
-      static_cast<std::uint32_t>(std::min<std::uint64_t>(
-          config.max_output_tokens == 0 ? 4096ULL : config.max_output_tokens,
-          eff_context));
+  if (planned_host != nullptr &&
+      max_in_flight > planned_host->max_in_flight_requests) {
+    return internal::fail(
+        kStage, ErrorCode::kLimitExceeded,
+        "max_in_flight_requests exceeds prepared plan reservation");
+  }
+
+  const std::uint32_t raw_max_output =
+      (config.max_output_tokens.has_value() && *config.max_output_tokens != 0)
+          ? *config.max_output_tokens
+          : (planned_host != nullptr ? planned_host->max_output_tokens : 4096U);
+  const std::uint32_t eff_max_output = static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(raw_max_output, eff_context));
+  if (planned_host != nullptr &&
+      eff_max_output > planned_host->max_output_tokens) {
+    return internal::fail(
+        kStage, ErrorCode::kLimitExceeded,
+        "max_output_tokens exceeds prepared plan reservation");
+  }
+
   const std::size_t eff_max_text_bytes =
-      derive_output_text_bytes(config, eff_max_output);
-  const std::size_t scratch_budget =
-      config.tokenizer->resources().scratch_bytes_per_encode > 0
-          ? static_cast<std::size_t>(
-                config.tokenizer->resources().scratch_bytes_per_encode)
-          : tokenizer::EncodingScratch::kDefaultMaxScratchBytes;
+      (config.max_output_text_bytes.has_value() &&
+       *config.max_output_text_bytes != 0)
+          ? *config.max_output_text_bytes
+          : (planned_host != nullptr
+                 ? planned_host->max_output_text_bytes
+                 : derive_output_text_bytes(DefaultOutputTextSizing{
+                       .max_output_queue_bytes = eff_queue_bytes,
+                       .max_output_tokens = eff_max_output}));
+  if (planned_host != nullptr &&
+      eff_max_text_bytes > planned_host->max_output_text_bytes) {
+    return internal::fail(
+        kStage, ErrorCode::kLimitExceeded,
+        "max_output_text_bytes exceeds prepared plan reservation");
+  }
+
   const std::size_t cache_cap =
-      config.cache_pool ? config.cache_pool->capacity() : 64U;
+      config.cache_pool
+          ? config.cache_pool->capacity()
+          : config.max_cache_entries.value_or(
+                planned_host != nullptr ? planned_host->max_cache_entries
+                                        : 64U);
+  if (planned_host != nullptr && cache_cap > planned_host->max_cache_entries) {
+    return internal::fail(
+        kStage, ErrorCode::kLimitExceeded,
+        "sequence cache capacity exceeds prepared plan reservation");
+  }
+
+  const std::size_t eff_stop_strings = std::max<std::size_t>(
+      1, config.max_stop_strings.value_or(
+             planned_host != nullptr ? planned_host->max_stop_strings : 16U));
+  const std::size_t eff_stop_string_bytes = std::max<std::size_t>(
+      16, config.max_stop_string_bytes.value_or(
+              planned_host != nullptr ? planned_host->max_stop_string_bytes
+                                      : 256U));
+  const std::size_t eff_stop_tokens = std::max<std::size_t>(
+      config.tokenizer->eos_tokens().size() + 8,
+      config.max_stop_tokens.value_or(
+          planned_host != nullptr ? planned_host->max_stop_tokens : 64U));
+  if (planned_host != nullptr &&
+      (eff_stop_strings > planned_host->max_stop_strings ||
+       eff_stop_string_bytes > planned_host->max_stop_string_bytes ||
+       eff_stop_tokens > planned_host->max_stop_tokens)) {
+    return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                          "stop configuration exceeds prepared plan "
+                          "reservation");
+  }
+
+  const tokenizer::TokenizerResourceRequirements tok_res =
+      config.tokenizer->resources();
+  if (planned_host != nullptr) {
+    const auto& planned_tok = planned_host->tokenizer_resources;
+    if (tok_res.resident_mapped_bytes > planned_tok.resident_mapped_bytes ||
+        tok_res.runtime_binding_bytes > planned_tok.runtime_binding_bytes ||
+        tok_res.scratch_bytes_per_encode >
+            planned_tok.scratch_bytes_per_encode ||
+        tok_res.decoder_bytes_per_stream >
+            planned_tok.decoder_bytes_per_stream) {
+      return internal::fail(
+          kStage, ErrorCode::kLimitExceeded,
+          "tokenizer resource requirements exceed prepared plan reservation");
+    }
+  }
+
+  const std::size_t scratch_budget =
+      tok_res.scratch_bytes_per_encode > 0
+          ? static_cast<std::size_t>(tok_res.scratch_bytes_per_encode)
+          : tokenizer::EncodingScratch::kDefaultMaxScratchBytes;
 
   HostStorageSpec spec{
-      .tokenizer_resources = config.tokenizer->resources(),
-      .worker_limit = config.worker_limit,
+      .tokenizer_resources = tok_res,
+      .worker_limit = eff_workers,
       .scratch_pool_size = scratch_slots,
       .max_in_flight_requests = max_in_flight,
       .max_context_tokens = eff_context,
       .max_output_tokens = eff_max_output,
       .max_output_text_bytes = eff_max_text_bytes,
-      .max_output_queue_bytes = config.max_output_queue_bytes,
+      .max_output_queue_bytes = eff_queue_bytes,
       .max_cache_entries = cache_cap,
       .max_state_owners = count_state_owners(config.model),
-      .max_checkpoints_per_owner = 8,
-      .max_stop_strings = std::max<std::size_t>(1, config.max_stop_strings),
-      .max_stop_string_bytes =
-          std::max<std::size_t>(16, config.max_stop_string_bytes),
-      .max_stop_tokens = std::max<std::size_t>(
-          config.tokenizer->eos_tokens().size() + 8, config.max_stop_tokens)};
+      .max_checkpoints_per_owner = planned_host != nullptr
+                                       ? planned_host->max_checkpoints_per_owner
+                                       : 8U,
+      .max_stop_strings = eff_stop_strings,
+      .max_stop_string_bytes = eff_stop_string_bytes,
+      .max_stop_tokens = eff_stop_tokens};
   const HostStorageRequirements reqs = compute_host_storage_requirements(spec);
+  if (planned_load != nullptr &&
+      reqs.total_host_bytes >
+          planned_load->host_storage_requirements().total_host_bytes) {
+    return internal::fail(
+        kStage, ErrorCode::kLimitExceeded,
+        "bound host storage exceeds prepared plan host reservation");
+  }
 
-  auto st =
-      std::make_shared<State>(std::move(config), spec, reqs, scratch_budget);
+  State::EngineBinding engine_binding;
+  if (config.prepared_model != nullptr) {
+    if (!config.prepared_model->try_bind_engine()) {
+      return internal::fail(
+          kStage, ErrorCode::kBusy,
+          "prepared_model is already bound to an active InferenceEngine; "
+          "share the existing engine or destroy it before rebinding",
+          {}, Retryability::kTransient);
+    }
+    engine_binding = State::EngineBinding(config.prepared_model);
+  }
+
+  auto st = std::make_shared<State>(std::move(config), spec, reqs,
+                                    scratch_budget, std::move(engine_binding));
   return std::make_shared<InferenceEngine>(std::move(st));
 }
 
@@ -2074,18 +2425,27 @@ SessionStorageSpec derive_session_storage_spec(
     tool_text_bytes += t.name.size() + t.description.size() +
                        t.parameters_json.size() + t.raw_json.size();
   }
+  const SessionStorageSpec* planned_sess =
+      engine.prepared_model
+          ? &engine.prepared_model->plan().session_storage_spec()
+          : nullptr;
   const std::size_t max_msgs =
       options.max_history_messages > 0
           ? options.max_history_messages
-          : std::clamp<std::size_t>(
-                static_cast<std::size_t>(engine.max_context_tokens / 4),
-                std::max<std::size_t>(init_msgs + 16, 64), 4096);
-  const std::size_t default_text_bytes = std::max<std::size_t>(
-      init_text_bytes + engine.storage_spec.max_output_text_bytes +
-          (64U << 10U),
-      std::clamp<std::size_t>(
-          static_cast<std::size_t>(engine.max_context_tokens * 8), 64U << 10U,
-          8U << 20U));
+          : (planned_sess != nullptr
+                 ? planned_sess->max_history_messages
+                 : std::clamp<std::size_t>(
+                       static_cast<std::size_t>(engine.max_context_tokens / 4),
+                       std::max<std::size_t>(init_msgs + 16, 64), 4096));
+  const std::size_t default_text_bytes =
+      planned_sess != nullptr
+          ? planned_sess->max_history_text_bytes
+          : std::max<std::size_t>(
+                init_text_bytes + engine.storage_spec.max_output_text_bytes +
+                    (64U << 10U),
+                std::clamp<std::size_t>(
+                    static_cast<std::size_t>(engine.max_context_tokens * 8),
+                    64U << 10U, 8U << 20U));
   const std::size_t max_text_bytes = options.max_history_text_bytes > 0
                                          ? options.max_history_text_bytes
                                          : default_text_bytes;
@@ -2102,12 +2462,13 @@ SessionStorageSpec derive_session_storage_spec(
 
 Result<std::shared_ptr<Session>> InferenceEngine::open_session(
     SessionOptions options) {
-  if (options.max_output_queue_bytes == 0) {
+  const std::size_t eff_queue_bytes = options.max_output_queue_bytes.value_or(
+      state_->storage_spec.max_output_queue_bytes);
+  if (eff_queue_bytes == 0) {
     return internal::fail(kStage, ErrorCode::kInvalidArgument,
                           "output queue must have nonzero capacity");
   }
-  if (options.max_output_queue_bytes >
-      state_->storage_spec.max_output_queue_bytes) {
+  if (eff_queue_bytes > state_->storage_spec.max_output_queue_bytes) {
     return internal::fail(
         kStage, ErrorCode::kLimitExceeded,
         "session max_output_queue_bytes exceeds engine preallocated bound");
@@ -2127,8 +2488,75 @@ Result<std::shared_ptr<Session>> InferenceEngine::open_session(
   const SessionStorageRequirements session_reqs =
       compute_session_storage_requirements(session_spec);
 
-  auto st = std::make_shared<Session::State>(state_, options, session_spec,
-                                             session_reqs);
+  if (state_->prepared_model != nullptr) {
+    const runtime::LoadPlan& plan = state_->prepared_model->plan();
+    const SessionStorageSpec& planned_sess = plan.session_storage_spec();
+    if (session_spec.max_history_messages > planned_sess.max_history_messages ||
+        session_spec.max_history_text_bytes >
+            planned_sess.max_history_text_bytes ||
+        session_spec.tool_count > planned_sess.tool_count ||
+        session_spec.retained_tool_text_bytes >
+            planned_sess.retained_tool_text_bytes ||
+        session_spec.shared_prefix_scope_bytes >
+            planned_sess.shared_prefix_scope_bytes ||
+        session_reqs.total_session_bytes >
+            plan.session_storage_requirements().total_session_bytes) {
+      return internal::fail(
+          kStage, ErrorCode::kLimitExceeded,
+          "session storage requirements exceed prepared plan reservation");
+    }
+  }
+
+  // Enforce reserved_sessions logical limit and account for live physical
+  // session backing (including any closed-but-retained handles) atomically
+  // before allocating session storage. The RAII guard rolls back this attempt
+  // if Session::State allocation, construction, or initial_messages staging
+  // fails.
+  SessionBackingClaim backing_claim;
+  {
+    const std::scoped_lock lock(state_->session_limit_mutex);
+    if (state_->reserved_session_limit.has_value() &&
+        state_->open_sessions >= *state_->reserved_session_limit) {
+      return internal::fail(
+          kStage, ErrorCode::kResourceExhausted,
+          "reserved session capacity exhausted; close an existing session "
+          "or acquire additional capacity",
+          {}, Retryability::kTransient);
+    }
+    if (state_->prepared_model != nullptr) {
+      const std::uint64_t next_live =
+          state_->live_session_bytes + session_reqs.total_session_bytes;
+      const std::uint64_t needed_extra =
+          next_live > state_->pre_reserved_session_bytes
+              ? (next_live - state_->pre_reserved_session_bytes)
+              : 0;
+      const std::uint64_t delta_charge =
+          needed_extra > state_->extra_session_charged_bytes
+              ? (needed_extra - state_->extra_session_charged_bytes)
+              : 0;
+      if (delta_charge > 0 &&
+          !state_->prepared_model->try_charge_overlapping_host_bytes(
+              delta_charge)) {
+        return internal::fail(
+            kStage, ErrorCode::kResourceExhausted,
+            "overlapping session backing exceeds remaining unified "
+            "reservation capacity; release retained closed sessions first",
+            {}, Retryability::kTransient);
+      }
+      state_->extra_session_charged_bytes += delta_charge;
+      state_->live_session_bytes = next_live;
+    } else {
+      state_->live_session_bytes += session_reqs.total_session_bytes;
+    }
+    ++state_->open_sessions;
+    ++state_->live_session_backings;
+    backing_claim =
+        SessionBackingClaim(state_, session_reqs.total_session_bytes);
+  }
+
+  auto st = std::make_shared<Session::State>(state_, std::move(backing_claim),
+                                             options, eff_queue_bytes,
+                                             session_spec, session_reqs);
   for (const auto& m : options.initial_messages) {
     auto staged = st->stage_message_locked(m);
     if (!staged) {
@@ -2280,6 +2708,15 @@ std::uint32_t InferenceEngine::active_workers() const {
 
 std::uint64_t InferenceEngine::max_context_tokens() const {
   return state_->max_context_tokens;
+}
+
+std::size_t InferenceEngine::open_session_count() const {
+  const std::scoped_lock lock(state_->session_limit_mutex);
+  return state_->open_sessions;
+}
+
+std::optional<std::uint32_t> InferenceEngine::reserved_session_limit() const {
+  return state_->reserved_session_limit;
 }
 
 const HostStorageRequirements& InferenceEngine::host_storage_requirements()
