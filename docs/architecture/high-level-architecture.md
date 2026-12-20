@@ -1,10 +1,10 @@
 # high-level-architecture
 
-metallm is a C++23 inference library with
-command-line and local web applications, targeting Apple silicon M1–M4.
+metallm is a C++23 inference library for Apple silicon with
+command-line and local web applications.
 Each library instance runs on one inference Mac and supports multiple active
-requests. The Metal GPU path is primary; ANE provides an optional execution path.
-Kernels are represented as black boxes.
+requests. The [Metal execution runtime](metal-execution-runtime.md) runs
+inference on the GPU. Eligible plans can place prefill on the ANE.
 
 ## System and execution locations
 
@@ -82,7 +82,7 @@ and resources. The web UI uses the server. The public site explains the project.
 | Inference control (`src/inference/`) | CPU | Admit turns and stateless requests, select a resume position, schedule prefill and decode, apply sampling policy and handle cancellation. Own active sequence mappings. |
 | Sequence cache (`src/runtime/`) | CPU control, accelerator state | Retain compatible KV and recurrent state, share immutable prefixes within an authorized scope and reclaim idle state under pressure. |
 | Execution and memory (`src/runtime/`) | CPU control and accelerator work | Prepare weights and programs during configuration. Allocate pools and bind resources on load. Submit work and retire storage after completion. |
-| Metal adapter (`src/metal/`) | CPU | Own Metal devices, queues, pipelines and resource bindings; report completed work or execution errors. |
+| Metal adapter (`src/metal/`) | CPU | Select and specialize kernels during configuration. Own Metal devices, queues, pipelines and resource bindings. Report completion or execution errors. |
 | Kernel operations (`src/metal/`) | GPU | Execute the model's numerical operations, state updates, logit processing, and token selection. |
 | Optional ANE integration | CPU submission; ANE execution where supported | Execute selected compiled subgraphs and coordinate their data and completion with the runtime. |
 | Project website (`site/`) | GitHub Pages and visitor's browser | Explain the project independently of the local harness applications. |

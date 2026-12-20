@@ -157,8 +157,9 @@ cannot monopolize a resource needed to retire an earlier submission.
 
 ## Completion, backpressure and cancellation
 
-The adapter holds a `PreparedModel::ActiveUse` lease, state, bindings and
-submission record through device completion. The coordinator consumes the published
+The coordinator holds a `PreparedModel::ActiveUse` lease, state, bindings and
+submission record through device completion. The [Metal executor](metal-execution-runtime.md#synchronization-and-completion)
+owns the accepted completion handle. The coordinator consumes the published
 status, applies successful state updates, copies selected IDs into the
 reserved per-turn results and releases finished device uses. Logits remain
 on the GPU. Workers call the sink outside scheduler locks.

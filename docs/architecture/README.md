@@ -29,6 +29,9 @@ reservations, turn admission and buffer reuse across concurrent submissions.
 See [scheduling-and-execution](scheduling-and-execution.md) for continuous
 batching, prefill and decode fairness, projection ownership and completion.
 
+See [metal-execution-runtime](metal-execution-runtime.md) for kernel selection,
+fusion, pipeline specialization, command submission and GPU synchronization.
+
 | Boundary | Responsibility |
 | --- | --- |
 | `include/metallm/`, `src/` | Native C++23 library interface, inference, and execution |
@@ -41,9 +44,9 @@ The native library is independent of HTTP transport and browser presentation.
 The CLI and server share the library; inference logic belongs behind its public
 interface. Metal resources stay alive until the GPU work using them completes.
 
-The hardware target is Apple silicon M1–M4. Host code targets ARM64. GPU paths
-use an M1-compatible baseline and select optimizations by device capabilities:
-M1 is Apple7, M2 is Apple8, and M3/M4 are Apple9.
+Host code targets Apple silicon ARM64. The Metal inference baseline is
+macOS 26 or later with Metal 4 and Apple9 GPU features (M3 and M4).
+The runtime selects kernels by device capabilities.
 
 C++23 is the host language; Metal Shading Language is compiled separately.
 Deployment targets and language/compiler settings are defined in the CMake

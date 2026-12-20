@@ -1,8 +1,9 @@
 # Metal
 
 Host C++ and .metal kernels have separate language standards and build steps.
-Use capability checks for optimized paths, retaining an M1-compatible baseline.
-M1 is Apple7, M2 Apple8, M3/M4 Apple9; do not assume identical GPU features.
+Use the [Metal inference baseline](../docs/architecture/metal-execution-runtime.md)
+of macOS 26+, Metal 4 and Apple9 features (M3/M4). Check API availability,
+GPU family and kernel-specific limits independently.
 
 Make buffer ownership and GPU completion explicit. Keep resources alive until
 submitted work finishes. metal-cpp objects need Cocoa reference-count ownership;

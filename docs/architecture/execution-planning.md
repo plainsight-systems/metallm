@@ -48,8 +48,10 @@ capacity available for a reservation. The execution schedule stays valid.
 The logical graph preserves the [model's semantics](model-semantics-and-resources.md#semantic-interfaces).
 For example, Qwen3's embedding lookup and output projection can read the
 same weight allocation. Their operations and intermediate results remain
-distinct. The planner can fuse adjacent operations when the implementation
-preserves their numerical and state dependencies.
+distinct. During configuration the [Metal backend](metal-execution-runtime.md#model-configuration)
+maps each phase to physical dispatches. It selects fused or standalone
+kernels and specializes pipelines before scratch placement. The schedule
+keeps the logical operation IDs even when several operations share a dispatch.
 
 ## ANE prefill policy
 
