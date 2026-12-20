@@ -1,5 +1,7 @@
 foreach(case IN LISTS metallm_session_tests_TESTS)
     if(case MATCHES "^SessionContractTest[.]TurnCancellationWaitSafe")
         set_tests_properties("${case}" PROPERTIES TIMEOUT 15)
+    elseif(case MATCHES "^SchedulerContractTest[.]")
+        set_tests_properties("${case}" PROPERTIES TIMEOUT 20)
     endif()
 endforeach()

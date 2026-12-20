@@ -50,6 +50,7 @@ struct LoadPlan::Data {
   std::vector<TransformAssetBinding> transform_assets;
   std::vector<std::string> program_assets;
   PrefillPlacementPreview prefill_preview;
+  std::optional<AnePrefillCapability> ane_capability;
   MemoryEstimate estimate;
   std::optional<tokenizer::TokenizerResourceRequirements> tokenizer_resources;
   inference::HostStorageSpec host_storage_spec;
@@ -555,6 +556,13 @@ void normalize_scratch_schedule_lifetimes(ScratchScheduleSpec& schedule,
   if (!bounds.has_projection || bounds.step_zero_is_projection) {
     return;
   }
+  bool has_explicit_prefill_steps = false;
+  for (const ScratchBufferSpec& buf : schedule.buffers) {
+    if (buf.phase == ExecutionPhase::kPrefill && buf.last_step > 0) {
+      has_explicit_prefill_steps = true;
+      break;
+    }
+  }
   for (ScratchBufferSpec& buf : schedule.buffers) {
     if (buf.phase == ExecutionPhase::kProjectAndSample && buf.first_step == 0 &&
         buf.last_step == 0) {
@@ -565,7 +573,73 @@ void normalize_scratch_schedule_lifetimes(ScratchScheduleSpec& schedule,
                buf.last_step == 0) {
       buf.first_step = bounds.handoff_producer_step;
       buf.last_step = bounds.last_projection_step;
+    } else if (!has_explicit_prefill_steps &&
+               buf.phase == ExecutionPhase::kPrefill && buf.first_step == 0 &&
+               buf.last_step == 0) {
+      buf.first_step = bounds.first_body_step;
+      buf.last_step = bounds.handoff_producer_step;
     }
+  }
+}
+
+// Computes aligned storage bytes for one final normalized hidden row handed
+// off from prefill to output projection.
+std::uint64_t final_row_handoff_bytes(const models::ResolvedModel& model) {
+  const std::uint64_t hidden = std::max<std::uint64_t>(1, model.hidden_size);
+  const std::uint64_t raw = checked_mul(hidden, 4ULL).value_or(256ULL);
+  return align_up(std::max<std::uint64_t>(256ULL, raw), 256ULL)
+      .value_or(256ULL);
+}
+
+// Ensures any schedule whose graph feeds a separate output projection from
+// prefill has a designated Metal `kHandoff` destination spanning
+// `[handoff_producer_step, last_projection_step]`, even when the backend
+// declares only body scratch. Keeps the final hidden row disjoint from
+// conflicting body and projection writes while allowing ordinary prefill
+// scratch to temporally reuse memory with projection after
+// `handoff_producer_step`.
+void ensure_final_row_handoff_buffers(ScratchScheduleSpec& schedule,
+                                      const LogicalGraph& graph,
+                                      const models::ResolvedModel& model) {
+  const GraphStepBounds bounds = compute_graph_step_bounds(graph);
+  if (!bounds.has_projection || bounds.step_zero_is_projection) {
+    return;
+  }
+  bool has_metal_handoff = false;
+  std::uint32_t max_id = 0;
+  for (const ScratchBufferSpec& buf : schedule.buffers) {
+    max_id = std::max(max_id, buf.id);
+    if (buf.phase == ExecutionPhase::kHandoff &&
+        buf.target == ExecutionTarget::kMetal &&
+        buf.role != ScratchBufferRole::kStateTransfer &&
+        buf.first_step <= bounds.handoff_producer_step &&
+        bounds.last_projection_step <= buf.last_step) {
+      has_metal_handoff = true;
+    }
+  }
+  if (has_metal_handoff) {
+    return;
+  }
+  const std::uint32_t slots = std::max<std::uint32_t>(1, schedule.output_slots);
+  const std::uint64_t row_bytes = final_row_handoff_bytes(model);
+  std::uint32_t next_id = max_id + 1U;
+  for (std::uint32_t s = 0; s < slots; ++s) {
+    schedule.buffers.push_back(ScratchBufferSpec{
+        .id = next_id++,
+        .name = slots == 1 ? "final_row_handoff"
+                           : ("final_row_handoff_slot_" + std::to_string(s)),
+        .phase = ExecutionPhase::kHandoff,
+        .target = ExecutionTarget::kMetal,
+        .size_bytes = row_bytes,
+        .alignment = 256,
+        .first_step = bounds.handoff_producer_step,
+        .last_step = bounds.last_projection_step,
+        .whole_buffer_required = false,
+        .cpu_visible = false,
+        .metal_resident = true,
+        .role = ScratchBufferRole::kOutputHandoff,
+        .slot_index = s,
+    });
   }
 }
 
@@ -615,9 +689,11 @@ PhaseSchedule build_phase_schedule(const LogicalGraph& graph,
         bind = (op.kind == GraphOpKind::kOutputProjection &&
                 p.target == step.target);
       } else if (p.phase == ExecutionPhase::kHandoff) {
-        bind = (phase == ExecutionPhase::kPrefill &&
-                default_target == ExecutionTarget::kAne &&
-                p.target == step.target);
+        const bool is_ane_only_transfer =
+            default_target == ExecutionTarget::kMetal &&
+            p.role == ScratchBufferRole::kStateTransfer;
+        bind = (phase == ExecutionPhase::kPrefill && p.target == step.target &&
+                !is_ane_only_transfer);
       } else if (p.phase == phase) {
         // ANE prefill's Metal output-projection step consumes projection and
         // handoff buffers, not Metal prefill body/fallback buffers.
@@ -1255,9 +1331,9 @@ Result<ExecutionPlan> build_plan_for_implementation(
                             .max_context_tokens = settings.max_context_tokens};
 
   // 6. Derive Round 1 host & session storage requirements once.
-  const inference::HostStorageSpec host_spec = derive_host_storage_spec(
+  inference::HostStorageSpec host_spec = derive_host_storage_spec(
       model, settings, effective_sequences, tokenizer_resources);
-  const inference::HostStorageRequirements host_req =
+  inference::HostStorageRequirements host_req =
       inference::compute_host_storage_requirements(host_spec);
   const inference::SessionStorageSpec session_spec =
       derive_session_storage_spec(settings, host_spec);
@@ -1269,16 +1345,19 @@ Result<ExecutionPlan> build_plan_for_implementation(
     total_session_bytes = checked_mul(session_req.total_session_bytes,
                                       settings.reserved_sessions);
   }
-  std::optional<std::uint64_t> host_overhead =
-      checked_add(requirements->host_overhead_bytes, host_req.total_host_bytes);
-  host_overhead = host_overhead && total_session_bytes
-                      ? checked_add(*host_overhead, *total_session_bytes)
-                      : std::nullopt;
+  auto compute_host_overhead = [&](const inference::HostStorageRequirements& hr)
+      -> std::optional<std::uint64_t> {
+    auto sum =
+        checked_add(requirements->host_overhead_bytes, hr.total_host_bytes);
+    return sum && total_session_bytes ? checked_add(*sum, *total_session_bytes)
+                                      : std::nullopt;
+  };
+  std::optional<std::uint64_t> host_overhead = compute_host_overhead(host_req);
   if (!host_overhead) {
     return fail(ErrorCode::kLimitExceeded, "byte accounting overflows");
   }
 
-  const EstimateInputs base_inputs{
+  EstimateInputs base_inputs{
       .source_weight_bytes = mapped_weights->total_mapped_bytes,
       .derived_weight_bytes = *derived,
       .state_bytes = planned_state_bytes,
@@ -1293,8 +1372,10 @@ Result<ExecutionPlan> build_plan_for_implementation(
     return std::unexpected(metal_schedule.error());
   }
   normalize_scratch_schedule_lifetimes(*metal_schedule, graph);
+  ScratchScheduleSpec metal_baseline_schedule = *metal_schedule;
+  ensure_final_row_handoff_buffers(metal_baseline_schedule, graph, model);
   auto metal_scratch_layout =
-      plan_scratch_layout(*metal_schedule, device.max_buffer_length);
+      plan_scratch_layout(metal_baseline_schedule, device.max_buffer_length);
   if (!metal_scratch_layout) {
     return std::unexpected(metal_scratch_layout.error());
   }
@@ -1401,12 +1482,33 @@ Result<ExecutionPlan> build_plan_for_implementation(
         *metal_schedule, *ane_schedule, ane_cap, preview.selected_fresh_target,
         preview.selected_resumed_target, graph);
     normalize_scratch_schedule_lifetimes(combined_schedule, graph);
+    ensure_final_row_handoff_buffers(combined_schedule, graph, model);
     auto planned =
         plan_scratch_layout(combined_schedule, device.max_buffer_length);
     if (!planned) {
       return std::unexpected(planned.error());
     }
     selected_scratch_layout = std::move(*planned);
+  }
+
+  if (selected_scratch_layout.placements.size() >
+      host_spec.max_scratch_placements) {
+    host_spec.max_scratch_placements =
+        selected_scratch_layout.placements.size();
+    host_req = inference::compute_host_storage_requirements(host_spec);
+    auto updated_overhead = compute_host_overhead(host_req);
+    if (!updated_overhead) {
+      return fail(ErrorCode::kLimitExceeded, "byte accounting overflows");
+    }
+    base_inputs.host_overhead_bytes = *updated_overhead;
+    auto refreshed_metal = compute_target_estimate(
+        base_inputs, *metal_scratch_layout, std::nullopt,
+        ExecutionTarget::kMetal, ExecutionTarget::kMetal);
+    if (!refreshed_metal) {
+      return std::unexpected(refreshed_metal.error());
+    }
+    preview.metal_only_steady_bytes = refreshed_metal->steady_bytes();
+    preview.metal_only_peak_bytes = refreshed_metal->peak_bytes();
   }
 
   auto selected_est = compute_target_estimate(
@@ -1570,6 +1672,7 @@ std::shared_ptr<const LoadPlan::Data> make_load_plan_data(
       .transform_assets = d.transform_assets,
       .program_assets = d.program_assets,
       .prefill_preview = d.prefill_preview,
+      .ane_capability = d.ane_capability,
       .estimate = d.estimate,
       .tokenizer_resources = d.tokenizer_resources,
       .host_storage_spec = d.host_storage_spec,
@@ -1767,6 +1870,11 @@ std::string compute_execution_plan_id(const models::ResolvedModel& model,
        JsonValue::make_unsigned(plan.host_storage_spec.max_stop_string_bytes)},
       {"max_stop_tokens",
        JsonValue::make_unsigned(plan.host_storage_spec.max_stop_tokens)},
+      {"max_in_flight_submissions",
+       JsonValue::make_unsigned(
+           plan.host_storage_spec.max_in_flight_submissions)},
+      {"max_scratch_placements",
+       JsonValue::make_unsigned(plan.host_storage_spec.max_scratch_placements)},
       {"reserved_sessions",
        JsonValue::make_unsigned(plan.settings.reserved_sessions)},
       {"session_max_history_messages",
@@ -2171,6 +2279,9 @@ const std::vector<std::string>& LoadPlan::program_assets() const {
 }
 const PrefillPlacementPreview& LoadPlan::prefill_preview() const {
   return data_->prefill_preview;
+}
+const std::optional<AnePrefillCapability>& LoadPlan::ane_capability() const {
+  return data_->ane_capability;
 }
 const MemoryEstimate& LoadPlan::estimate() const { return data_->estimate; }
 const std::optional<tokenizer::TokenizerResourceRequirements>&

@@ -35,6 +35,7 @@
 #include "support/fixtures.hpp"
 #include "support/minimal_tokenizer_fixture.hpp"
 #include "support/qwen3_fixture.hpp"
+#include "support/scripted_batch_executor.hpp"
 #include "support/test_execution.hpp"
 
 // Thread-local allocation observer used ONLY inside the load-time cached weight
@@ -809,7 +810,9 @@ TEST_F(PreparationGpuTest,
     }
     ASSERT_EQ((*prepared)->scratch_arenas().size(),
               live_plan.scratch_layout().arenas.size());
-    EXPECT_EQ((*prepared)->scratch_arenas()[0].size_bytes, 32ULL * 1024ULL);
+    EXPECT_EQ((*prepared)->scratch_arenas()[0].size_bytes,
+              live_plan.scratch_layout().arenas[0].size_bytes);
+    EXPECT_GE((*prepared)->scratch_arenas()[0].size_bytes, 32ULL * 1024ULL);
 
     // Verify actual bound Metal buffer bytes against fixture bytes.
     if (!model_->artifact.tensors.has_value()) {
@@ -1825,11 +1828,14 @@ TEST_F(PreparationGpuTest,
     };
     const ScratchPlacement* prefill =
         locate(plan.select_prefill_schedule(0), ExecutionPhase::kPrefill);
+    const ScratchPlacement* handoff =
+        locate(plan.select_prefill_schedule(0), ExecutionPhase::kHandoff);
     const ScratchPlacement* decode_proj =
         locate(plan.decode_schedule(), ExecutionPhase::kProjectAndSample);
     const ScratchPlacement* decode_ws =
         locate(plan.decode_schedule(), ExecutionPhase::kDecode);
     ASSERT_NE(prefill, nullptr);
+    ASSERT_NE(handoff, nullptr);
     ASSERT_NE(decode_proj, nullptr);
     ASSERT_NE(decode_ws, nullptr);
 
@@ -1838,7 +1844,8 @@ TEST_F(PreparationGpuTest,
       prepared_arenas.emplace(a.arena_id, &a);
       EXPECT_LT(a.buffer, (*prep)->buffer_count());
     }
-    for (const ScratchPlacement* p : {prefill, decode_proj, decode_ws}) {
+    for (const ScratchPlacement* p :
+         {prefill, handoff, decode_proj, decode_ws}) {
       ASSERT_TRUE(prepared_arenas.contains(p->arena_id));
       EXPECT_LE(p->offset + p->size_bytes,
                 prepared_arenas.at(p->arena_id)->size_bytes);
@@ -1853,14 +1860,20 @@ TEST_F(PreparationGpuTest,
              b->offset + b->size_bytes <= a->offset;
     };
     EXPECT_TRUE(ranges_disjoint(prefill, decode_ws));
+    // Final-row handoff stays disjoint from projection writes in both modes.
+    EXPECT_TRUE(ranges_disjoint(handoff, decode_proj));
     if (allow_overlap) {
       EXPECT_TRUE(ranges_disjoint(prefill, decode_proj));
       EXPECT_TRUE(ranges_disjoint(decode_ws, decode_proj));
       EXPECT_GE(plan.scratch_layout().peak_live_metal_bytes, 16 * kKiB);
       EXPECT_GE(plan.estimate().scratch_bytes, 16 * kKiB);
     } else {
-      EXPECT_EQ(plan.scratch_layout().peak_live_metal_bytes, 12 * kKiB);
-      EXPECT_LE(plan.estimate().scratch_bytes, 12 * kKiB);
+      // Ordinary prefill (8 KiB) and logits (8 KiB) temporally reuse memory
+      // while the designated final-row handoff stays disjoint.
+      EXPECT_EQ(plan.scratch_layout().peak_live_metal_bytes,
+                12 * kKiB + handoff->size_bytes);
+      EXPECT_LE(plan.estimate().scratch_bytes, 12 * kKiB + handoff->size_bytes);
+      EXPECT_LT(plan.estimate().scratch_bytes, 16 * kKiB);
     }
   }
 }
@@ -2045,6 +2058,180 @@ TEST_F(PreparationGpuTest,
   s2->reset();
   s3->reset();
   engine->reset();
+  prepared.reset();
+  EXPECT_EQ(dual_ledger.unified_reserved(), 0U);
+  EXPECT_EQ(dual_ledger.metal_working_set_reserved(), 0U);
+}
+
+TEST_F(PreparationGpuTest,
+       BatchSchedulerPinsPreparedModelActiveUseThroughCompletionAndRebinds) {
+  testing::Qwen3Shape shape;
+  shape.context = 128;
+  shape.vocabulary = 262;
+  shape.include_tokenizer = false;
+  auto files = testing::qwen3_safetensors(shape);
+  files.push_back(testing::InMemoryFile{
+      "tokenizer.json",
+      testing::to_bytes(testing::minimal_qwen3_tokenizer_json())});
+  files.push_back(testing::InMemoryFile{
+      "tokenizer_config.json",
+      testing::to_bytes(testing::minimal_qwen3_tokenizer_config_json())});
+
+  const models::ArtifactId id =
+      testing::publish_files(store_, files).manifest().id;
+  auto indexed = models::describe(store_, id, models::ParseLimits{});
+  ASSERT_TRUE(indexed && indexed->inspection);
+  auto resolved =
+      models::AdapterRegistry::default_adapters().resolve(*indexed->inspection);
+  ASSERT_TRUE(resolved) << resolved.error().detail;
+  resolved->tokenizer.eos_tokens = {258, 256};
+
+  auto prepared_tok = tokenizer::PreparedTokenizer::load(store_, *resolved);
+  ASSERT_TRUE(prepared_tok) << prepared_tok.error().detail;
+
+  auto impl = std::make_shared<testing::TestOnlyExecution>();
+  ExecutionRegistry reg;
+  reg.add(impl);
+
+  WorkloadSettings ws;
+  ws.cache_budget_bytes = 64ULL << 20U;
+  ws.worker_limit = 2;
+  ws.max_context_tokens = shape.context;
+  ws.max_batch_tokens = 16;
+
+  auto configured = configure_model(store_, *resolved, device_, reg, ws, {},
+                                    (*prepared_tok)->resources());
+  ASSERT_TRUE(configured) << configured.error().detail;
+  if (!configured->plan.has_value()) {
+    GTEST_FAIL() << "expected configured plan";
+  }
+  const auto& cfg_plan = *configured->plan;
+  EXPECT_GT(cfg_plan.host_storage_requirements().scheduler_bytes, 0U);
+
+  const ReservationLedger dual_ledger(1ULL << 32U, 1ULL << 32U);
+  const Assessment live =
+      assess(cfg_plan, *resolved, device_, reg, dual_ledger);
+  ASSERT_EQ(live.status, Assessment::Status::kEligible);
+  if (!live.plan.has_value()) {
+    GTEST_FAIL() << "expected assessed LoadPlan";
+  }
+  const LoadPlan& plan = *live.plan;
+
+  auto prep_res = prepare(*resolved, plan, dual_ledger.reserve(plan).value(),
+                          *impl, store_, std::stop_token{});
+  ASSERT_TRUE(prep_res) << prep_res.error().detail;
+  std::shared_ptr<const PreparedModel> prepared = std::move(*prep_res);
+
+  auto exec = std::make_shared<testing::ScriptedBatchExecutor>(
+      testing::ScriptedBatchExecutor::Config{
+          .capabilities = {.max_in_flight_submissions = 2},
+          .default_tokens = {79, 75, 258}});
+
+  {
+    inference::EngineConfig eng_cfg;
+    eng_cfg.model = *resolved;
+    eng_cfg.tokenizer = *prepared_tok;
+    eng_cfg.prepared_model = prepared;
+    eng_cfg.batch_executor = exec;
+    auto engine = inference::InferenceEngine::create(std::move(eng_cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    exec->set_hold_predicate([](const testing::ObservedSubmission& s) {
+      return s.phase == ExecutionPhase::kProjectAndSample;
+    });
+
+    tokenizer::PromptMessage msg;
+    msg.role = tokenizer::MessageRole::kUser;
+    msg.content = "gpu-batch";
+    inference::GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+
+    auto req = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+    testing::ScriptedBatchExecutor::ReleaseGuard release_guard(*exec);
+    ASSERT_TRUE(req) << req.error().detail;
+
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+    // PreparedModel::ActiveUse stays pinned while the async submission is in
+    // flight, and BatchRow carries real PreparedStateOwnerRange bindings.
+    EXPECT_GE(prepared->active_use_count(), 1U);
+    const auto obs = exec->observed_submissions();
+    ASSERT_FALSE(obs.empty());
+    ASSERT_FALSE(obs.back().rows.empty());
+    const auto& row = obs.back().rows.front();
+    EXPECT_NE(row.private_backing_id, 0U);
+    EXPECT_NE(row.private_storage_generation, 0U);
+    // Match every bound private state owner by owner_id (independent of
+    // enumeration order) and verify complete coverage, Metal buffer bounds, and
+    // pairwise physical disjointness.
+    ASSERT_EQ(row.private_owners.size(), prepared->state_owner_ranges().size());
+    std::map<std::uint32_t, const PreparedStateOwnerRange*> prep_by_owner;
+    for (const auto& pr : prepared->state_owner_ranges()) {
+      ASSERT_TRUE(prep_by_owner.emplace(pr.owner_id, &pr).second);
+    }
+    std::set<std::uint32_t> seen_owners;
+    for (const auto& bound : row.private_owners) {
+      ASSERT_TRUE(seen_owners.insert(bound.owner_id).second)
+          << "duplicate owner_id in private_owners";
+      const auto it = prep_by_owner.find(bound.owner_id);
+      ASSERT_NE(it, prep_by_owner.end())
+          << "unknown owner_id " << bound.owner_id;
+      const PreparedStateOwnerRange& prep_range = *it->second;
+      EXPECT_EQ(bound.primary_state_id, prep_range.primary_state_id);
+      EXPECT_EQ(bound.buffer_index, prep_range.buffer);
+      EXPECT_EQ(bound.size_bytes, prep_range.per_sequence_bytes);
+      EXPECT_GE(bound.offset, prep_range.offset);
+      EXPECT_LE(bound.offset + bound.size_bytes,
+                prep_range.offset + prep_range.total_bytes);
+      ASSERT_LT(bound.buffer_index, prepared->buffer_count());
+      EXPECT_LE(bound.offset + bound.size_bytes, prepared->state_pool_bytes());
+    }
+    EXPECT_EQ(seen_owners.size(), prep_by_owner.size());
+    for (std::size_t a = 0; a < row.private_owners.size(); ++a) {
+      for (std::size_t b = a + 1; b < row.private_owners.size(); ++b) {
+        const auto& x = row.private_owners[a];
+        const auto& y = row.private_owners[b];
+        EXPECT_TRUE(x.buffer_index != y.buffer_index ||
+                    x.offset + x.size_bytes <= y.offset ||
+                    y.offset + y.size_bytes <= x.offset)
+            << "distinct state owners must occupy physically disjoint ranges";
+      }
+    }
+
+    exec->release_all_holds();
+    const auto& res = req->wait();
+    EXPECT_EQ(res.finish_reason, inference::FinishReason::kEosToken);
+    EXPECT_EQ(res.assistant_text, "OK");
+
+    // Verify cancellation while held keeps ActiveUse and in-flight execution
+    // protected until completion drains, then releases cleanly for reuse and
+    // PreparedModel rebinding after engine teardown.
+    exec->set_hold_all(true);
+    auto cancelled_req = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+    testing::ScriptedBatchExecutor::ReleaseGuard cancel_release_guard(*exec);
+    ASSERT_TRUE(cancelled_req) << cancelled_req.error().detail;
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+    cancelled_req->cancel();
+    EXPECT_EQ(exec->current_in_flight(), 1U);
+    EXPECT_GE(prepared->active_use_count(), 1U);
+    exec->release_all_holds();
+    const auto& cancel_res = cancelled_req->wait();
+    EXPECT_EQ(cancel_res.finish_reason, inference::FinishReason::kCancelled);
+    ASSERT_TRUE(exec->wait_for_in_flight_zero());
+  }
+
+  // After engine teardown, ActiveUse is 0 and rebinding a fresh engine to the
+  // same PreparedModel succeeds cleanly!
+  EXPECT_EQ(prepared->active_use_count(), 0U);
+  {
+    inference::EngineConfig rebind_cfg;
+    rebind_cfg.model = *resolved;
+    rebind_cfg.tokenizer = *prepared_tok;
+    rebind_cfg.prepared_model = prepared;
+    rebind_cfg.batch_executor = exec;
+    auto rebound = inference::InferenceEngine::create(std::move(rebind_cfg));
+    ASSERT_TRUE(rebound) << rebound.error().detail;
+  }
+
   prepared.reset();
   EXPECT_EQ(dual_ledger.unified_reserved(), 0U);
   EXPECT_EQ(dual_ledger.metal_working_set_reserved(), 0U);

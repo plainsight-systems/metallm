@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "core/alloc_diag.hpp"
+#include "metallm/inference/scheduler.hpp"
 #include "metallm/inference/session.hpp"
 #include "metallm/models/adapter.hpp"
 #include "metallm/models/store.hpp"
@@ -57,6 +58,14 @@ using metallm::Error;
 using metallm::ErrorCode;
 using metallm::Result;
 using metallm::Retryability;
+using metallm::inference::BatchCapabilities;
+using metallm::inference::BatchCompletion;
+using metallm::inference::BatchCompletionStatus;
+using metallm::inference::BatchExecutor;
+using metallm::inference::BatchRow;
+using metallm::inference::BatchRowOutcome;
+using metallm::inference::BatchRowPhase;
+using metallm::inference::BatchSubmission;
 using metallm::inference::EngineConfig;
 using metallm::inference::FinishReason;
 using metallm::inference::GenerationOptions;
@@ -1266,6 +1275,723 @@ void run_capacity_refusal_suite(HarnessState& hs, std::string_view tag,
   }
 }
 
+// Zero-allocation asynchronous BatchExecutor for measuring coordinator, worker,
+// and completion paths without test-double heap traffic.
+class ZeroAllocAsyncBatchExecutor final : public BatchExecutor {
+ public:
+  static constexpr std::size_t kRingCap = 16;
+  static constexpr std::size_t kMaxRowsPerSub = 8;
+
+  struct RowCopy {
+    std::uint64_t turn_id = 0;
+    std::uint32_t slot_index = 0;
+    BatchRowPhase phase = BatchRowPhase::kDecodeStep;
+    std::uint64_t start_position = 0;
+    std::uint32_t valid_tokens = 0;
+    std::uint64_t storage_generation = 0;
+  };
+
+  struct PendingSub {
+    BatchCompletion completion;
+    std::array<RowCopy, kMaxRowsPerSub> rows{};
+    std::size_t row_count = 0;
+    bool inject_failure = false;
+    bool inject_multirow_distinct = false;
+    bool hold_until_released = false;
+  };
+
+  std::vector<std::uint32_t> tokens;
+  std::uint32_t eos_token = 258;
+  std::uint32_t max_in_flight_subs = 2;
+  mutable std::atomic<bool> refuse_next{false};
+  mutable std::atomic<bool> fail_next_async{false};
+  mutable std::atomic<bool> fail_next_multirow_distinct{false};
+
+  explicit ZeroAllocAsyncBatchExecutor(std::vector<std::uint32_t> scripted,
+                                       std::uint32_t eos)
+      : tokens(std::move(scripted)), eos_token(eos) {
+    completion_thread_ = std::thread([this] { completion_loop(); });
+    std::unique_lock lock(mutex_);
+    started_cv_.wait(lock, [&] { return started_; });
+  }
+
+  void set_max_in_flight(std::uint32_t limit) noexcept {
+    max_in_flight_subs = limit;
+  }
+
+  ~ZeroAllocAsyncBatchExecutor() override {
+    {
+      const std::scoped_lock lock(mutex_);
+      shutting_down_ = true;
+      gate_released_ = true;
+    }
+    cv_.notify_all();
+    state_cv_.notify_all();
+    if (completion_thread_.joinable()) {
+      completion_thread_.join();
+    }
+  }
+
+  void configure_multirow_targets(
+      std::span<const std::uint32_t> ids_a,
+      std::span<const std::uint32_t> ids_b,
+      std::span<const std::uint32_t> ids_gate) noexcept {
+    const std::scoped_lock lock(mutex_);
+    expected_ids_a_ = ids_a;
+    expected_ids_b_ = ids_b;
+    expected_ids_gate_ = ids_gate;
+    reset_multirow_state_locked();
+  }
+
+  void reset_multirow_state() noexcept {
+    const std::scoped_lock lock(mutex_);
+    reset_multirow_state_locked();
+  }
+
+  void arm_gate_hold() noexcept {
+    const std::scoped_lock lock(mutex_);
+    hold_gate_prefill_ = true;
+    gate_held_ = false;
+    gate_released_ = false;
+  }
+
+  bool wait_until_both_decoded_once_and_idle(
+      std::chrono::milliseconds timeout) noexcept {
+    std::unique_lock lock(mutex_);
+    return state_cv_.wait_for(lock, timeout, [&] {
+      return turn_id_a_ != 0 && turn_id_b_ != 0 && decode_steps_a_ >= 1U &&
+             decode_steps_b_ >= 1U && in_flight_count_ == 0U;
+    });
+  }
+
+  bool wait_until_gate_held(std::chrono::milliseconds timeout) noexcept {
+    std::unique_lock lock(mutex_);
+    return state_cv_.wait_for(lock, timeout, [&] { return gate_held_; });
+  }
+
+  void release_gate() noexcept {
+    {
+      const std::scoped_lock lock(mutex_);
+      hold_gate_prefill_ = false;
+      gate_released_ = true;
+    }
+    state_cv_.notify_all();
+  }
+
+  bool observed_multirow_decode() const noexcept {
+    const std::scoped_lock lock(mutex_);
+    return observed_multirow_decode_;
+  }
+
+  std::uint32_t injected_multirow_count() const noexcept {
+    return injected_multirow_count_.load(std::memory_order_acquire);
+  }
+
+  BatchCapabilities capabilities() const override {
+    return BatchCapabilities{.max_in_flight_submissions = max_in_flight_subs,
+                             .supports_mixed_prefill_decode_batch = false,
+                             .variant_compatibility_key = 0};
+  }
+
+  Result<void> submit_batch(const BatchSubmission& submission,
+                            BatchCompletion&& completion) const override {
+    if (refuse_next.exchange(false, std::memory_order_acq_rel)) {
+      return std::unexpected(
+          Error{.stage = metallm::Stage::kInference,
+                .code = ErrorCode::kResourceExhausted,
+                .retryability = Retryability::kTransient,
+                .artifact = {},
+                .file = {},
+                .detail = metallm::ErrorDetail::from_static_literal(
+                    "diag refused submission")});
+    }
+    const bool fail_this =
+        fail_next_async.exchange(false, std::memory_order_acq_rel);
+    const bool is_multirow_decode =
+        (submission.phase == metallm::runtime::ExecutionPhase::kDecode &&
+         submission.rows.size() >= 2U);
+    const bool fail_multirow =
+        is_multirow_decode &&
+        fail_next_multirow_distinct.exchange(false, std::memory_order_acq_rel);
+    if (fail_multirow) {
+      injected_multirow_count_.fetch_add(1U, std::memory_order_acq_rel);
+    }
+    {
+      const std::scoped_lock lock(mutex_);
+      bool hold_this = false;
+      if (submission.phase == metallm::runtime::ExecutionPhase::kPrefill &&
+          submission.rows.size() == 1U) {
+        const BatchRow& r = submission.rows[0];
+        if (r.phase == BatchRowPhase::kPrefillChunk && r.start_position == 0) {
+          if (!expected_ids_a_.empty() &&
+              std::ranges::equal(r.input_tokens, expected_ids_a_)) {
+            turn_id_a_ = r.turn_id;
+          } else if (!expected_ids_b_.empty() &&
+                     std::ranges::equal(r.input_tokens, expected_ids_b_)) {
+            turn_id_b_ = r.turn_id;
+          } else if (hold_gate_prefill_ && !expected_ids_gate_.empty() &&
+                     std::ranges::equal(r.input_tokens, expected_ids_gate_)) {
+            hold_this = true;
+          }
+        }
+      }
+      if (submission.phase == metallm::runtime::ExecutionPhase::kDecode) {
+        if (is_multirow_decode) {
+          observed_multirow_decode_ = true;
+        }
+        for (const BatchRow& r : submission.rows) {
+          if (turn_id_a_ != 0 && r.turn_id == turn_id_a_) {
+            ++decode_steps_a_;
+          } else if (turn_id_b_ != 0 && r.turn_id == turn_id_b_) {
+            ++decode_steps_b_;
+          }
+        }
+      }
+      PendingSub& slot = ring_[tail_];
+      slot.completion = std::move(completion);
+      slot.row_count = std::min(submission.rows.size(), kMaxRowsPerSub);
+      slot.inject_failure = fail_this;
+      slot.inject_multirow_distinct = fail_multirow;
+      slot.hold_until_released = hold_this;
+      for (std::size_t i = 0; i < slot.row_count; ++i) {
+        const BatchRow& r = submission.rows[i];
+        slot.rows[i] =
+            RowCopy{.turn_id = r.turn_id,
+                    .slot_index = r.slot_index,
+                    .phase = r.phase,
+                    .start_position = r.start_position,
+                    .valid_tokens = r.valid_tokens,
+                    .storage_generation = r.private_state.storage_generation};
+      }
+      tail_ = (tail_ + 1) % kRingCap;
+      ++count_;
+      ++in_flight_count_;
+    }
+    cv_.notify_one();
+    return {};
+  }
+
+ private:
+  void reset_multirow_state_locked() noexcept {
+    turn_id_a_ = 0;
+    turn_id_b_ = 0;
+    decode_steps_a_ = 0;
+    decode_steps_b_ = 0;
+    hold_gate_prefill_ = false;
+    gate_held_ = false;
+    gate_released_ = false;
+    observed_multirow_decode_ = false;
+    injected_multirow_count_.store(0U, std::memory_order_release);
+  }
+
+  std::uint32_t next_token(std::uint64_t turn_id) const noexcept {
+    // Fixed direct-mapped cursor table (zero allocations).
+    const std::size_t bucket = static_cast<std::size_t>(turn_id % kTurnBuckets);
+    if (cursor_turn_id_[bucket] != turn_id) {
+      cursor_turn_id_[bucket] = turn_id;
+      cursor_pos_[bucket] = 0;
+    }
+    const std::size_t pos = cursor_pos_[bucket]++;
+    if (pos < tokens.size()) {
+      return tokens[pos];
+    }
+    return eos_token;
+  }
+
+  void completion_loop() {
+    // Touch diagnostic TLS once at startup (init boundary).
+    (void)diag::current_context();
+    {
+      const std::scoped_lock lock(mutex_);
+      started_ = true;
+    }
+    started_cv_.notify_one();
+
+    for (;;) {
+      PendingSub local{};
+      std::uint64_t snap_tid_a = 0;
+      std::uint64_t snap_tid_b = 0;
+      {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [&] { return shutting_down_ || count_ > 0; });
+        if (shutting_down_ && count_ == 0) {
+          return;
+        }
+        local.completion = std::move(ring_[head_].completion);
+        local.rows = ring_[head_].rows;
+        local.row_count = ring_[head_].row_count;
+        local.inject_failure = ring_[head_].inject_failure;
+        local.inject_multirow_distinct = ring_[head_].inject_multirow_distinct;
+        local.hold_until_released = ring_[head_].hold_until_released;
+        head_ = (head_ + 1) % kRingCap;
+        --count_;
+        if (local.hold_until_released) {
+          gate_held_ = true;
+          state_cv_.notify_all();
+          state_cv_.wait(lock,
+                         [&] { return gate_released_ || shutting_down_; });
+          gate_held_ = false;
+        }
+        snap_tid_a = turn_id_a_;
+        snap_tid_b = turn_id_b_;
+      }
+
+      auto finish_submission = [&]() noexcept {
+        {
+          const std::scoped_lock lock(mutex_);
+          if (in_flight_count_ > 0) {
+            --in_flight_count_;
+          }
+        }
+        state_cv_.notify_all();
+      };
+
+      auto outcomes = local.completion.outcomes();
+      if (local.inject_failure) {
+        for (std::size_t i = 0; i < local.row_count && i < outcomes.size();
+             ++i) {
+          outcomes[i].turn_id = local.rows[i].turn_id;
+          outcomes[i].slot_index = local.rows[i].slot_index;
+          outcomes[i].has_error = true;
+          outcomes[i].error_code = ErrorCode::kIo;
+          outcomes[i].error_retryability = Retryability::kTransient;
+          outcomes[i].error_detail = "diag async failure";
+        }
+        local.completion.complete(
+            BatchCompletionStatus{.ok = false,
+                                  .error_code = ErrorCode::kIo,
+                                  .retryability = Retryability::kTransient,
+                                  .detail = "diag async failure",
+                                  .fallback_eligible = false});
+        finish_submission();
+        continue;
+      }
+
+      if (local.inject_multirow_distinct) {
+        for (std::size_t i = 0; i < local.row_count && i < outcomes.size();
+             ++i) {
+          const std::uint64_t tid = local.rows[i].turn_id;
+          outcomes[i].turn_id = tid;
+          outcomes[i].slot_index = local.rows[i].slot_index;
+          outcomes[i].has_error = true;
+          if (snap_tid_a != 0 && tid == snap_tid_a) {
+            outcomes[i].error_code = ErrorCode::kIo;
+            outcomes[i].error_retryability = Retryability::kTransient;
+            outcomes[i].error_detail = "diag distinct alpha transient error";
+          } else if (snap_tid_b != 0 && tid == snap_tid_b) {
+            outcomes[i].error_code = ErrorCode::kResourceExhausted;
+            outcomes[i].error_retryability = Retryability::kPermanent;
+            outcomes[i].error_detail = "diag distinct bravo permanent error";
+          } else {
+            outcomes[i].error_code = ErrorCode::kInconsistent;
+            outcomes[i].error_retryability = Retryability::kPermanent;
+            outcomes[i].error_detail = "diag unexpected row identity";
+          }
+        }
+        local.completion.complete(BatchCompletionStatus{});
+        finish_submission();
+        continue;
+      }
+
+      for (std::size_t i = 0; i < local.row_count && i < outcomes.size(); ++i) {
+        const RowCopy& r = local.rows[i];
+        outcomes[i].turn_id = r.turn_id;
+        outcomes[i].slot_index = r.slot_index;
+        outcomes[i].storage_generation = r.storage_generation;
+        const std::uint64_t confirmed_pos =
+            (r.phase == BatchRowPhase::kPrefillChunk)
+                ? (r.start_position + r.valid_tokens)
+            : (r.phase == BatchRowPhase::kProjectAndSample)
+                ? r.start_position
+                : (r.start_position + 1);
+        outcomes[i].processed_position = confirmed_pos;
+        if (r.phase == BatchRowPhase::kPrefillChunk) {
+          outcomes[i].produced_token = false;
+        } else {
+          outcomes[i].produced_token = true;
+          outcomes[i].sampled_token_id = next_token(r.turn_id);
+          outcomes[i].sampled_token_processed = false;
+        }
+        for (auto& owner_out : outcomes[i].state_owners) {
+          owner_out.processed_position = confirmed_pos;
+          owner_out.earliest_retained_position = 0;
+          if (!owner_out.checkpoint_positions.empty()) {
+            owner_out.checkpoint_positions[0] = confirmed_pos;
+            owner_out.checkpoint_count = 1;
+          } else {
+            owner_out.checkpoint_count = 0;
+          }
+          owner_out.populated = true;
+        }
+      }
+      local.completion.complete(BatchCompletionStatus{});
+      finish_submission();
+    }
+  }
+
+  static constexpr std::size_t kTurnBuckets = 64;
+  mutable std::array<std::uint64_t, kTurnBuckets> cursor_turn_id_{};
+  mutable std::array<std::size_t, kTurnBuckets> cursor_pos_{};
+  mutable std::mutex mutex_;
+  mutable std::condition_variable cv_;
+  mutable std::condition_variable state_cv_;
+  std::condition_variable started_cv_;
+  bool started_ = false;
+  bool shutting_down_ = false;
+  mutable std::array<PendingSub, kRingCap> ring_{};
+  mutable std::size_t head_ = 0;
+  mutable std::size_t tail_ = 0;
+  mutable std::size_t count_ = 0;
+  mutable std::size_t in_flight_count_ = 0;
+  std::span<const std::uint32_t> expected_ids_a_;
+  std::span<const std::uint32_t> expected_ids_b_;
+  std::span<const std::uint32_t> expected_ids_gate_;
+  mutable std::uint64_t turn_id_a_ = 0;
+  mutable std::uint64_t turn_id_b_ = 0;
+  mutable std::uint32_t decode_steps_a_ = 0;
+  mutable std::uint32_t decode_steps_b_ = 0;
+  mutable bool hold_gate_prefill_ = false;
+  mutable bool gate_held_ = false;
+  mutable bool gate_released_ = false;
+  mutable bool observed_multirow_decode_ = false;
+  mutable std::atomic<std::uint32_t> injected_multirow_count_{0};
+  std::thread completion_thread_;
+};
+
+void run_scheduler_suite(HarnessState& hs, std::string_view tag,
+                         const LoadedModel& lm,
+                         const std::vector<std::uint32_t>& reply_ids,
+                         std::vector<char>& read_buf) {
+  const std::uint32_t eos_id =
+      lm.tokenizer->eos_tokens().empty() ? 258U : lm.tokenizer->eos_tokens()[0];
+  std::vector<std::uint32_t> short_reply;
+  const std::size_t short_len = std::min<std::size_t>(reply_ids.size(), 12);
+  short_reply.assign(
+      reply_ids.begin(),
+      reply_ids.begin() + static_cast<std::ptrdiff_t>(short_len));
+
+  auto batch_exec =
+      std::make_shared<ZeroAllocAsyncBatchExecutor>(short_reply, eos_id);
+  EngineConfig cfg;
+  cfg.model = lm.model;
+  cfg.tokenizer = lm.tokenizer;
+  cfg.worker_limit = 3;
+  cfg.max_context_tokens = std::min<std::uint64_t>(lm.model.max_context, 32768);
+  cfg.max_batch_tokens = 4;  // Forces multi-chunk prefill + decode rotation!
+  cfg.max_in_flight_requests = 6;
+  cfg.batch_executor = batch_exec;
+  auto engine = InferenceEngine::create(std::move(cfg)).value();
+
+  auto sess_a = engine->open_session({}).value();
+  auto sess_b = engine->open_session({}).value();
+  SessionOptions slow_opts;
+  slow_opts.max_output_queue_bytes = 4;
+  auto sess_slow = engine->open_session(slow_opts).value();
+
+  const auto m_short = message(MessageRole::kUser, "Hello scheduler.");
+  const auto m_follow = message(MessageRole::kUser, "Follow-up turn.");
+  const auto m_long = message(
+      MessageRole::kUser,
+      "Long prompt with enough tokens to span multiple bounded prefill chunks "
+      "while concurrent streaming requests continue decoding cleanly.");
+  GenerationOptions gopts{};
+  gopts.max_output_tokens = 24;
+
+  // 1. First turn through coordinator + async completion + worker + release
+  //    (never warmed away!).
+  {
+    bool ok = false;
+    auto snap = measure_scenario([&] {
+      auto h = sess_a->submit(m_short, gopts).value();
+      while (h.next_output(read_buf)) {
+      }
+      const auto& r = h.wait();
+      ok = r.turn_committed && !r.assistant_text.empty() &&
+           r.finish_reason == FinishReason::kEosToken;
+    });
+    hs.report(std::string(tag) + "_scheduler_first_turn", snap, true, ok,
+              "committed=" + std::to_string(ok));
+  }
+
+  // 2. Steady-state follow-up turn resuming private sequence cache.
+  {
+    bool ok = false;
+    bool resumed = false;
+    auto snap = measure_scenario([&] {
+      auto h = sess_a->submit(m_follow, gopts).value();
+      while (h.next_output(read_buf)) {
+      }
+      const auto& r = h.wait();
+      resumed = r.resume_plan.resume_position > 0;
+      ok = r.turn_committed && resumed && !r.assistant_text.empty();
+    });
+    hs.report(std::string(tag) + "_scheduler_steady_resume_turn", snap, true,
+              ok, "resumed=" + std::to_string(resumed));
+  }
+
+  // 3. Concurrent streams + long chunked prompt under small max_batch_tokens.
+  {
+    bool ok = false;
+    auto snap = measure_scenario([&] {
+      auto h1 = sess_a->submit(m_short, gopts).value();
+      auto h2 = sess_b->submit(m_long, gopts).value();
+      auto h3 = engine->generate(std::span(&m_short, 1), {}, gopts).value();
+      while (h1.next_output(read_buf)) {
+      }
+      while (h2.next_output(read_buf)) {
+      }
+      while (h3.next_output(read_buf)) {
+      }
+      const auto& r1 = h1.wait();
+      const auto& r2 = h2.wait();
+      const auto& r3 = h3.wait();
+      ok = r1.turn_committed && r2.turn_committed &&
+           r3.finish_reason == FinishReason::kEosToken &&
+           !r1.assistant_text.empty() && !r2.assistant_text.empty() &&
+           !r3.assistant_text.empty();
+    });
+    hs.report(std::string(tag) + "_scheduler_concurrent_stream_and_chunk", snap,
+              true, ok, "all_ok=" + std::to_string(ok));
+  }
+
+  // 4. Slow reader backpressure alongside live concurrent turn through release.
+  {
+    bool ok = false;
+    auto snap = measure_scenario([&] {
+      auto h_slow = sess_slow->submit(m_short, gopts).value();
+      auto h_fast = sess_b->submit(m_short, gopts).value();
+      while (h_fast.next_output(read_buf)) {
+      }
+      const auto& r_fast = h_fast.wait();
+      while (h_slow.next_output(read_buf)) {
+      }
+      const auto& r_slow = h_slow.wait();
+      ok = r_fast.turn_committed && r_slow.turn_committed &&
+           !r_fast.assistant_text.empty() && !r_slow.assistant_text.empty();
+    });
+    hs.report(std::string(tag) + "_scheduler_backpressure", snap, true, ok,
+              "both_committed=" + std::to_string(ok));
+  }
+
+  // 5. Submission refusal + immediate lease rollback + retry through release.
+  {
+    bool ok = false;
+    auto snap = measure_scenario([&] {
+      batch_exec->refuse_next.store(true, std::memory_order_release);
+      auto h_ref = engine->generate(std::span(&m_short, 1), {}, gopts).value();
+      const auto& r_ref = h_ref.wait();
+      auto h_retry =
+          engine->generate(std::span(&m_short, 1), {}, gopts).value();
+      while (h_retry.next_output(read_buf)) {
+      }
+      const auto& r_retry = h_retry.wait();
+      ok = (r_ref.finish_reason == FinishReason::kError) &&
+           (r_ref.error_code == ErrorCode::kResourceExhausted) &&
+           (r_retry.finish_reason == FinishReason::kEosToken) &&
+           !r_retry.assistant_text.empty();
+    });
+    hs.report(std::string(tag) + "_scheduler_refusal_and_retry", snap, true, ok,
+              "ok=" + std::to_string(ok));
+  }
+
+  // 6. Async failure + repeated cancellation + single-slot immediate reuse.
+  {
+    auto single_exec =
+        std::make_shared<ZeroAllocAsyncBatchExecutor>(short_reply, eos_id);
+    EngineConfig scfg;
+    scfg.model = lm.model;
+    scfg.tokenizer = lm.tokenizer;
+    scfg.worker_limit = 1;
+    scfg.max_context_tokens =
+        std::min<std::uint64_t>(lm.model.max_context, 32768);
+    scfg.max_batch_tokens = 4;
+    scfg.max_in_flight_requests = 1;
+    scfg.batch_executor = single_exec;
+    auto single = InferenceEngine::create(std::move(scfg)).value();
+
+    bool ok = true;
+    auto snap = measure_scenario([&] {
+      single_exec->fail_next_async.store(true, std::memory_order_release);
+      {
+        auto h_fail =
+            single->generate(std::span(&m_short, 1), {}, gopts).value();
+        const auto& r = h_fail.wait();
+        ok = ok && (r.finish_reason == FinishReason::kError);
+      }
+      for (int i = 0; i < 6; ++i) {
+        auto h = single->generate(std::span(&m_short, 1), {}, gopts).value();
+        if (i % 2 == 0) {
+          h.cancel();
+          const auto& r = h.wait();
+          ok = ok && (r.finish_reason == FinishReason::kCancelled ||
+                      r.finish_reason == FinishReason::kEosToken);
+        } else {
+          while (h.next_output(read_buf)) {
+          }
+          const auto& r = h.wait();
+          ok = ok && (r.finish_reason == FinishReason::kEosToken) &&
+               !r.assistant_text.empty();
+        }
+      }
+    });
+    hs.report(std::string(tag) + "_scheduler_failure_cancel_reuse", snap, true,
+              ok, "ok=" + std::to_string(ok));
+  }
+
+  // 7. Multi-row distinct per-row errors + retained completed handle reuse.
+  //    Synchronizes two eligible turns into one 2-row decode batch via bounded
+  //    preallocated gating, requires actual multi-row injection and both
+  //    distinct terminal errors matched by observable input identity, and
+  //    verifies retained completed handle reuse through final release.
+  {
+    const auto m_err_a = message(MessageRole::kUser, "diag-row-error-alpha");
+    const auto m_err_b = message(MessageRole::kUser, "diag-row-error-bravo");
+    const auto m_gate = message(MessageRole::kUser, "diag-sync-gate");
+
+    auto encode_one = [&](const PromptMessage& pm) {
+      metallm::tokenizer::EncodingScratch enc_scratch;
+      std::vector<std::uint32_t> buf(256);
+      auto res = lm.tokenizer->encode_prompt(std::span(&pm, 1), {}, enc_scratch,
+                                             std::span<std::uint32_t>(buf));
+      buf.resize(res ? res->token_ids.size() : 0U);
+      return buf;
+    };
+    const std::vector<std::uint32_t> ids_a = encode_one(m_err_a);
+    const std::vector<std::uint32_t> ids_b = encode_one(m_err_b);
+    const std::vector<std::uint32_t> ids_gate = encode_one(m_gate);
+
+    auto multirow_exec =
+        std::make_shared<ZeroAllocAsyncBatchExecutor>(short_reply, eos_id);
+    multirow_exec->set_max_in_flight(1);
+    multirow_exec->configure_multirow_targets(ids_a, ids_b, ids_gate);
+
+    EngineConfig mcfg;
+    mcfg.model = lm.model;
+    mcfg.tokenizer = lm.tokenizer;
+    mcfg.worker_limit = 3;
+    mcfg.max_context_tokens =
+        std::min<std::uint64_t>(lm.model.max_context, 32768);
+    mcfg.max_batch_tokens = 64;
+    mcfg.max_in_flight_requests = 6;
+    mcfg.batch_executor = multirow_exec;
+    auto multirow_engine = InferenceEngine::create(std::move(mcfg)).value();
+
+    // Measure exact decoded byte lengths of token 0 and token 1 during setup
+    // so the bounded output ring parks both turns deterministically on token 1
+    // regardless of whether the tokenizer emits 1-byte or multi-byte pieces.
+    auto decoded_bytes = [&](std::span<const std::uint32_t> toks) {
+      std::array<char, 256> tmp{};
+      auto d = lm.tokenizer->decode_all(toks, tmp);
+      return d ? *d : std::size_t{1};
+    };
+    const std::size_t tok0_bytes = std::max<std::size_t>(
+        1U, short_reply.empty()
+                ? 1U
+                : decoded_bytes(std::span(short_reply.data(), 1U)));
+    const std::size_t first_two_bytes = std::max<std::size_t>(
+        tok0_bytes + 1U, short_reply.size() >= 2U
+                             ? decoded_bytes(std::span(short_reply.data(), 2U))
+                             : (tok0_bytes + 1U));
+
+    SessionOptions park_opts;
+    park_opts.max_output_queue_bytes = tok0_bytes;
+    auto sess_err_a = multirow_engine->open_session(park_opts).value();
+    auto sess_err_b = multirow_engine->open_session(park_opts).value();
+    auto sess_ret = multirow_engine->open_session({}).value();
+
+    GenerationOptions gate_opts{};
+    gate_opts.max_output_tokens = 0;
+
+    bool batch_formed = false;
+    bool injected_ok = false;
+    bool r1_ok = false;
+    bool r2_ok = false;
+    bool retained_ok = false;
+    bool ok = false;
+    auto snap = measure_scenario([&] {
+      multirow_exec->reset_multirow_state();
+      multirow_exec->fail_next_multirow_distinct.store(
+          true, std::memory_order_release);
+      {
+        auto h1 = sess_err_a->submit(m_err_a, gopts).value();
+        auto h2 = sess_err_b->submit(m_err_b, gopts).value();
+
+        const bool parked =
+            multirow_exec->wait_until_both_decoded_once_and_idle(
+                std::chrono::seconds(5));
+        if (parked) {
+          multirow_exec->arm_gate_hold();
+          auto h_gate =
+              multirow_engine->generate(std::span(&m_gate, 1), {}, gate_opts)
+                  .value();
+          const bool gate_held =
+              multirow_exec->wait_until_gate_held(std::chrono::seconds(5));
+          if (gate_held) {
+            // Drain all bytes of tokens 0 and 1 while the gate holds the single
+            // submission slot so both turns exit backpressure and enter
+            // kReadyForDecode together with empty output rings.
+            auto drain_at_least =
+                [&](metallm::inference::GenerationRequest& req,
+                    std::size_t target) noexcept {
+                  std::size_t got = 0;
+                  while (got < target) {
+                    const auto n = req.next_output(read_buf);
+                    if (!n.has_value()) {
+                      break;
+                    }
+                    got += *n;
+                  }
+                };
+            drain_at_least(h1, first_two_bytes);
+            drain_at_least(h2, first_two_bytes);
+          }
+          multirow_exec->release_gate();
+          (void)h_gate.wait();
+        }
+        const auto& r1 = h1.wait();
+        const auto& r2 = h2.wait();
+
+        batch_formed = multirow_exec->observed_multirow_decode();
+        injected_ok = (multirow_exec->injected_multirow_count() == 1U);
+        r1_ok = (r1.finish_reason == FinishReason::kError) && r1.has_error &&
+                (r1.error_code == ErrorCode::kIo) &&
+                (r1.error_retryability == Retryability::kTransient) &&
+                (r1.error_detail == "diag distinct alpha transient error") &&
+                !r1.turn_committed;
+        r2_ok = (r2.finish_reason == FinishReason::kError) && r2.has_error &&
+                (r2.error_code == ErrorCode::kResourceExhausted) &&
+                (r2.error_retryability == Retryability::kPermanent) &&
+                (r2.error_detail == "diag distinct bravo permanent error") &&
+                !r2.turn_committed;
+      }
+
+      // Retain completed handle `h_retained` while a subsequent turn commits
+      // and reuses private sequence state cleanly through final release.
+      multirow_exec->fail_next_multirow_distinct.store(
+          false, std::memory_order_release);
+      auto h_retained = sess_ret->submit(m_short, gopts).value();
+      while (h_retained.next_output(read_buf)) {
+      }
+      const auto& rr = h_retained.wait();
+      auto h_next = sess_ret->submit(m_follow, gopts).value();
+      while (h_next.next_output(read_buf)) {
+      }
+      const auto& rn = h_next.wait();
+      retained_ok = rr.turn_committed && rn.turn_committed &&
+                    rn.resume_plan.resume_position > 0 &&
+                    !rr.assistant_text.empty();
+      ok = batch_formed && injected_ok && r1_ok && r2_ok && retained_ok;
+    });
+    const std::string detail = "batch=" + std::to_string(batch_formed) +
+                               " injected=" + std::to_string(injected_ok) +
+                               " r1_err=" + std::to_string(r1_ok) +
+                               " r2_err=" + std::to_string(r2_ok) +
+                               " retained=" + std::to_string(retained_ok);
+    hs.report(std::string(tag) + "_scheduler_multirow_errors_and_retained",
+              snap, true, ok, detail);
+  }
+}
+
 int main(int argc, char** argv) try {
   fs::path fixtures_root = fs::current_path() / "research-raw";
   bool require_real_fixtures = false;
@@ -1336,6 +2062,7 @@ int main(int argc, char** argv) try {
                                         synth_reply, read_buf);
     run_capacity_refusal_suite(hs, "synthetic_qwen3", synth_q3, synth_reply,
                                read_buf);
+    run_scheduler_suite(hs, "synthetic_qwen3", synth_q3, synth_reply, read_buf);
   }
 
   // Part 2: Real pinned model fixtures when available.
@@ -1395,6 +2122,7 @@ int main(int argc, char** argv) try {
     run_cache_pressure_and_cancel_suite(hs, "real_qwen3", *real_q3, q3_ids,
                                         read_buf);
     run_capacity_refusal_suite(hs, "real_qwen3", *real_q3, q3_ids, read_buf);
+    run_scheduler_suite(hs, "real_qwen3", *real_q3, q3_ids, read_buf);
   } else if (require_real_fixtures) {
     std::cerr << "FATAL: --require-real-fixtures set but fixtures not found "
                  "under "

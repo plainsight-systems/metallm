@@ -1813,6 +1813,12 @@ std::string serialize_execution_plan(const ExecutionPlan& plan) {
                d.host_storage_spec.max_checkpoints_per_owner)},
           {"max_stop_tokens",
            JsonValue::make_unsigned(d.host_storage_spec.max_stop_tokens)},
+          {"max_in_flight_submissions",
+           JsonValue::make_unsigned(
+               d.host_storage_spec.max_in_flight_submissions)},
+          {"max_scratch_placements",
+           JsonValue::make_unsigned(
+               d.host_storage_spec.max_scratch_placements)},
       }));
   return internal::write_json(JsonValue::make_object(std::move(m)));
 }
@@ -2032,6 +2038,8 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   std::size_t state_owners = 0;
   std::size_t max_ckpts = 8;
   std::size_t max_stop_toks = plan.settings.max_stop_tokens;
+  std::optional<std::uint32_t> max_sub_slots;
+  std::optional<std::size_t> max_scratch_slots;
   if (const JsonValue* hsm = parsed->find("host_storage_spec_meta");
       hsm != nullptr && hsm->is_object()) {
     if (auto so = req_u64(*hsm, "max_state_owners", kFile)) {
@@ -2043,6 +2051,12 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
     if (auto st = req_u64(*hsm, "max_stop_tokens", kFile)) {
       max_stop_toks = static_cast<std::size_t>(*st);
     }
+    if (auto ms = req_u64(*hsm, "max_in_flight_submissions", kFile)) {
+      max_sub_slots = static_cast<std::uint32_t>(*ms);
+    }
+    if (auto mp = req_u64(*hsm, "max_scratch_placements", kFile)) {
+      max_scratch_slots = static_cast<std::size_t>(*mp);
+    }
   }
   models::ResolvedModel stub_model;
   stub_model.state.resize(state_owners);
@@ -2051,6 +2065,12 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
       plan.tokenizer_resources);
   plan.host_storage_spec.max_checkpoints_per_owner = max_ckpts;
   plan.host_storage_spec.max_stop_tokens = max_stop_toks;
+  if (max_sub_slots.has_value()) {
+    plan.host_storage_spec.max_in_flight_submissions = *max_sub_slots;
+  }
+  if (max_scratch_slots.has_value()) {
+    plan.host_storage_spec.max_scratch_placements = *max_scratch_slots;
+  }
   plan.host_storage_requirements =
       inference::compute_host_storage_requirements(plan.host_storage_spec);
   plan.session_storage_spec =

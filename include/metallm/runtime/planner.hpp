@@ -59,6 +59,7 @@ class LoadPlan {
   const std::vector<TransformAssetBinding>& transform_assets() const;
   const std::vector<std::string>& program_assets() const;
   const PrefillPlacementPreview& prefill_preview() const;
+  const std::optional<AnePrefillCapability>& ane_capability() const;
   const MemoryEstimate& estimate() const;
   const std::optional<tokenizer::TokenizerResourceRequirements>&
   tokenizer_resources() const;

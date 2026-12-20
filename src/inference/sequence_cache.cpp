@@ -496,6 +496,7 @@ struct SequenceCachePool::Lease::State {
     h.has_next_token_logits = update.has_next_token_logits;
     h.state_owners = slot->owner_views;
     h.storage_generation = update.storage_generation;
+    h.backing_id = update.backing_id;
 
     slot->handle_id = new_id;
     slot->lru_seq = next_seq++;
@@ -702,6 +703,82 @@ std::size_t SequenceCachePool::evict_idle() {
     }
   }
   return evicted_count;
+}
+
+std::uint64_t SequenceCachePool::evict_lru_idle() {
+  const std::scoped_lock lock(state_->mutex);
+  Lease::State::Slot* oldest = nullptr;
+  for (auto& s : state_->slots) {
+    if (s.live && s.pin_count == 0) {
+      if (oldest == nullptr || s.lru_seq < oldest->lru_seq) {
+        oldest = &s;
+      }
+    }
+  }
+  if (oldest == nullptr) {
+    return 0;
+  }
+  const std::uint64_t reclaimed = oldest->handle.processed_tokens;
+  oldest->handle.evicted = true;
+  oldest->live = false;
+  oldest->handle_id = 0;
+  if (state_->live_entries > 0) --state_->live_entries;
+  return reclaimed;
+}
+
+std::uint64_t SequenceCachePool::idle_unpinned_tokens() const {
+  const std::scoped_lock lock(state_->mutex);
+  std::uint64_t total = 0;
+  for (const auto& s : state_->slots) {
+    if (s.live && s.pin_count == 0) {
+      total += s.handle.processed_tokens;
+    }
+  }
+  return total;
+}
+
+std::uint64_t SequenceCachePool::pinned_tokens() const {
+  const std::scoped_lock lock(state_->mutex);
+  std::uint64_t total = 0;
+  for (const auto& s : state_->slots) {
+    if (s.live && s.pin_count > 0) {
+      total += s.handle.processed_tokens;
+    }
+  }
+  return total;
+}
+
+std::uint64_t SequenceCachePool::live_tokens() const {
+  const std::scoped_lock lock(state_->mutex);
+  std::uint64_t total = 0;
+  for (const auto& s : state_->slots) {
+    if (s.live) {
+      total += s.handle.processed_tokens;
+    }
+  }
+  return total;
+}
+
+bool SequenceCachePool::is_backing_live(std::uint64_t backing_id) const {
+  if (backing_id == 0) {
+    return false;
+  }
+  const std::scoped_lock lock(state_->mutex);
+  for (const auto& s : state_->slots) {
+    if (s.live && !s.handle.evicted && s.handle.backing_id == backing_id) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::size_t SequenceCachePool::pin_count(std::uint64_t handle_id) const {
+  if (handle_id == 0) {
+    return 0;
+  }
+  const std::scoped_lock lock(state_->mutex);
+  const auto* s = state_->find_live_slot_locked(handle_id);
+  return s != nullptr ? s->pin_count : 0;
 }
 
 bool SequenceCachePool::evict_handle(std::uint64_t handle_id) {

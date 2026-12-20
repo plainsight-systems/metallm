@@ -1290,9 +1290,11 @@ TEST(SessionContractTest,
   EXPECT_GT(reqs.worker_decoder_bytes, 0U);
   EXPECT_GT(reqs.request_pool_bytes, 0U);
   EXPECT_GT(reqs.sequence_cache_bytes, 0U);
+  EXPECT_GT(reqs.scheduler_bytes, 0U);
   EXPECT_EQ(reqs.steady_state_pool_bytes,
             reqs.scratch_pool_bytes + reqs.worker_decoder_bytes +
-                reqs.request_pool_bytes + reqs.sequence_cache_bytes);
+                reqs.request_pool_bytes + reqs.sequence_cache_bytes +
+                reqs.scheduler_bytes);
 
   const auto default_sess_reqs =
       (*engine)->default_session_storage_requirements();

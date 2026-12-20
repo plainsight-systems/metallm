@@ -1,0 +1,3581 @@
+#include "metallm/inference/scheduler.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "metallm/inference/session.hpp"
+#include "metallm/models/adapter.hpp"
+#include "metallm/models/catalog.hpp"
+#include "metallm/models/store.hpp"
+#include "metallm/runtime/execution.hpp"
+#include "metallm/runtime/execution_plan.hpp"
+#include "metallm/runtime/planner.hpp"
+#include "metallm/tokenizer/tokenizer.hpp"
+#include "support/fixtures.hpp"
+#include "support/gemma4_fixture.hpp"
+#include "support/minimal_tokenizer_fixture.hpp"
+#include "support/qwen3_fixture.hpp"
+#include "support/qwen4_fixture.hpp"
+#include "support/scripted_batch_executor.hpp"
+#include "support/test_execution.hpp"
+
+namespace metallm::inference {
+namespace {
+
+using models::ModelStore;
+using models::ResolvedModel;
+using runtime::AnePrefillCapability;
+using runtime::AnePrefillPolicy;
+using runtime::DeviceCapabilities;
+using runtime::ExecutionPhase;
+using runtime::ExecutionRegistry;
+using runtime::ExecutionTarget;
+using runtime::GraphOpKind;
+using runtime::LoadPlan;
+using runtime::MeasuredPlacementEvidence;
+using runtime::ReservationLedger;
+using runtime::ScratchBufferRole;
+using runtime::ScratchBufferSpec;
+using runtime::ScratchScheduleSpec;
+using runtime::WorkloadSettings;
+using testing::FailureScript;
+using testing::ObservedBatchRow;
+using testing::ObservedSubmission;
+using testing::RowFailureScript;
+using testing::ScriptedBatchExecutor;
+using testing::TestOnlyExecution;
+using tokenizer::MessageRole;
+using tokenizer::PreparedTokenizer;
+using tokenizer::PromptMessage;
+
+constexpr std::uint64_t kKiB = 1ULL << 10U;
+constexpr std::uint64_t kMiB = 1ULL << 20U;
+constexpr std::uint64_t kGiB = 1ULL << 30U;
+
+struct SchedulerTestFixture {
+  testing::TempDir store_dir;
+  ModelStore store;
+  ResolvedModel model;
+  std::shared_ptr<const PreparedTokenizer> tokenizer;
+  DeviceCapabilities device;
+
+  explicit SchedulerTestFixture(std::uint32_t max_context = 512)
+      : store(testing::open_store(store_dir.path())) {
+    testing::Qwen3Shape shape;
+    shape.context = max_context;
+    shape.vocabulary = 262;
+    shape.include_tokenizer = false;
+    auto files = testing::qwen3_safetensors(shape);
+    files.push_back(testing::InMemoryFile{
+        "tokenizer.json",
+        testing::to_bytes(testing::minimal_qwen3_tokenizer_json())});
+    files.push_back(testing::InMemoryFile{
+        "tokenizer_config.json",
+        testing::to_bytes(testing::minimal_qwen3_tokenizer_config_json())});
+
+    const models::ArtifactId id =
+        testing::publish_files(store, files).manifest().id;
+    auto indexed = models::describe(store, id, models::ParseLimits{});
+    EXPECT_TRUE(indexed) << indexed.error().detail;
+    EXPECT_TRUE(indexed->inspection) << indexed->inspection.error().detail;
+
+    auto resolved = models::AdapterRegistry::default_adapters().resolve(
+        *indexed->inspection);
+    EXPECT_TRUE(resolved) << resolved.error().detail;
+    model = std::move(*resolved);
+    model.tokenizer.eos_tokens = {258, 256};
+
+    auto loaded = PreparedTokenizer::load(store, model);
+    EXPECT_TRUE(loaded) << loaded.error().detail;
+    tokenizer = std::move(*loaded);
+
+    device.name = "Synthetic Apple M-Series";
+    device.registry_id = 0x51500001ULL;
+    device.apple_families = {9};
+    device.unified_memory = true;
+    device.page_size = 16 * kKiB;
+    device.max_buffer_length = 256 * kMiB;
+    device.recommended_max_working_set = 16 * kGiB;
+    device.unified_memory_bytes = 32 * kGiB;
+    device.os_build = "24D70";
+  }
+
+  std::vector<std::uint32_t> encode_single_user(std::string_view text) const {
+    tokenizer::EncodingScratch scratch;
+    PromptMessage pm;
+    pm.role = MessageRole::kUser;
+    pm.content = text;
+    std::vector<std::uint32_t> buf(512);
+    auto enc = tokenizer->encode_prompt(std::span(&pm, 1), {}, scratch,
+                                        std::span<std::uint32_t>(buf));
+    EXPECT_TRUE(enc) << enc.error().detail;
+    if (!enc) {
+      return {};
+    }
+    buf.resize(enc->token_ids.size());
+    return buf;
+  }
+
+  std::int32_t output_projection_step() const {
+    auto graph = runtime::compile_logical_graph(model);
+    EXPECT_TRUE(graph) << graph.error().detail;
+    if (!graph) {
+      return -1;
+    }
+    for (std::size_t i = 0; i < graph->ops.size(); ++i) {
+      if (graph->ops[i].kind == GraphOpKind::kOutputProjection) {
+        return static_cast<std::int32_t>(i);
+      }
+    }
+    return -1;
+  }
+};
+
+PromptMessage make_user_msg(std::string_view text) {
+  PromptMessage msg;
+  msg.role = MessageRole::kUser;
+  msg.content = text;
+  return msg;
+}
+
+std::string drain_stream(GenerationRequest& req) {
+  std::string out;
+  std::array<char, 64> buf{};
+  while (auto n = req.next_output(buf)) {
+    out.append(buf.data(), *n);
+  }
+  return out;
+}
+
+bool scratch_disjoint(const BatchScratchLease& a,
+                      const BatchScratchLease& b) noexcept {
+  return a.arena_id != b.arena_id || a.offset + a.size_bytes <= b.offset ||
+         b.offset + b.size_bytes <= a.offset;
+}
+
+bool owner_binding_disjoint(const BatchStateOwnerBinding& a,
+                            const BatchStateOwnerBinding& b) noexcept {
+  return a.buffer_index != b.buffer_index ||
+         a.offset + a.size_bytes <= b.offset ||
+         b.offset + b.size_bytes <= a.offset;
+}
+
+struct OwnerBindingPair {
+  std::span<const BatchStateOwnerBinding> first;
+  std::span<const BatchStateOwnerBinding> second;
+};
+
+void expect_owners_disjoint_by_id(OwnerBindingPair pair) {
+  std::map<std::uint32_t, BatchStateOwnerBinding> map_a;
+  for (const auto& x : pair.first) {
+    ASSERT_TRUE(map_a.emplace(x.owner_id, x).second)
+        << "duplicate owner_id " << x.owner_id;
+  }
+  std::map<std::uint32_t, BatchStateOwnerBinding> map_b;
+  for (const auto& y : pair.second) {
+    ASSERT_TRUE(map_b.emplace(y.owner_id, y).second)
+        << "duplicate owner_id " << y.owner_id;
+  }
+  ASSERT_EQ(map_a.size(), map_b.size());
+  for (const auto& [oid, x] : map_a) {
+    const auto it = map_b.find(oid);
+    ASSERT_NE(it, map_b.end()) << "missing owner_id " << oid;
+    EXPECT_TRUE(owner_binding_disjoint(x, it->second))
+        << "owner " << oid << " ranges alias across bindings";
+  }
+  // Also verify every owner pair across both sets is physically disjoint.
+  for (const auto& x : pair.first) {
+    for (const auto& y : pair.second) {
+      EXPECT_TRUE(owner_binding_disjoint(x, y))
+          << "owner " << x.owner_id << " aliases owner " << y.owner_id;
+    }
+  }
+}
+
+void expect_owners_within_plan(
+    const std::vector<BatchStateOwnerBinding>& bindings,
+    const std::vector<runtime::StateOwnerRange>& plan_ranges) {
+  std::map<std::uint32_t, const runtime::StateOwnerRange*> by_owner;
+  for (const auto& r : plan_ranges) {
+    ASSERT_TRUE(by_owner.emplace(r.owner_id, &r).second);
+  }
+  std::set<std::uint32_t> seen;
+  for (const auto& b : bindings) {
+    ASSERT_TRUE(seen.insert(b.owner_id).second);
+    const auto it = by_owner.find(b.owner_id);
+    ASSERT_NE(it, by_owner.end()) << "unexpected owner_id " << b.owner_id;
+    const runtime::StateOwnerRange& pr = *it->second;
+    EXPECT_EQ(b.primary_state_id, pr.primary_state_id);
+    EXPECT_EQ(b.buffer_index, pr.buffer_index);
+    EXPECT_EQ(b.size_bytes, pr.per_sequence_bytes);
+    EXPECT_GE(b.offset, pr.offset);
+    EXPECT_LE(b.offset + b.size_bytes, pr.offset + pr.total_bytes);
+  }
+  EXPECT_EQ(seen.size(), by_owner.size());
+}
+
+StateOwnerCheckpoint make_owner_checkpoint(const models::StateSpec& st,
+                                           std::uint64_t processed_position) {
+  StateOwnerCheckpoint cp{};
+  cp.state_id = st.id;
+  cp.processed_position = processed_position;
+  return cp;
+}
+
+// Reconstructs each turn's observed prefill input token sequence starting from
+// submission index `start_idx` so callers can identify turns strictly by their
+// unique encoded input span in the current workload.
+std::map<std::uint64_t, std::vector<std::uint32_t>> collect_prefill_tokens_from(
+    const std::vector<ObservedSubmission>& obs, std::size_t start_idx = 0) {
+  std::map<std::uint64_t, std::vector<std::uint32_t>> by_turn;
+  for (std::size_t i = start_idx; i < obs.size(); ++i) {
+    for (const ObservedBatchRow& r : obs[i].rows) {
+      if (r.phase == BatchRowPhase::kPrefillChunk) {
+        auto& vec = by_turn[r.turn_id];
+        if (vec.size() == r.start_position) {
+          vec.insert(vec.end(), r.input_tokens.begin(), r.input_tokens.end());
+        }
+      }
+    }
+  }
+  return by_turn;
+}
+
+std::optional<std::uint64_t> find_turn_by_tokens(
+    const std::map<std::uint64_t, std::vector<std::uint32_t>>& by_turn,
+    const std::vector<std::uint32_t>& expected_tokens) {
+  for (const auto& [tid, toks] : by_turn) {
+    if (toks == expected_tokens) {
+      return tid;
+    }
+  }
+  return std::nullopt;
+}
+
+AnePrefillCapability make_ane_fresh_capability(bool supports_overlap) {
+  AnePrefillCapability cap{};
+  cap.full_graph_coverage = true;
+  cap.exports_all_state_to_metal = true;
+  cap.exports_final_normalized_row = true;
+  cap.masks_last_chunk_padding = true;
+  cap.imports_prefix_from_metal = false;
+  cap.direct_shared_backing = false;
+  cap.max_chunk_tokens = 8;
+  cap.ane_weight_bytes = 64 * kKiB;
+  cap.shares_resident_weights_with_metal = false;
+  cap.ane_scratch_bytes = 16 * kKiB;
+  cap.handoff_staging_bytes = 8 * kKiB;
+  cap.retained_metal_fallback_bytes = 16 * kKiB;
+  cap.ane_preparation_peak_bytes = 16 * kKiB;
+  cap.max_concurrent_predictions = 1;
+  cap.output_handoff_slots = 1;
+  cap.state_transfer_slots = 1;
+  cap.staging_slots = 1;
+  cap.supports_overlap_with_decode = supports_overlap;
+  MeasuredPlacementEvidence ev{};
+  ev.prefers_ane_fresh = true;
+  ev.prefers_ane_resumed = false;
+  ev.rationale = "test ANE fresh prefill";
+  cap.measured_evidence = std::move(ev);
+  return cap;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Admission: queued waiter re-evaluates live cache at admission, holds no
+// cache pins while waiting, and survives caller input/scope drop.
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     QueuedWaiterReevaluatesLiveCacheAtAdmissionAndSurvivesInputDrop) {
+  SchedulerTestFixture f(256);
+
+  auto exec = std::make_shared<ScriptedBatchExecutor>(
+      ScriptedBatchExecutor::Config{.default_tokens = {79, 75, 258}});
+  ScriptedBatchExecutor::ReleaseGuard release_guard(*exec);
+
+  auto pool = std::make_shared<SequenceCachePool>(8);
+  EngineConfig cfg;
+  cfg.model = f.model;
+  cfg.tokenizer = f.tokenizer;
+  cfg.worker_limit = 1;
+  cfg.max_context_tokens = 256;
+  cfg.max_in_flight_requests = 4;
+  cfg.cache_pool = pool;
+  cfg.batch_executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  const std::vector<std::uint32_t> waiter_prompt_ids =
+      f.encode_single_user("shared-prefix-waiter-prompt");
+  const std::size_t waiter_prompt_len = waiter_prompt_ids.size();
+  ASSERT_GT(waiter_prompt_len, 8U);
+
+  std::vector<StateOwnerCheckpoint> initial_owners;
+  for (const auto& st : f.model.state) {
+    if (!st.alias_of_state.has_value()) {
+      initial_owners.push_back(make_owner_checkpoint(st, 4));
+    }
+  }
+  auto stale_id = pool->publish_shared_prefix(
+      "scope-evict", (*engine)->execution_identity(),
+      SequenceCacheUpdate{
+          .cached_tokens = std::span(waiter_prompt_ids.data(), 4),
+          .processed_tokens = 4,
+          .has_next_token_logits = false,
+          .state_owners = initial_owners,
+          .storage_generation = 1});
+  ASSERT_TRUE(stale_id);
+
+  exec->set_hold_all(true);
+  GenerationOptions gopts;
+  gopts.max_output_tokens = 8;
+
+  const PromptMessage blocker_msg = make_user_msg("blocker");
+  auto req1 = (*engine)->generate(std::span(&blocker_msg, 1), {}, gopts);
+  ASSERT_TRUE(req1) << req1.error().detail;
+  ScriptedBatchExecutor::ReleaseGuard guard_req1(*exec);
+  ASSERT_TRUE(exec->wait_for_held_count(1));
+
+  GenerationRequest req2;
+  GenerationRequest req3;
+  {
+    std::string temp_prompt = "shared-prefix-waiter-prompt";
+    std::string temp_scope_evict = "scope-evict";
+    std::string temp_scope_late = "scope-late";
+    PromptMessage m2 = make_user_msg(temp_prompt);
+    PromptMessage m3 = make_user_msg(temp_prompt);
+
+    auto r2 =
+        (*engine)->generate(std::span(&m2, 1), {}, gopts, temp_scope_evict);
+    ASSERT_TRUE(r2) << r2.error().detail;
+    req2 = std::move(*r2);
+
+    auto r3 =
+        (*engine)->generate(std::span(&m3, 1), {}, gopts, temp_scope_late);
+    ASSERT_TRUE(r3) << r3.error().detail;
+    req3 = std::move(*r3);
+
+    temp_prompt.assign(temp_prompt.size(), 'X');
+    temp_scope_evict.assign(temp_scope_evict.size(), 'Y');
+    temp_scope_late.assign(temp_scope_late.size(), 'Z');
+  }
+  ScriptedBatchExecutor::ReleaseGuard guard_waiters(*exec);
+
+  EXPECT_TRUE(pool->evict_handle(*stale_id));
+  EXPECT_FALSE(pool->is_live(*stale_id));
+
+  const std::size_t shared_len = waiter_prompt_len - 3;
+  std::vector<StateOwnerCheckpoint> late_owners;
+  for (const auto& st : f.model.state) {
+    if (!st.alias_of_state.has_value()) {
+      late_owners.push_back(make_owner_checkpoint(st, shared_len));
+    }
+  }
+  auto late_id = pool->publish_shared_prefix(
+      "scope-late", (*engine)->execution_identity(),
+      SequenceCacheUpdate{
+          .cached_tokens = std::span(waiter_prompt_ids.data(), shared_len),
+          .processed_tokens = shared_len,
+          .has_next_token_logits = false,
+          .state_owners = late_owners,
+          .storage_generation = 2});
+  ASSERT_TRUE(late_id);
+
+  exec->release_all_holds();
+
+  EXPECT_EQ(req1->wait().assistant_text, "OK");
+  const auto& res2 = req2.wait();
+  EXPECT_EQ(res2.finish_reason, FinishReason::kEosToken);
+  EXPECT_TRUE(res2.resume_plan.full_recompute);
+  EXPECT_EQ(res2.resume_plan.resume_position, 0U);
+
+  const auto& res3 = req3.wait();
+  EXPECT_EQ(res3.finish_reason, FinishReason::kEosToken);
+  EXPECT_TRUE(res3.resume_plan.shared_prefix_hit);
+  EXPECT_EQ(res3.resume_plan.resume_position, shared_len);
+  EXPECT_EQ(res3.resume_plan.replay_tokens, waiter_prompt_len - shared_len);
+  EXPECT_EQ(res3.assistant_text, "OK");
+}
+
+// ---------------------------------------------------------------------------
+// 2. Admission fairness: oldest-fitting bypass, first-claim-after-bypass, and
+// idle unpinned cache reclamation.
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     OldestFittingBypassFirstClaimAndIdleCacheReclamation) {
+  SchedulerTestFixture f(256);
+
+  auto exec =
+      std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+          .capabilities = {.max_in_flight_submissions = 4},
+          .default_tokens = {65, 258}});
+  ScriptedBatchExecutor::ReleaseGuard release_guard(*exec);
+
+  auto pool = std::make_shared<SequenceCachePool>(8);
+  EngineConfig cfg;
+  cfg.model = f.model;
+  cfg.tokenizer = f.tokenizer;
+  cfg.worker_limit = 2;
+  cfg.max_context_tokens = 200;
+  cfg.max_active_sequence_tokens = 260;
+  cfg.max_in_flight_requests = 8;
+  cfg.cache_pool = pool;
+  cfg.batch_executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  std::vector<std::uint32_t> idle_toks(100, 65);
+  std::vector<StateOwnerCheckpoint> owners;
+  for (const auto& st : f.model.state) {
+    if (!st.alias_of_state.has_value()) {
+      owners.push_back(make_owner_checkpoint(st, 100));
+    }
+  }
+  auto idle_handle = pool->publish_shared_prefix(
+      "idle-reclaim-scope", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = idle_toks,
+                          .processed_tokens = 100,
+                          .has_next_token_logits = false,
+                          .state_owners = owners,
+                          .storage_generation = 1});
+  ASSERT_TRUE(idle_handle);
+  ASSERT_TRUE(pool->is_live(*idle_handle));
+
+  exec->set_hold_predicate([](const ObservedSubmission& s) {
+    return s.phase == ExecutionPhase::kProjectAndSample;
+  });
+
+  const PromptMessage msg_a = make_user_msg("turn-A");
+  GenerationOptions opt_a;
+  opt_a.max_output_tokens = 135;
+  auto req_a = (*engine)->generate(std::span(&msg_a, 1), {}, opt_a);
+  ASSERT_TRUE(req_a) << req_a.error().detail;
+  ScriptedBatchExecutor::ReleaseGuard guard_a(*exec);
+  ASSERT_TRUE(exec->wait_for_held_count(1));
+
+  const PromptMessage msg_b = make_user_msg("turn-B-large");
+  GenerationOptions opt_b;
+  opt_b.max_output_tokens = 150;
+  auto req_b = (*engine)->generate(std::span(&msg_b, 1), {}, opt_b);
+  ScriptedBatchExecutor::ReleaseGuard guard_b(*exec);
+  ASSERT_TRUE(req_b) << req_b.error().detail;
+
+  const PromptMessage msg_c = make_user_msg("turn-C-small");
+  GenerationOptions opt_c;
+  opt_c.max_output_tokens = 0;
+  auto req_c = (*engine)->generate(std::span(&msg_c, 1), {}, opt_c);
+  ScriptedBatchExecutor::ReleaseGuard guard_c(*exec);
+  ASSERT_TRUE(req_c) << req_c.error().detail;
+
+  const auto& res_c = req_c->wait();
+  EXPECT_EQ(res_c.finish_reason, FinishReason::kTokenLimit);
+  EXPECT_FALSE(pool->is_live(*idle_handle))
+      << "idle unpinned cache entry should have been reclaimed at admission";
+
+  const PromptMessage msg_d = make_user_msg("turn-D-tiny");
+  GenerationOptions opt_d;
+  opt_d.max_output_tokens = 60;
+  auto req_d = (*engine)->generate(std::span(&msg_d, 1), {}, opt_d);
+  ASSERT_TRUE(req_d) << req_d.error().detail;
+  ScriptedBatchExecutor::ReleaseGuard guard_d(*exec);
+
+  {
+    std::set<std::uint64_t> turns_before_a_done;
+    for (const auto& s : exec->observed_submissions()) {
+      for (const auto& r : s.rows) {
+        turns_before_a_done.insert(r.turn_id);
+      }
+    }
+    EXPECT_EQ(turns_before_a_done.size(), 2U);
+  }
+
+  exec->release_all_holds();
+
+  const auto& res_a = req_a->wait();
+  const auto& res_b = req_b->wait();
+  const auto& res_d = req_d->wait();
+  EXPECT_EQ(res_a.finish_reason, FinishReason::kEosToken);
+  EXPECT_EQ(res_b.finish_reason, FinishReason::kEosToken);
+  EXPECT_EQ(res_d.finish_reason, FinishReason::kEosToken);
+
+  const auto tokens_b = f.encode_single_user("turn-B-large");
+  const auto tokens_d = f.encode_single_user("turn-D-tiny");
+  const auto obs = exec->observed_submissions();
+  const auto by_turn = collect_prefill_tokens_from(obs);
+  const auto tid_b = find_turn_by_tokens(by_turn, tokens_b);
+  const auto tid_d = find_turn_by_tokens(by_turn, tokens_d);
+  ASSERT_TRUE(tid_b.has_value());
+  ASSERT_TRUE(tid_d.has_value());
+
+  std::optional<std::size_t> first_b_sub;
+  std::optional<std::size_t> first_d_sub;
+  for (std::size_t i = 0; i < obs.size(); ++i) {
+    for (const auto& r : obs[i].rows) {
+      if (r.turn_id == *tid_b && !first_b_sub.has_value()) {
+        first_b_sub = i;
+      }
+      if (r.turn_id == *tid_d && !first_d_sub.has_value()) {
+        first_d_sub = i;
+      }
+    }
+  }
+  ASSERT_TRUE(first_b_sub.has_value() && first_d_sub.has_value());
+  EXPECT_LT(*first_b_sub, *first_d_sub);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Fix 4: Shared prefix storage is charged exactly once across idle, pinned,
+// and shared concurrent use, plus each continuation's private growth.
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     SharedPrefixChargedOnceAcrossIdlePinnedAndConcurrentContinuations) {
+  SchedulerTestFixture f(256);
+
+  const std::string prompt_text =
+      "an actual common prompt plus a suffix to process";
+  const std::vector<std::uint32_t> full_ids = f.encode_single_user(prompt_text);
+  ASSERT_GT(full_ids.size(), 10U);
+  const std::size_t shared_len = full_ids.size() - 1;
+  constexpr std::uint32_t kMaxOut = 8;
+  const std::uint64_t growth_each = 1ULL + kMaxOut;
+  const std::uint64_t one_fits_budget = shared_len + growth_each;
+  const std::uint64_t two_fit_budget = shared_len + 2ULL * growth_each;
+
+  std::vector<StateOwnerCheckpoint> owners;
+  for (const auto& st : f.model.state) {
+    if (!st.alias_of_state.has_value()) {
+      owners.push_back(make_owner_checkpoint(st, shared_len));
+    }
+  }
+
+  auto run_budget_case = [&](std::uint64_t budget, bool expect_concurrent) {
+    SCOPED_TRACE(expect_concurrent ? "two_fit_budget" : "one_fits_budget");
+    auto exec =
+        std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+            .capabilities = {.max_in_flight_submissions = 2},
+            .default_tokens = {65, 66, 258}});
+    auto pool = std::make_shared<SequenceCachePool>(8);
+
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.worker_limit = 2;
+    cfg.max_context_tokens = 256;
+    cfg.max_active_sequence_tokens = budget;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    ASSERT_TRUE(pool->publish_shared_prefix(
+        "shared-budget-scope", (*engine)->execution_identity(),
+        SequenceCacheUpdate{
+            .cached_tokens = std::span(full_ids.data(), shared_len),
+            .processed_tokens = shared_len,
+            .has_next_token_logits = false,
+            .state_owners = owners,
+            .storage_generation = 7}));
+
+    // Hold Turn A's first kDecode so Turn A occupies its worker + shared pin +
+    // private growth while Turn B arrives.
+    std::atomic<bool> held_first_decode{false};
+    exec->set_hold_predicate([&](const ObservedSubmission& s) {
+      return s.phase == ExecutionPhase::kDecode &&
+             !held_first_decode.exchange(true);
+    });
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = kMaxOut;
+    const PromptMessage msg = make_user_msg(prompt_text);
+
+    auto req_a = (*engine)->generate(std::span(&msg, 1), {}, gopts,
+                                     "shared-budget-scope");
+    ASSERT_TRUE(req_a) << req_a.error().detail;
+    ScriptedBatchExecutor::ReleaseGuard guard_a(*exec);
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+
+    const std::uint64_t turn_a =
+        exec->observed_submissions().front().rows.front().turn_id;
+
+    auto req_b = (*engine)->generate(std::span(&msg, 1), {}, gopts,
+                                     "shared-budget-scope");
+    ASSERT_TRUE(req_b) << req_b.error().detail;
+    ScriptedBatchExecutor::ReleaseGuard guard_b(*exec);
+
+    if (expect_concurrent) {
+      // Positive concurrency check (bounded wait only bounds failure): Turn B
+      // must start executing while Turn A is still held in flight!
+      ASSERT_TRUE(exec->wait_for_observed(
+          [turn_a](const std::vector<ObservedSubmission>& obs) {
+            for (const auto& s : obs) {
+              for (const auto& r : s.rows) {
+                if (r.turn_id != turn_a) {
+                  return true;
+                }
+              }
+            }
+            return false;
+          }));
+      EXPECT_EQ((*engine)->active_workers(), 2U);
+    }
+
+    exec->release_all_holds();
+    const auto& res_a = req_a->wait();
+    const auto& res_b = req_b->wait();
+    EXPECT_EQ(res_a.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(res_b.finish_reason, FinishReason::kEosToken);
+    EXPECT_TRUE(res_a.resume_plan.shared_prefix_hit);
+    EXPECT_TRUE(res_b.resume_plan.shared_prefix_hit);
+    EXPECT_EQ(res_a.resume_plan.resume_position, shared_len);
+    EXPECT_EQ(res_b.resume_plan.resume_position, shared_len);
+    EXPECT_EQ(res_a.assistant_text, "AB");
+    EXPECT_EQ(res_b.assistant_text, "AB");
+
+    // Verify exclusion or overlap strictly from recorded live intervals (no
+    // negative timing windows!).
+    const auto obs = exec->observed_submissions();
+    std::map<std::uint64_t, ObservedSubmission> by_id;
+    std::optional<std::uint64_t> turn_b;
+    std::size_t last_a = 0;
+    std::size_t first_b = obs.size();
+    for (std::size_t i = 0; i < obs.size(); ++i) {
+      by_id[obs[i].submission_id] = obs[i];
+      for (const auto& r : obs[i].rows) {
+        if (r.turn_id == turn_a) {
+          last_a = i;
+        } else {
+          turn_b = r.turn_id;
+          first_b = std::min(first_b, i);
+        }
+      }
+    }
+    ASSERT_TRUE(turn_b.has_value());
+    bool saw_live_overlap = false;
+    for (const auto& s : obs) {
+      bool s_has_a = false;
+      bool s_has_b = false;
+      for (const auto& r : s.rows) {
+        if (r.turn_id == turn_a) s_has_a = true;
+        if (r.turn_id == *turn_b) s_has_b = true;
+      }
+      if (s_has_a && s_has_b) {
+        saw_live_overlap = true;
+      }
+      for (const std::uint64_t oid : s.concurrent_submission_ids) {
+        const auto& other = by_id.at(oid);
+        for (const auto& r : other.rows) {
+          if ((s_has_a && r.turn_id == *turn_b) ||
+              (s_has_b && r.turn_id == turn_a)) {
+            saw_live_overlap = true;
+          }
+        }
+      }
+    }
+    EXPECT_EQ(saw_live_overlap, expect_concurrent);
+    if (!expect_concurrent) {
+      EXPECT_GT(first_b, last_a)
+          << "at one-fits budget, Turn B must wait until Turn A completes";
+    }
+  };
+
+  run_budget_case(one_fits_budget, /*expect_concurrent=*/false);
+  run_budget_case(two_fit_budget, /*expect_concurrent=*/true);
+
+  // Exact-hit without usable logits whose pinned prefix + 1 replay + output
+  // allowance exceeds budget (`N + 1 + kMaxOut > N + kMaxOut`), while cold
+  // replay fits (`N + kMaxOut <= N + kMaxOut`): admission must drop the
+  // provisional prefix pin, reclaim the idle prefix, and complete cold without
+  // stalling or requiring another arrival/cancellation.
+  {
+    auto exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {65, 258}});
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.worker_limit = 1;
+    cfg.max_context_tokens = 256;
+    cfg.max_active_sequence_tokens = full_ids.size() + kMaxOut;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    std::vector<StateOwnerCheckpoint> exact_owners;
+    for (const auto& st : f.model.state) {
+      if (!st.alias_of_state.has_value()) {
+        exact_owners.push_back(make_owner_checkpoint(st, full_ids.size()));
+      }
+    }
+    ASSERT_TRUE(pool->publish_shared_prefix(
+        "exact-no-logits-scope", (*engine)->execution_identity(),
+        SequenceCacheUpdate{.cached_tokens = full_ids,
+                            .processed_tokens = full_ids.size(),
+                            .has_next_token_logits = false,
+                            .state_owners = exact_owners,
+                            .storage_generation = 1}));
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = kMaxOut;
+    const PromptMessage msg = make_user_msg(prompt_text);
+    auto req = (*engine)->generate(std::span(&msg, 1), {}, gopts,
+                                   "exact-no-logits-scope");
+    ASSERT_TRUE(req) << req.error().detail;
+    const auto& res = req->wait();
+    EXPECT_EQ(res.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(res.assistant_text, "A");
+    EXPECT_TRUE(res.resume_plan.full_recompute);
+    EXPECT_EQ(res.resume_plan.resume_position, 0U);
+    EXPECT_EQ(res.resume_plan.replay_tokens, full_ids.size());
+
+    // Confirm the backend actually received the full cold prompt suffix
+    // starting from position 0 matching `res.resume_plan`.
+    const auto by_turn =
+        collect_prefill_tokens_from(exec->observed_submissions());
+    EXPECT_TRUE(find_turn_by_tokens(by_turn, full_ids).has_value());
+  }
+}
+
+// Deliver several independent prompt results together. BatchCompletion permits
+// publication before submit_batch returns. The next scheduling opportunity
+// sees all the final rows, regardless of when workers process sampled IDs.
+class GroupedPrefills final : public BatchExecutor {
+ public:
+  explicit GroupedPrefills(std::shared_ptr<ScriptedBatchExecutor> device)
+      : device_(std::move(device)) {
+    device_->set_hold_predicate([](const ObservedSubmission& s) {
+      return s.phase == ExecutionPhase::kPrefill &&
+             std::ranges::any_of(
+                 s.rows, [](const auto& r) { return r.is_final_chunk; });
+    });
+  }
+
+  BatchCapabilities capabilities() const override {
+    return device_->capabilities();
+  }
+
+  Result<void> submit_batch(const BatchSubmission& batch,
+                            BatchCompletion&& completion) const override {
+    auto result = device_->submit_batch(batch, std::move(completion));
+    if (!result) return result;
+    if (!published_) {
+      if (!device_->wait_for_held_count(
+              capabilities().max_in_flight_submissions,
+              std::chrono::milliseconds::zero())) {
+        return result;
+      }
+      device_->release_all_holds();
+      published_ = true;
+    }
+    // Finish subsequent chunks before accepting more work. Both unfinished
+    // prompts are then eligible at every chunk boundary.
+    EXPECT_TRUE(device_->wait_for_in_flight_zero());
+    return result;
+  }
+
+ private:
+  std::shared_ptr<ScriptedBatchExecutor> device_;
+  mutable bool published_ = false;
+};
+
+runtime::Assessment assess_grouped_prefills(const SchedulerTestFixture& f,
+                                            WorkloadSettings ws) {
+  const auto workers = ws.worker_limit;
+  TestOnlyExecution::Options opt;
+  opt.scratch_schedule_builder =
+      [workers](const ResolvedModel&, const runtime::ShapeEnvelope&,
+                ExecutionTarget) -> Result<ScratchScheduleSpec> {
+    ScratchScheduleSpec sc;
+    sc.output_slots = workers;
+    // Independent prompt workspaces and final rows can all be in flight.
+    for (std::uint32_t i = 0; i < workers; ++i) {
+      sc.buffers.push_back(
+          ScratchBufferSpec{.id = i + 1,
+                            .name = "prefill_" + std::to_string(i),
+                            .phase = ExecutionPhase::kPrefill,
+                            .size_bytes = 4096,
+                            .slot_index = i});
+    }
+    return sc;
+  };
+  ExecutionRegistry reg;
+  reg.add(std::make_shared<TestOnlyExecution>(opt));
+  ws.cache_budget_bytes = 64 * kMiB;
+  ws.max_context_tokens = 256;
+  ws.reserved_sessions = workers;
+  ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+  return runtime::assess(f.model, f.device, reg, ws, ledger,
+                         f.tokenizer->resources());
+}
+
+TEST(SchedulerContractTest,
+     RoundRobinAcrossBatchBoundariesAndBoundedLongPromptProgress) {
+  SchedulerTestFixture f(256);
+  constexpr std::uint32_t kWorkers = 5;
+  constexpr std::uint32_t kBudget = 2;
+  const auto assessed = assess_grouped_prefills(
+      f, {.worker_limit = kWorkers, .max_batch_tokens = kBudget});
+  if (!assessed.plan.has_value()) {
+    GTEST_FAIL() << "expected a plan with independent prefill slots";
+  }
+  auto exec =
+      std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+          .capabilities = {.max_in_flight_submissions = kWorkers},
+          .default_tokens = {65, 66, 67, 68, 258}});
+  EngineConfig cfg;
+  cfg.model = f.model;
+  cfg.tokenizer = f.tokenizer;
+  cfg.load_plan = *assessed.plan;
+  cfg.batch_executor = std::make_shared<GroupedPrefills>(exec);
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  GenerationOptions opts;
+  opts.max_output_tokens = 5;
+  auto submit = [&](std::string_view text) {
+    const auto msg = make_user_msg(text);
+    return (*engine)->generate(std::span(&msg, 1), {}, opts);
+  };
+  auto a = submit("s1");
+  auto b = submit("s2");
+  auto c = submit("s3");
+  ScriptedBatchExecutor::ReleaseGuard streams(*exec);
+  ASSERT_TRUE(a && b && c);
+  ASSERT_TRUE(exec->wait_for_held_count(3));
+  const auto inputs = collect_prefill_tokens_from(exec->observed_submissions());
+  std::set<std::uint64_t> pending;
+  for (const auto* text : {"s1", "s2", "s3"}) {
+    const auto tid = find_turn_by_tokens(inputs, f.encode_single_user(text));
+    ASSERT_TRUE(tid.has_value());
+    ASSERT_TRUE(pending.insert(*tid).second);
+  }
+
+  // Complete the three final chunks together with the first non-final
+  // chunk of each long prompt. Projection participates in the decode
+  // rotation and requires no worker acknowledgement before its first turn.
+  const auto start = exec->observed_submissions().size();
+  exec->set_hold_all(true);
+  auto p = submit("long-prompt-alpha-with-many-tokens-for-chunking");
+  auto q = submit("long-prompt-bravo-with-many-tokens-for-chunking");
+  ScriptedBatchExecutor::ReleaseGuard prompts(*exec);
+  ASSERT_TRUE(p && q);
+  ASSERT_TRUE(exec->wait_for_observed([](const auto& history) {
+    return std::ranges::any_of(history, [](const auto& s) {
+      return s.phase == ExecutionPhase::kProjectAndSample;
+    });
+  }));
+  for (auto* r : {&*a, &*b, &*c, &*p, &*q}) {
+    const auto& result = r->wait();
+    EXPECT_EQ(result.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(result.assistant_text, "ABCD");
+  }
+
+  const auto obs = exec->observed_submissions();
+  ASSERT_GE(obs.size(), start + 2);
+  std::set<std::uint64_t> runnable;
+  for (std::size_t i = start; i < start + 2; ++i) {
+    ASSERT_EQ(obs[i].rows.size(), 1U);
+    const auto& r = obs[i].rows.front();
+    ASSERT_EQ(r.phase, BatchRowPhase::kPrefillChunk);
+    ASSERT_FALSE(r.is_final_chunk);
+    runnable.insert(r.turn_id);
+  }
+  ASSERT_EQ(runnable.size(), 2U);
+  const auto streams_by_id = pending;
+  std::optional<std::uint64_t> last_prompt;
+  std::size_t competing_chunks = 0;
+  std::size_t projected_batches = 0;
+  bool packed = false;
+  std::set<std::uint64_t> served_since_chunk;
+  bool saw_repeat = false;
+  for (std::size_t i = 0; i < obs.size(); ++i) {
+    const auto& s = obs[i];
+    std::size_t tokens = 0;
+    std::set<std::uint64_t> unique;
+    for (const auto& r : s.rows) {
+      tokens += r.input_tokens.size();
+      EXPECT_EQ(r.valid_tokens, r.input_tokens.size());
+      EXPECT_TRUE(unique.insert(r.turn_id).second);
+    }
+    EXPECT_EQ(tokens, s.total_valid_tokens);
+    EXPECT_LE(tokens, kBudget);
+    if (i < start + 2) continue;
+    std::size_t projected = 0;
+    bool decode = false;
+    for (const auto& r : s.rows) {
+      if (streams_by_id.contains(r.turn_id)) {
+        if (r.phase == BatchRowPhase::kProjectAndSample) {
+          EXPECT_EQ(pending.erase(r.turn_id), 1U);
+          ++projected;
+        } else if (r.phase == BatchRowPhase::kDecodeStep) {
+          decode = true;
+        }
+      } else if (r.phase == BatchRowPhase::kPrefillChunk) {
+        if (runnable.size() == 2) {
+          EXPECT_NE(last_prompt, r.turn_id) << "runnable prompts must rotate";
+          last_prompt = r.turn_id;
+          ++competing_chunks;
+        }
+        if (r.is_final_chunk) runnable.erase(r.turn_id);
+        served_since_chunk.clear();
+      }
+    }
+    if (!runnable.empty()) {
+      for (const auto& r : s.rows) {
+        if (streams_by_id.contains(r.turn_id)) {
+          EXPECT_TRUE(served_since_chunk.insert(r.turn_id).second)
+              << "a runnable prompt must advance before a stream repeats";
+        }
+      }
+    }
+    if (projected > 0) {
+      ++projected_batches;
+      packed = packed || projected == kBudget;
+    }
+    if (decode) {
+      EXPECT_TRUE(pending.empty()) << "a ready first projection was skipped";
+      saw_repeat = true;
+    }
+  }
+  EXPECT_TRUE(pending.empty());
+  EXPECT_TRUE(packed);
+  EXPECT_GE(projected_batches, 2U);
+  EXPECT_TRUE(saw_repeat);
+  EXPECT_GE(competing_chunks, 8U);
+  EXPECT_TRUE(runnable.empty());
+}
+
+TEST(SchedulerContractTest,
+     ExplicitMixedMetalBatchRequiresCapabilityAndCombinedTokenBudget) {
+  SchedulerTestFixture f(256);
+  const std::string long_text(192, 'p');
+  const auto long_msg = make_user_msg(long_text);
+  const auto short_msg = make_user_msg("stream");
+  const auto long_ids = f.encode_single_user(long_text);
+  const auto short_ids = f.encode_single_user("stream");
+  GenerationOptions opts;
+  opts.max_output_tokens = 5;
+  constexpr std::uint32_t kBudget = 4;
+
+  for (const bool mixing : {false, true}) {
+    SCOPED_TRACE(mixing ? "mixing enabled" : "mixing disabled");
+    auto exec =
+        std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+            .capabilities = {.max_in_flight_submissions = 1,
+                             .supports_mixed_prefill_decode_batch = mixing},
+            .default_tokens = {88, 89, 90, 258}});
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.worker_limit = 2;
+    cfg.max_context_tokens = 256;
+    cfg.max_batch_tokens = kBudget;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    // A worker may deliver its token after the prompt finishes. Supply work
+    // until a decode actually competes with an unfinished prompt. Check every
+    // such opportunity, including the first one, for both capability settings.
+    bool competed = false;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+      const auto start = exec->observed_submissions().size();
+      exec->set_hold_all(true);
+      auto prompt = (*engine)->generate(std::span(&long_msg, 1), {}, opts);
+      ScriptedBatchExecutor::ReleaseGuard guard_prompt(*exec);
+      ASSERT_TRUE(prompt);
+      ASSERT_TRUE(exec->wait_for_held_count(1));
+      auto stream = (*engine)->generate(std::span(&short_msg, 1), {}, opts);
+      ScriptedBatchExecutor::ReleaseGuard guard_stream(*exec);
+      ASSERT_TRUE(stream);
+      exec->release_all_holds();
+      ASSERT_EQ(stream->wait().assistant_text, "XYZ");
+      ASSERT_EQ(prompt->wait().assistant_text, "XYZ");
+
+      const auto obs = exec->observed_submissions();
+      const auto inputs = collect_prefill_tokens_from(obs, start);
+      const auto prompt_id = find_turn_by_tokens(inputs, long_ids);
+      const auto stream_id = find_turn_by_tokens(inputs, short_ids);
+      ASSERT_TRUE(prompt_id && stream_id && *prompt_id != *stream_id);
+      bool pending = false;
+      for (std::size_t i = start; i < obs.size(); ++i) {
+        const auto& s = obs[i];
+        std::size_t tokens = 0;
+        bool decode = false;
+        bool prefill = false;
+        bool next_pending = pending;
+        bool advances_prompt = false;
+        for (const auto& row : s.rows) {
+          tokens += row.input_tokens.size();
+          EXPECT_EQ(row.input_tokens.size(), row.valid_tokens);
+          if (row.phase == BatchRowPhase::kDecodeStep) {
+            decode = true;
+            if (pending) EXPECT_EQ(row.turn_id, *stream_id);
+          }
+          if (row.phase == BatchRowPhase::kPrefillChunk) {
+            prefill = true;
+            if (row.turn_id == *prompt_id) {
+              advances_prompt = row.valid_tokens > 0;
+              next_pending = !row.is_final_chunk;
+            }
+          }
+        }
+        EXPECT_EQ(tokens, s.total_valid_tokens);
+        EXPECT_LE(tokens, kBudget);
+        if (decode && prefill) EXPECT_TRUE(mixing);
+        // A single submission slot means the previous prompt chunk has
+        // completed. Its remaining IDs are eligible for the spare budget.
+        if (decode && pending) {
+          competed = true;
+          EXPECT_EQ(advances_prompt, mixing);
+        }
+        pending = next_pending;
+      }
+      EXPECT_FALSE(pending);
+    } while (!competed && std::chrono::steady_clock::now() < deadline);
+    ASSERT_TRUE(competed) << "no decode observed during prompt prefill";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Fix 1: A blocked round lead must not stall runnable independent work,
+// including a projection consumer that became ready after the round snapshot.
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     BlockedDecodeLeadSkipsToRunnableProjectionConsumerWithoutStalling) {
+  SchedulerTestFixture f(256);
+  const std::int32_t proj = f.output_projection_step();
+  ASSERT_GT(proj, 1);
+
+  // Legal overlap-capable plan with 1 shared `decode_ws` and 2 distinct
+  // `kProjectAndSample` slots (`proj_0`, `proj_1`) + 2 `kOutputHandoff` slots.
+  // While Turn C holds `decode_ws` + `proj_0`, Turn A (in `round_remaining_`
+  // waiting for `decode_ws`) is blocked, while Turn B (becoming ready for
+  // projection after the round snapshot) can run immediately on `proj_1`!
+  TestOnlyExecution::Options opt;
+  opt.scratch_schedule_builder =
+      [proj](const ResolvedModel&, const runtime::ShapeEnvelope&,
+             ExecutionTarget) -> Result<ScratchScheduleSpec> {
+    ScratchScheduleSpec sc;
+    sc.allow_prefill_decode_overlap = true;
+    sc.output_slots = 2;
+    sc.buffers = {
+        ScratchBufferSpec{.id = 1,
+                          .name = "prefill_ws",
+                          .phase = ExecutionPhase::kPrefill,
+                          .size_bytes = 8 * kKiB,
+                          .alignment = 256,
+                          .first_step = 0,
+                          .last_step = proj - 1},
+        ScratchBufferSpec{.id = 2,
+                          .name = "decode_ws",
+                          .phase = ExecutionPhase::kDecode,
+                          .size_bytes = 8 * kKiB,
+                          .alignment = 256,
+                          .first_step = 0,
+                          .last_step = proj - 1},
+        ScratchBufferSpec{.id = 3,
+                          .name = "proj_0",
+                          .phase = ExecutionPhase::kProjectAndSample,
+                          .size_bytes = 8 * kKiB,
+                          .alignment = 256,
+                          .first_step = proj,
+                          .last_step = proj,
+                          .slot_index = 0},
+        ScratchBufferSpec{.id = 4,
+                          .name = "proj_1",
+                          .phase = ExecutionPhase::kProjectAndSample,
+                          .size_bytes = 8 * kKiB,
+                          .alignment = 256,
+                          .first_step = proj,
+                          .last_step = proj,
+                          .slot_index = 1},
+        ScratchBufferSpec{.id = 5,
+                          .name = "handoff_0",
+                          .phase = ExecutionPhase::kHandoff,
+                          .size_bytes = 256,
+                          .alignment = 256,
+                          .first_step = proj - 1,
+                          .last_step = proj,
+                          .role = ScratchBufferRole::kOutputHandoff,
+                          .slot_index = 0},
+        ScratchBufferSpec{.id = 6,
+                          .name = "handoff_1",
+                          .phase = ExecutionPhase::kHandoff,
+                          .size_bytes = 256,
+                          .alignment = 256,
+                          .first_step = proj - 1,
+                          .last_step = proj,
+                          .role = ScratchBufferRole::kOutputHandoff,
+                          .slot_index = 1},
+    };
+    return sc;
+  };
+
+  ExecutionRegistry reg;
+  reg.add(std::make_shared<TestOnlyExecution>(opt));
+  WorkloadSettings ws;
+  ws.cache_budget_bytes = 64 * kMiB;
+  ws.worker_limit = 3;
+  ws.max_context_tokens = 256;
+  ws.max_batch_tokens =
+      1;  // Forces Turn C and Turn A into separate decode batches.
+  ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+  auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                  f.tokenizer->resources());
+  ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+  if (!assessed.plan.has_value()) {
+    GTEST_FAIL() << "expected assessed LoadPlan";
+  }
+
+  auto exec =
+      std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+          .capabilities = {.max_in_flight_submissions = 4},
+          .default_tokens = {65, 66, 258}});
+  ScriptedBatchExecutor::ReleaseGuard release_guard(*exec);
+
+  auto pool = std::make_shared<SequenceCachePool>(8);
+  EngineConfig cfg;
+  cfg.model = f.model;
+  cfg.tokenizer = f.tokenizer;
+  cfg.load_plan = *assessed.plan;
+  cfg.cache_pool = pool;
+  cfg.batch_executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  // Publish shared prompt with retained logits so C and A skip prefill and
+  // enter decode together, then hold C's first kDecode (holding `decode_ws` +
+  // `proj_0`) while A stays blocked in `round_remaining_` waiting on
+  // `decode_ws`!
+  const auto existing_ids = f.encode_single_user("existing");
+  std::vector<StateOwnerCheckpoint> owners;
+  for (const auto& st : f.model.state) {
+    if (!st.alias_of_state.has_value()) {
+      owners.push_back(make_owner_checkpoint(st, existing_ids.size()));
+    }
+  }
+  ASSERT_TRUE(pool->publish_shared_prefix(
+      "blocked-lead-scope", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = existing_ids,
+                          .processed_tokens = existing_ids.size(),
+                          .has_next_token_logits = true,
+                          .state_owners = owners,
+                          .storage_generation = 1}));
+
+  std::atomic<bool> held_first_decode{false};
+  exec->set_hold_predicate([&](const ObservedSubmission& s) {
+    if (s.phase == ExecutionPhase::kDecode &&
+        !held_first_decode.exchange(true)) {
+      return true;
+    }
+    return false;
+  });
+
+  GenerationOptions gopts;
+  gopts.max_output_tokens = 4;
+  const PromptMessage m_cached = make_user_msg("existing");
+  const PromptMessage m_fresh = make_user_msg("fresh-unblocker");
+
+  auto req_c = (*engine)->generate(std::span(&m_cached, 1), {}, gopts,
+                                   "blocked-lead-scope");
+  auto req_a = (*engine)->generate(std::span(&m_cached, 1), {}, gopts,
+                                   "blocked-lead-scope");
+  ScriptedBatchExecutor::ReleaseGuard guard_ca(*exec);
+  ASSERT_TRUE(req_c && req_a);
+
+  // Wait until C holds `decode_ws` + `proj_0` in flight and A has already
+  // delivered its first token (so A is kReadyForDecode and blocked on
+  // `decode_ws`!).
+  ASSERT_TRUE(exec->wait_for_held_count(1));
+  std::array<char, 4> byte_buf{};
+  ASSERT_TRUE(req_a->next_output(byte_buf).has_value());
+
+  // Now submit Turn B (uncached): B runs prefill on `prefill_ws`, finishes
+  // prefill holding `handoff_0`, and becomes `kReadyForProjectAndSample` AFTER
+  // A's decode round was snapshotted! B MUST NOT be stalled behind blocked
+  // decode lead A: B MUST run its projection on `proj_1` while C is STILL held!
+  const std::size_t mark_b = exec->observed_submissions().size();
+  auto req_b = (*engine)->generate(std::span(&m_fresh, 1), {}, gopts);
+  ASSERT_TRUE(req_b) << req_b.error().detail;
+  ScriptedBatchExecutor::ReleaseGuard guard_b(*exec);
+
+  const bool b_projected_while_c_held = exec->wait_for_observed(
+      [mark_b](const std::vector<ObservedSubmission>& obs) {
+        for (std::size_t i = mark_b; i < obs.size(); ++i) {
+          if (obs[i].phase == ExecutionPhase::kProjectAndSample) {
+            return true;
+          }
+        }
+        return false;
+      });
+  EXPECT_TRUE(b_projected_while_c_held)
+      << "runnable post-snapshot projection must bypass a blocked decode lead";
+
+  // Release C's held decode -> C, A (preserving its round opportunity), and B
+  // all complete cleanly without cancellation or any third arrival!
+  exec->release_all_holds();
+  EXPECT_EQ(req_c->wait().assistant_text, "AB");
+  EXPECT_EQ(req_a->wait().assistant_text, "AB");
+  EXPECT_EQ(req_b->wait().assistant_text, "AB");
+}
+
+// ---------------------------------------------------------------------------
+// 7. Fix 2 & Projection audit: final hidden row is planned and reserved before
+// production, stays disjoint from projection writes even when ordinary prefill
+// scratch legally reuses memory with projection logits, survives held sampling
+// reads while another prompt advances, and permits overlap on distinct ranges.
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     FinalRowHandoffStaysDisjointFromProjectionWritesWithTemporalScratchReuse) {
+  SchedulerTestFixture f(256);
+  const std::int32_t proj = f.output_projection_step();
+  ASSERT_GT(proj, 1);
+
+  // Part A: Legal temporal reuse (exclusive schedule: prefill [0, proj-1] and
+  // logits [proj, proj] reuse 8 KiB) while the planned final-row handoff stays
+  // strictly disjoint and preserves per-turn marker bytes through projection!
+  {
+    TestOnlyExecution::Options opt;
+    opt.scratch_schedule_builder =
+        [proj](const ResolvedModel&, const runtime::ShapeEnvelope&,
+               ExecutionTarget) -> Result<ScratchScheduleSpec> {
+      ScratchScheduleSpec sc;
+      sc.allow_prefill_decode_overlap = false;
+      sc.buffers = {
+          ScratchBufferSpec{.id = 1,
+                            .name = "prefill",
+                            .phase = ExecutionPhase::kPrefill,
+                            .size_bytes = 8 * kKiB,
+                            .alignment = 256,
+                            .first_step = 0,
+                            .last_step = proj - 1},
+          ScratchBufferSpec{.id = 2,
+                            .name = "decode",
+                            .phase = ExecutionPhase::kDecode,
+                            .size_bytes = 4 * kKiB,
+                            .alignment = 256,
+                            .first_step = 0,
+                            .last_step = proj - 1},
+          ScratchBufferSpec{.id = 3,
+                            .name = "logits",
+                            .phase = ExecutionPhase::kProjectAndSample,
+                            .size_bytes = 8 * kKiB,
+                            .alignment = 256,
+                            .first_step = proj,
+                            .last_step = proj},
+      };
+      return sc;
+    };
+
+    ExecutionRegistry reg;
+    reg.add(std::make_shared<TestOnlyExecution>(opt));
+    WorkloadSettings ws;
+    ws.cache_budget_bytes = 64 * kMiB;
+    ws.worker_limit = 2;
+    ws.max_context_tokens = 256;
+    ws.max_batch_tokens = 64;
+    ws.max_in_flight_requests = 6;
+    ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+    auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                    f.tokenizer->resources());
+    ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+    if (!assessed.plan.has_value()) {
+      GTEST_FAIL() << "expected assessed LoadPlan";
+    }
+    const LoadPlan& plan = *assessed.plan;
+
+    // Confirm ordinary prefill (8 KiB) and logits (8 KiB) legally reuse space
+    // (< 16 KiB total) while still planning the disjoint final-row handoff.
+    EXPECT_LT(plan.scratch_layout().total_metal_bytes, 16 * kKiB);
+
+    // Backend-owned arena memory verifying producer-to-consumer marker survival
+    // across prefill -> projection writes.
+    std::mutex arena_mu;
+    std::map<std::uint32_t, std::vector<std::byte>> arenas;
+    for (const auto& a : plan.scratch_layout().arenas) {
+      arenas.emplace(a.arena_id,
+                     std::vector<std::byte>(a.size_bytes, std::byte{0}));
+    }
+    std::atomic<bool> marker_intact{true};
+    std::atomic<bool> saw_projection{false};
+    std::map<std::uint64_t, BatchScratchLease> produced_handoff_by_turn;
+
+    auto exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {65, 258}});
+    exec->set_completion_hook([&](const ObservedSubmission& obs) {
+      const std::scoped_lock lock(arena_mu);
+      if (obs.phase == ExecutionPhase::kPrefill) {
+        for (const auto& r : obs.rows) {
+          if (r.is_final_chunk && r.handoff_lease.has_value()) {
+            const auto& h = *r.handoff_lease;
+            produced_handoff_by_turn[r.turn_id] = h;
+            auto& buf = arenas.at(h.arena_id);
+            const auto tag =
+                static_cast<std::byte>((r.turn_id & 0x7FU) | 0x80U);
+            std::fill_n(buf.data() + h.offset, h.size_bytes, tag);
+          }
+        }
+      } else if (obs.phase == ExecutionPhase::kProjectAndSample) {
+        saw_projection.store(true);
+        // Simulate projection writing logits into every kProjectAndSample lease
+        // and verify each row's handoff marker survives BOTH before and after!
+        for (const auto& r : obs.rows) {
+          if (!r.handoff_lease.has_value()) {
+            marker_intact.store(false);
+            continue;
+          }
+          const auto& h = *r.handoff_lease;
+          const auto prod_it = produced_handoff_by_turn.find(r.turn_id);
+          if (prod_it == produced_handoff_by_turn.end() ||
+              !(prod_it->second == h)) {
+            marker_intact.store(false);
+          }
+          for (const auto& s : obs.scratch_leases) {
+            if (s.phase == ExecutionPhase::kProjectAndSample) {
+              if (!scratch_disjoint(h, s)) {
+                marker_intact.store(false);
+              }
+              auto& sbuf = arenas.at(s.arena_id);
+              std::fill_n(sbuf.data() + s.offset, s.size_bytes,
+                          std::byte{0x55});
+            }
+          }
+          auto& hbuf = arenas.at(h.arena_id);
+          const auto expected_tag =
+              static_cast<std::byte>((r.turn_id & 0x7FU) | 0x80U);
+          for (std::uint64_t off = 0; off < h.size_bytes; ++off) {
+            if (hbuf[h.offset + off] != expected_tag) {
+              marker_intact.store(false);
+              break;
+            }
+          }
+        }
+      }
+    });
+
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = plan;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+    const PromptMessage msg = make_user_msg("ordered-scratch-stream");
+    auto req = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+    ASSERT_TRUE(req) << req.error().detail;
+    EXPECT_EQ(req->wait().assistant_text, "A");
+    EXPECT_TRUE(saw_projection.load());
+    EXPECT_TRUE(marker_intact.load())
+        << "producer final row marker must survive projection writes untouched";
+  }
+
+  // Part B: Shared projection vs distinct projection ranges under overlap.
+  auto run_overlap_case = [&](bool distinct_projection_ranges) {
+    SCOPED_TRACE(distinct_projection_ranges ? "distinct_proj" : "shared_proj");
+    TestOnlyExecution::Options opt;
+    opt.scratch_schedule_builder =
+        [proj, distinct_projection_ranges](
+            const ResolvedModel&, const runtime::ShapeEnvelope&,
+            ExecutionTarget) -> Result<ScratchScheduleSpec> {
+      ScratchScheduleSpec sc;
+      sc.allow_prefill_decode_overlap = true;
+      sc.output_slots = 2;
+      sc.buffers = {
+          ScratchBufferSpec{.id = 1,
+                            .name = "prefill_ws",
+                            .phase = ExecutionPhase::kPrefill,
+                            .size_bytes = 8 * kKiB,
+                            .alignment = 256,
+                            .first_step = 0,
+                            .last_step = proj - 1},
+          ScratchBufferSpec{.id = 2,
+                            .name = "decode_ws",
+                            .phase = ExecutionPhase::kDecode,
+                            .size_bytes = 8 * kKiB,
+                            .alignment = 256,
+                            .first_step = 0,
+                            .last_step = proj - 1},
+          ScratchBufferSpec{.id = 3,
+                            .name = "proj_0",
+                            .phase = ExecutionPhase::kProjectAndSample,
+                            .size_bytes = 8 * kKiB,
+                            .alignment = 256,
+                            .first_step = proj,
+                            .last_step = proj,
+                            .slot_index = 0},
+          ScratchBufferSpec{.id = 4,
+                            .name = "handoff_0",
+                            .phase = ExecutionPhase::kHandoff,
+                            .size_bytes = 256,
+                            .alignment = 256,
+                            .first_step = proj - 1,
+                            .last_step = proj,
+                            .role = ScratchBufferRole::kOutputHandoff,
+                            .slot_index = 0},
+          ScratchBufferSpec{.id = 5,
+                            .name = "handoff_1",
+                            .phase = ExecutionPhase::kHandoff,
+                            .size_bytes = 256,
+                            .alignment = 256,
+                            .first_step = proj - 1,
+                            .last_step = proj,
+                            .role = ScratchBufferRole::kOutputHandoff,
+                            .slot_index = 1},
+      };
+      if (distinct_projection_ranges) {
+        sc.buffers.push_back(
+            ScratchBufferSpec{.id = 6,
+                              .name = "proj_1",
+                              .phase = ExecutionPhase::kProjectAndSample,
+                              .size_bytes = 8 * kKiB,
+                              .alignment = 256,
+                              .first_step = proj,
+                              .last_step = proj,
+                              .slot_index = 1});
+      }
+      return sc;
+    };
+
+    ExecutionRegistry reg;
+    reg.add(std::make_shared<TestOnlyExecution>(opt));
+    WorkloadSettings ws;
+    ws.cache_budget_bytes = 64 * kMiB;
+    ws.worker_limit = 3;
+    ws.max_context_tokens = 256;
+    ws.max_batch_tokens = 64;
+    ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+    auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                    f.tokenizer->resources());
+    ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+    if (!assessed.plan.has_value()) {
+      GTEST_FAIL() << "expected assessed LoadPlan";
+    }
+    const LoadPlan& plan = *assessed.plan;
+
+    std::mutex arena_mu;
+    std::map<std::uint32_t, std::vector<std::byte>> arenas;
+    for (const auto& a : plan.scratch_layout().arenas) {
+      arenas.emplace(a.arena_id,
+                     std::vector<std::byte>(a.size_bytes, std::byte{0}));
+    }
+    std::map<std::uint64_t, BatchScratchLease> handoff_by_turn;
+    std::atomic<bool> all_markers_intact{true};
+
+    auto exec =
+        std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+            .capabilities = {.max_in_flight_submissions = 4},
+            .default_tokens = {71, 258}});
+    ScriptedBatchExecutor::ReleaseGuard release_guard(*exec);
+
+    exec->set_completion_hook([&](const ObservedSubmission& obs) {
+      const std::scoped_lock lock(arena_mu);
+      if (obs.phase == ExecutionPhase::kPrefill) {
+        for (const auto& r : obs.rows) {
+          if (r.is_final_chunk && r.handoff_lease.has_value()) {
+            const auto& h = *r.handoff_lease;
+            handoff_by_turn[r.turn_id] = h;
+            auto& buf = arenas.at(h.arena_id);
+            const auto tag =
+                static_cast<std::byte>((r.turn_id & 0x7FU) | 0x80U);
+            std::fill_n(buf.data() + h.offset, h.size_bytes, tag);
+          }
+        }
+      } else if (obs.phase == ExecutionPhase::kProjectAndSample) {
+        for (const auto& r : obs.rows) {
+          if (!r.handoff_lease.has_value()) {
+            all_markers_intact.store(false);
+            continue;
+          }
+          const auto& h = *r.handoff_lease;
+          const auto it = handoff_by_turn.find(r.turn_id);
+          if (it == handoff_by_turn.end() || !(it->second == h)) {
+            all_markers_intact.store(false);
+          }
+          for (const auto& s : obs.scratch_leases) {
+            if (s.phase == ExecutionPhase::kProjectAndSample &&
+                !scratch_disjoint(h, s)) {
+              all_markers_intact.store(false);
+            }
+          }
+          auto& buf = arenas.at(h.arena_id);
+          const auto expected =
+              static_cast<std::byte>((r.turn_id & 0x7FU) | 0x80U);
+          for (std::uint64_t off = 0; off < h.size_bytes; ++off) {
+            if (buf[h.offset + off] != expected) {
+              all_markers_intact.store(false);
+              break;
+            }
+          }
+        }
+      }
+    });
+
+    if (distinct_projection_ranges) {
+      exec->set_hold_predicate([](const ObservedSubmission& s) {
+        return s.phase == ExecutionPhase::kProjectAndSample;
+      });
+    } else {
+      exec->set_hold_predicate([](const ObservedSubmission& s) {
+        return s.phase == ExecutionPhase::kDecode;
+      });
+    }
+
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = plan;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+    const std::string t1 = "req-one-unique-input";
+    const std::string t2 = "req-two-unique-input";
+    const std::string t3 = "req-three-unique-input";
+    const auto ids1 = f.encode_single_user(t1);
+    const auto ids2 = f.encode_single_user(t2);
+    const auto ids3 = f.encode_single_user(t3);
+    const PromptMessage m1 = make_user_msg(t1);
+    const PromptMessage m2 = make_user_msg(t2);
+    const PromptMessage m3 = make_user_msg(t3);
+
+    auto r1 = (*engine)->generate(std::span(&m1, 1), {}, gopts);
+    ASSERT_TRUE(r1) << r1.error().detail;
+    ScriptedBatchExecutor::ReleaseGuard guard_r1(*exec);
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+
+    auto r2 = (*engine)->generate(std::span(&m2, 1), {}, gopts);
+    ASSERT_TRUE(r2) << r2.error().detail;
+    ScriptedBatchExecutor::ReleaseGuard guard_r2(*exec);
+
+    ASSERT_TRUE(
+        exec->wait_for_observed([&](const std::vector<ObservedSubmission>& o) {
+          const auto by_t = collect_prefill_tokens_from(o);
+          return find_turn_by_tokens(by_t, ids1).has_value() &&
+                 find_turn_by_tokens(by_t, ids2).has_value();
+        }));
+
+    if (distinct_projection_ranges) {
+      ASSERT_TRUE(exec->wait_for_held_count(2));
+      exec->release_all_holds();
+      EXPECT_EQ(r1->wait().assistant_text, "G");
+      EXPECT_EQ(r2->wait().assistant_text, "G");
+
+      const auto obs = exec->observed_submissions();
+      const auto by_t = collect_prefill_tokens_from(obs);
+      const auto tid1 = find_turn_by_tokens(by_t, ids1);
+      const auto tid2 = find_turn_by_tokens(by_t, ids2);
+      if (!tid1.has_value() || !tid2.has_value()) {
+        GTEST_FAIL() << "missing observed prefill turns";
+      }
+      const ObservedSubmission* proj1 = nullptr;
+      const ObservedSubmission* proj2 = nullptr;
+      for (const auto& s : obs) {
+        if (s.phase != ExecutionPhase::kProjectAndSample) {
+          continue;
+        }
+        for (const auto& r : s.rows) {
+          if (r.turn_id == *tid1) proj1 = &s;
+          if (r.turn_id == *tid2) proj2 = &s;
+        }
+      }
+      ASSERT_NE(proj1, nullptr);
+      ASSERT_NE(proj2, nullptr);
+      // Verify live overlap between the two turns' projections and physical
+      // disjointness of their projection write leases (independent of vector
+      // ordering or counts).
+      const bool overlapped =
+          std::find(proj1->concurrent_submission_ids.begin(),
+                    proj1->concurrent_submission_ids.end(),
+                    proj2->submission_id) !=
+              proj1->concurrent_submission_ids.end() ||
+          std::find(proj2->concurrent_submission_ids.begin(),
+                    proj2->concurrent_submission_ids.end(),
+                    proj1->submission_id) !=
+              proj2->concurrent_submission_ids.end();
+      EXPECT_TRUE(overlapped);
+      for (const auto& a : proj1->scratch_leases) {
+        if (a.phase != ExecutionPhase::kProjectAndSample) continue;
+        for (const auto& b : proj2->scratch_leases) {
+          if (b.phase != ExecutionPhase::kProjectAndSample) continue;
+          EXPECT_TRUE(scratch_disjoint(a, b));
+        }
+      }
+    } else {
+      // Request 3 must advance prefill independently while Request 1 holds the
+      // shared projection workspace and Request 2 retains its handoff row!
+      auto r3 = (*engine)->generate(std::span(&m3, 1), {}, gopts);
+      ASSERT_TRUE(r3) << r3.error().detail;
+      ScriptedBatchExecutor::ReleaseGuard guard_r3(*exec);
+      ASSERT_TRUE(exec->wait_for_observed(
+          [&](const std::vector<ObservedSubmission>& o) {
+            const auto by_t = collect_prefill_tokens_from(o);
+            return find_turn_by_tokens(by_t, ids3).has_value();
+          }));
+
+      exec->release_all_holds();
+      EXPECT_EQ(r1->wait().assistant_text, "G");
+      EXPECT_EQ(r2->wait().assistant_text, "G");
+      EXPECT_EQ(r3->wait().assistant_text, "G");
+
+      const auto obs = exec->observed_submissions();
+      const auto by_t = collect_prefill_tokens_from(obs);
+      const auto tid1 = find_turn_by_tokens(by_t, ids1);
+      const auto tid2 = find_turn_by_tokens(by_t, ids2);
+      const auto tid3 = find_turn_by_tokens(by_t, ids3);
+      if (!tid1.has_value() || !tid2.has_value() || !tid3.has_value()) {
+        GTEST_FAIL() << "missing observed turns in shared-projection workload";
+      }
+
+      // Trace each turn's final-prefill handoff lease through its projection
+      // submission and verify exclusive projection access + disjoint live
+      // handoffs for turns 2 and 3.
+      std::map<std::uint64_t, BatchScratchLease> prefill_handoff;
+      std::map<std::uint64_t, BatchScratchLease> proj_handoff;
+      std::map<std::uint64_t, const ObservedSubmission*> by_id;
+      for (const auto& s : obs) {
+        by_id[s.submission_id] = &s;
+        for (const auto& r : s.rows) {
+          if (r.phase == BatchRowPhase::kPrefillChunk && r.is_final_chunk &&
+              r.handoff_lease.has_value()) {
+            prefill_handoff[r.turn_id] = *r.handoff_lease;
+          }
+          if (r.phase == BatchRowPhase::kProjectAndSample &&
+              r.handoff_lease.has_value()) {
+            proj_handoff[r.turn_id] = *r.handoff_lease;
+          }
+        }
+      }
+      for (const std::uint64_t tid : {*tid1, *tid2, *tid3}) {
+        ASSERT_TRUE(prefill_handoff.contains(tid));
+        ASSERT_TRUE(proj_handoff.contains(tid));
+        EXPECT_EQ(prefill_handoff.at(tid).buffer_id,
+                  proj_handoff.at(tid).buffer_id);
+        EXPECT_EQ(prefill_handoff.at(tid).offset, proj_handoff.at(tid).offset);
+        EXPECT_EQ(prefill_handoff.at(tid).size_bytes,
+                  proj_handoff.at(tid).size_bytes);
+      }
+      // Turns 2 and 3 held concurrent live handoffs while Turn 1 held decode ->
+      // their handoff destinations must be physically disjoint!
+      EXPECT_TRUE(scratch_disjoint(prefill_handoff.at(*tid2),
+                                   prefill_handoff.at(*tid3)));
+      // Shared projection workspace must never run concurrently with Turn 1's
+      // decode (or another projection).
+      for (const auto& s : obs) {
+        if (s.phase != ExecutionPhase::kProjectAndSample) continue;
+        for (const std::uint64_t oid : s.concurrent_submission_ids) {
+          const auto* other = by_id.at(oid);
+          EXPECT_NE(other->phase, ExecutionPhase::kProjectAndSample);
+          EXPECT_NE(other->phase, ExecutionPhase::kDecode);
+        }
+      }
+    }
+    EXPECT_TRUE(all_markers_intact.load())
+        << "pending final hidden rows must survive untouched through "
+           "projection";
+  };
+
+  run_overlap_case(/*distinct_projection_ranges=*/false);
+  run_overlap_case(/*distinct_projection_ranges=*/true);
+
+  // Part 2 (Fix 3): Default Metal (body scratch only) and Indirect ANE transfer
+  // (output + state transfer + staging), carried through configuration,
+  // persisted reopen, assessment, held projection reads, reuse, refusal
+  // rollback, and busy-range independence.
+  {
+    // 2a. Default Metal: backend declares only body scratch, yet persisted &
+    // reopened plan backs a disjoint final-row handoff destination bound across
+    // prefill -> projection, reused across turns, while exact-hit with retained
+    // logits still skips prefill without requiring a handoff lease.
+    ExecutionRegistry reg;
+    reg.add(std::make_shared<TestOnlyExecution>(TestOnlyExecution::Options{}));
+    WorkloadSettings ws;
+    ws.worker_limit = 2;
+    ws.cache_budget_bytes = 64 * kMiB;
+    ws.max_context_tokens = 256;
+    ws.max_batch_tokens = 64;
+
+    auto configured =
+        runtime::configure_model(f.store, f.model, f.device, reg, ws,
+                                 std::stop_token{}, f.tokenizer->resources());
+    ASSERT_TRUE(configured) << configured.error().detail;
+    ModelStore reopened_store = testing::open_store(f.store_dir.path());
+    auto loaded_plan = runtime::load_active_configuration(
+        reopened_store, f.model, f.device, reg, /*allow_local_rebuild=*/false,
+        std::stop_token{}, f.tokenizer->resources());
+    ASSERT_TRUE(loaded_plan) << loaded_plan.error().detail;
+    ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+    auto assessed =
+        runtime::assess(*loaded_plan, f.model, f.device, reg, ledger);
+    ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+    if (!assessed.plan.has_value()) {
+      GTEST_FAIL() << "missing default-Metal LoadPlan";
+    }
+
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    auto exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {65, 258}});
+    ScriptedBatchExecutor::ReleaseGuard guard_dm(*exec);
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = *assessed.plan;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+    const std::string dm1 = "default-metal-turn-one";
+    const std::string dm2 = "default-metal-turn-two";
+    const auto ids_dm1 = f.encode_single_user(dm1);
+    const auto ids_dm2 = f.encode_single_user(dm2);
+    const PromptMessage pm1 = make_user_msg(dm1);
+    const PromptMessage pm2 = make_user_msg(dm2);
+
+    // Hold Turn 1's projection to verify handoff stays live through the last
+    // sampling read, then release and verify Turn 2 reuses it cleanly.
+    exec->set_hold_predicate([](const ObservedSubmission& s) {
+      return s.phase == ExecutionPhase::kProjectAndSample;
+    });
+    auto req1 = (*engine)->generate(std::span(&pm1, 1), {}, gopts);
+    ScriptedBatchExecutor::ReleaseGuard guard_req1(*exec);
+    ASSERT_TRUE(req1) << req1.error().detail;
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+    exec->release_all_holds();
+    EXPECT_EQ(req1->wait().assistant_text, "A");
+
+    exec->set_hold_predicate(nullptr);
+    auto req2 = (*engine)->generate(std::span(&pm2, 1), {}, gopts);
+    ASSERT_TRUE(req2) << req2.error().detail;
+    EXPECT_EQ(req2->wait().assistant_text, "A");
+
+    // Exact-hit with retained logits still skips prefill cleanly without
+    // requiring a handoff lease.
+    const std::string exact_txt = "default-metal-exact-logits";
+    const auto exact_ids = f.encode_single_user(exact_txt);
+    std::vector<StateOwnerCheckpoint> exact_owners;
+    for (const auto& st : f.model.state) {
+      if (!st.alias_of_state.has_value()) {
+        exact_owners.push_back(make_owner_checkpoint(st, exact_ids.size()));
+      }
+    }
+    ASSERT_TRUE(pool->publish_shared_prefix(
+        "dm-exact", (*engine)->execution_identity(),
+        SequenceCacheUpdate{.cached_tokens = exact_ids,
+                            .processed_tokens = exact_ids.size(),
+                            .has_next_token_logits = true,
+                            .state_owners = exact_owners,
+                            .storage_generation = 1}));
+    const PromptMessage pm_exact = make_user_msg(exact_txt);
+    const std::size_t mark_exact = exec->observed_submissions().size();
+    auto req_exact =
+        (*engine)->generate(std::span(&pm_exact, 1), {}, gopts, "dm-exact");
+    ASSERT_TRUE(req_exact) << req_exact.error().detail;
+    EXPECT_EQ(req_exact->wait().assistant_text, "A");
+
+    const auto obs = exec->observed_submissions();
+    const auto by_t = collect_prefill_tokens_from(obs);
+    const auto tid_dm1 = find_turn_by_tokens(by_t, ids_dm1);
+    const auto tid_dm2 = find_turn_by_tokens(by_t, ids_dm2);
+    if (!tid_dm1.has_value() || !tid_dm2.has_value()) {
+      GTEST_FAIL() << "missing default-Metal prefill turns";
+    }
+    for (const std::uint64_t tid : {*tid_dm1, *tid_dm2}) {
+      std::optional<BatchScratchLease> pf_h;
+      std::optional<BatchScratchLease> pr_h;
+      for (const auto& s : obs) {
+        for (const auto& r : s.rows) {
+          if (r.turn_id != tid) continue;
+          if (r.phase == BatchRowPhase::kPrefillChunk && r.is_final_chunk) {
+            ASSERT_TRUE(r.handoff_lease.has_value());
+            pf_h = *r.handoff_lease;
+            // Disjoint from body prefill scratch!
+            for (const auto& sl : s.scratch_leases) {
+              if (sl.phase == ExecutionPhase::kPrefill) {
+                EXPECT_TRUE(scratch_disjoint(*pf_h, sl));
+              }
+            }
+          }
+          if (r.phase == BatchRowPhase::kProjectAndSample) {
+            ASSERT_TRUE(r.handoff_lease.has_value());
+            pr_h = *r.handoff_lease;
+          }
+        }
+      }
+      ASSERT_TRUE(pf_h.has_value() && pr_h.has_value());
+      EXPECT_EQ(pf_h->buffer_id, pr_h->buffer_id);
+      EXPECT_EQ(pf_h->offset, pr_h->offset);
+      EXPECT_EQ(pf_h->size_bytes, pr_h->size_bytes);
+    }
+    bool saw_exact_proj_no_handoff = false;
+    for (std::size_t i = mark_exact; i < obs.size(); ++i) {
+      if (obs[i].phase == ExecutionPhase::kProjectAndSample &&
+          !obs[i].rows.empty()) {
+        EXPECT_TRUE(obs[i].rows[0].uses_retained_logits);
+        EXPECT_FALSE(obs[i].rows[0].handoff_lease.has_value());
+        saw_exact_proj_no_handoff = true;
+      }
+    }
+    EXPECT_TRUE(saw_exact_proj_no_handoff);
+  }
+
+  {
+    // 2b. Indirect ANE transfer (output + state transfer + staging): verify
+    // all three roles are acquired together before starting ANE prefill,
+    // retained through projection, reused after release/refusal/cancel, and a
+    // busy ANE transfer range leaves independent Metal work runnable!
+    TestOnlyExecution::Options ane_opt;
+    ane_opt.ane_capability =
+        make_ane_fresh_capability(/*supports_overlap=*/true);
+    ane_opt.scratch_schedule_builder =
+        [](const models::ResolvedModel&, const runtime::ShapeEnvelope&,
+           ExecutionTarget target) -> Result<ScratchScheduleSpec> {
+      ScratchScheduleSpec sc;
+      if (target == ExecutionTarget::kAne) {
+        sc.buffers.push_back(
+            ScratchBufferSpec{.id = 1,
+                              .name = "final_output",
+                              .phase = ExecutionPhase::kHandoff,
+                              .target = ExecutionTarget::kMetal,
+                              .size_bytes = 1024,
+                              .alignment = 256,
+                              .cpu_visible = true,
+                              .metal_resident = true,
+                              .role = ScratchBufferRole::kOutputHandoff});
+        sc.buffers.push_back(
+            ScratchBufferSpec{.id = 2,
+                              .name = "state_transfer",
+                              .phase = ExecutionPhase::kHandoff,
+                              .target = ExecutionTarget::kMetal,
+                              .size_bytes = 8192,
+                              .alignment = 256,
+                              .cpu_visible = true,
+                              .metal_resident = true,
+                              .role = ScratchBufferRole::kStateTransfer});
+      }
+      return sc;
+    };
+    ExecutionRegistry reg;
+    reg.add(std::make_shared<TestOnlyExecution>(ane_opt));
+    WorkloadSettings ws;
+    ws.worker_limit = 3;
+    ws.cache_budget_bytes = 64 * kMiB;
+    ws.max_context_tokens = 256;
+    ws.max_batch_tokens = 64;
+
+    const testing::TempDir ane_dir;
+    ModelStore ane_store = testing::open_store(ane_dir.path());
+    testing::Qwen3Shape shape;
+    shape.context = 256;
+    shape.vocabulary = 262;
+    shape.include_tokenizer = false;
+    auto files = testing::qwen3_safetensors(shape);
+    files.push_back(testing::InMemoryFile{
+        "tokenizer.json",
+        testing::to_bytes(testing::minimal_qwen3_tokenizer_json())});
+    files.push_back(testing::InMemoryFile{
+        "tokenizer_config.json",
+        testing::to_bytes(testing::minimal_qwen3_tokenizer_config_json())});
+    const models::ArtifactId art_id =
+        testing::publish_files(ane_store, files).manifest().id;
+    auto ane_indexed =
+        models::describe(ane_store, art_id, models::ParseLimits{});
+    ASSERT_TRUE(ane_indexed && ane_indexed->inspection);
+    auto ane_resolved = models::AdapterRegistry::default_adapters().resolve(
+        *ane_indexed->inspection);
+    ASSERT_TRUE(ane_resolved) << ane_resolved.error().detail;
+    ane_resolved->tokenizer.eos_tokens = {258, 256};
+    auto ane_tok = PreparedTokenizer::load(ane_store, *ane_resolved);
+    ASSERT_TRUE(ane_tok) << ane_tok.error().detail;
+
+    auto configured =
+        runtime::configure_model(ane_store, *ane_resolved, f.device, reg, ws,
+                                 std::stop_token{}, (*ane_tok)->resources());
+    ASSERT_TRUE(configured) << configured.error().detail;
+    ModelStore reopened = testing::open_store(ane_dir.path());
+    auto loaded_plan = runtime::load_active_configuration(
+        reopened, *ane_resolved, f.device, reg, /*allow_local_rebuild=*/false,
+        std::stop_token{}, (*ane_tok)->resources());
+    ASSERT_TRUE(loaded_plan) << loaded_plan.error().detail;
+    ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+    auto assessed =
+        runtime::assess(*loaded_plan, *ane_resolved, f.device, reg, ledger);
+    ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+    if (!assessed.plan.has_value()) {
+      GTEST_FAIL() << "missing indirect-ANE LoadPlan";
+    }
+    ASSERT_EQ(assessed.plan->prefill_preview().selected_fresh_target,
+              ExecutionTarget::kAne);
+
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    auto exec =
+        std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+            .capabilities = {.max_in_flight_submissions = 2},
+            .default_tokens = {65, 258}});
+    ScriptedBatchExecutor::ReleaseGuard guard_ane(*exec);
+    EngineConfig cfg;
+    cfg.model = *ane_resolved;
+    cfg.tokenizer = *ane_tok;
+    cfg.load_plan = *assessed.plan;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    // Publish an exact-hit cached prompt with logits so an independent Metal
+    // turn can run while ANE transfer slots are held!
+    const std::string ind_txt = "independent-metal-turn-during-ane-hold";
+    const auto ind_ids = f.encode_single_user(ind_txt);
+    std::vector<StateOwnerCheckpoint> ind_owners;
+    for (const auto& st : f.model.state) {
+      if (!st.alias_of_state.has_value()) {
+        ind_owners.push_back(make_owner_checkpoint(st, ind_ids.size()));
+      }
+    }
+    ASSERT_TRUE(pool->publish_shared_prefix(
+        "ane-indep-metal", (*engine)->execution_identity(),
+        SequenceCacheUpdate{.cached_tokens = ind_ids,
+                            .processed_tokens = ind_ids.size(),
+                            .has_next_token_logits = true,
+                            .state_owners = ind_owners,
+                            .storage_generation = 1}));
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+    const PromptMessage pm_ane1 = make_user_msg("ane-transfer-turn-one");
+    const PromptMessage pm_ane2 = make_user_msg("ane-transfer-turn-two");
+    const PromptMessage pm_ind = make_user_msg(ind_txt);
+
+    // Hold Turn 1's projection so all 3 transfer roles stay busy; verify an
+    // independent Metal turn still runs concurrently while Turn 2 waits for
+    // Turn 1 to release the transfer roles, then Turn 2 acquires and completes!
+    std::atomic<bool> held_first_proj{false};
+    ScriptedBatchExecutor::CallbackGuard ane_cb_guard(*exec);
+    exec->set_hold_predicate([&](const ObservedSubmission& s) {
+      return s.phase == ExecutionPhase::kProjectAndSample && !s.rows.empty() &&
+             !s.rows[0].uses_retained_logits && !held_first_proj.exchange(true);
+    });
+    auto r_ane1 = (*engine)->generate(std::span(&pm_ane1, 1), {}, gopts);
+    ScriptedBatchExecutor::ReleaseGuard guard_ane1(*exec);
+    ASSERT_TRUE(r_ane1) << r_ane1.error().detail;
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+
+    // Independent Metal turn completes while ANE transfer roles are held!
+    auto r_ind = (*engine)->generate(std::span(&pm_ind, 1), {}, gopts,
+                                     "ane-indep-metal");
+    ScriptedBatchExecutor::ReleaseGuard guard_ind(*exec);
+    ASSERT_TRUE(r_ind) << r_ind.error().detail;
+    EXPECT_EQ(r_ind->wait().assistant_text, "A");
+
+    // Submit Turn 2 while Turn 1 holds the single transfer slots; release Turn
+    // 1 and verify Turn 2 reuses all 3 transfer roles cleanly!
+    auto r_ane2 = (*engine)->generate(std::span(&pm_ane2, 1), {}, gopts);
+    ScriptedBatchExecutor::ReleaseGuard guard_ane2(*exec);
+    ASSERT_TRUE(r_ane2) << r_ane2.error().detail;
+    exec->release_all_holds();
+    EXPECT_EQ(r_ane1->wait().assistant_text, "A");
+    EXPECT_EQ(r_ane2->wait().assistant_text, "A");
+
+    // Also verify refusal rollback & held cancellation release all 3 transfer
+    // roles cleanly for subsequent reuse.
+    exec->set_hold_predicate(nullptr);
+    {
+      std::atomic<bool> refuse_once{true};
+      ScriptedBatchExecutor::CallbackGuard refuse_cb_guard(*exec);
+      exec->set_refusal_predicate(
+          [&](const ObservedSubmission& s) -> std::optional<Error> {
+            if (s.target == ExecutionTarget::kAne &&
+                refuse_once.exchange(false)) {
+              return Error{.stage = Stage::kInference,
+                           .code = ErrorCode::kResourceExhausted,
+                           .retryability = Retryability::kTransient,
+                           .artifact = {},
+                           .file = {},
+                           .detail = "refuse ANE transfer"};
+            }
+            return std::nullopt;
+          });
+      auto r_ref = (*engine)->generate(std::span(&pm_ane1, 1), {}, gopts);
+      ASSERT_TRUE(r_ref);
+      EXPECT_EQ(r_ref->wait().finish_reason, FinishReason::kError);
+    }
+
+    exec->set_hold_predicate([](const ObservedSubmission& s) {
+      return s.target == ExecutionTarget::kAne &&
+             s.phase == ExecutionPhase::kPrefill;
+    });
+    auto r_can = (*engine)->generate(std::span(&pm_ane1, 1), {}, gopts);
+    ScriptedBatchExecutor::ReleaseGuard guard_can(*exec);
+    ASSERT_TRUE(r_can);
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+    r_can->cancel();
+    exec->release_all_holds();
+    EXPECT_EQ(r_can->wait().finish_reason, FinishReason::kCancelled);
+
+    exec->set_hold_predicate(nullptr);
+    auto r_after = (*engine)->generate(std::span(&pm_ane2, 1), {}, gopts);
+    ASSERT_TRUE(r_after);
+    EXPECT_EQ(r_after->wait().assistant_text, "A");
+
+    // Verify every ANE final prefill and non-cached projection bound all 3
+    // transfer roles (kOutputHandoff, kStateTransfer, kStaging) disjointly!
+    bool saw_ane_full_final = false;
+    bool saw_proj_full_handoff = false;
+    for (const auto& s : exec->observed_submissions()) {
+      if (s.rows.empty()) continue;
+      const auto& r = s.rows[0];
+      const bool is_ane_final =
+          (s.target == ExecutionTarget::kAne &&
+           r.phase == BatchRowPhase::kPrefillChunk && r.is_final_chunk);
+      const bool is_ane_proj = (s.phase == ExecutionPhase::kProjectAndSample &&
+                                !r.uses_retained_logits);
+      if (is_ane_final || is_ane_proj) {
+        ASSERT_TRUE(r.handoff_lease.has_value());
+        bool has_out = false;
+        bool has_transfer = false;
+        bool has_staging = false;
+        for (const auto& sl : s.scratch_leases) {
+          if (sl.role == ScratchBufferRole::kOutputHandoff) has_out = true;
+          if (sl.role == ScratchBufferRole::kStateTransfer) has_transfer = true;
+          if (sl.role == ScratchBufferRole::kStaging) has_staging = true;
+        }
+        EXPECT_TRUE(has_out);
+        EXPECT_TRUE(has_transfer);
+        EXPECT_TRUE(has_staging);
+        for (std::size_t a = 0; a < s.scratch_leases.size(); ++a) {
+          for (std::size_t b = a + 1; b < s.scratch_leases.size(); ++b) {
+            EXPECT_TRUE(
+                scratch_disjoint(s.scratch_leases[a], s.scratch_leases[b]));
+          }
+        }
+        if (is_ane_final) saw_ane_full_final = true;
+        if (is_ane_proj) saw_proj_full_handoff = true;
+      }
+    }
+    EXPECT_TRUE(saw_ane_full_final);
+    EXPECT_TRUE(saw_proj_full_handoff);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Fix 3: Enforce the prepared overlap decision in BOTH dispatch directions
+// (exclusive ANE serializes Metal decode <-> ANE prefill; overlap-enabled ANE
+// permits concurrent Metal decode <-> ANE prefill).
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     OverlapPolicyEnforcedInBothDirectionsForExclusiveAndOverlapAnePlans) {
+  SchedulerTestFixture f(256);
+
+  auto run_overlap_policy_case = [&](bool allow_overlap) {
+    SCOPED_TRACE(allow_overlap ? "ane_overlap_enabled"
+                               : "ane_overlap_exclusive");
+    TestOnlyExecution::Options opt;
+    opt.ane_capability = make_ane_fresh_capability(allow_overlap);
+
+    ExecutionRegistry reg;
+    reg.add(std::make_shared<TestOnlyExecution>(opt));
+    WorkloadSettings ws;
+    ws.cache_budget_bytes = 64 * kMiB;
+    ws.worker_limit = 2;
+    ws.max_context_tokens = 256;
+    ws.max_batch_tokens = 8;
+    ws.ane_prefill = AnePrefillPolicy::kAuto;
+    ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+    auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                    f.tokenizer->resources());
+    ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+    if (!assessed.plan.has_value()) {
+      GTEST_FAIL() << "expected assessed LoadPlan";
+    }
+    const LoadPlan& plan = *assessed.plan;
+    ASSERT_EQ(plan.prefill_preview().selected_fresh_target,
+              ExecutionTarget::kAne);
+    ASSERT_EQ(plan.scratch_layout().prefill_decode_overlap, allow_overlap);
+
+    auto exec =
+        std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+            .capabilities = {.max_in_flight_submissions = 2},
+            .default_tokens = {65, 258}});
+    ScriptedBatchExecutor::ReleaseGuard release_guard(*exec);
+
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = plan;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+    const PromptMessage msg = make_user_msg("overlap-prompt");
+
+    // Direction 1: Hold Metal kDecode (Turn A), submit ANE kPrefill (Turn B).
+    {
+      exec->set_hold_predicate([](const ObservedSubmission& s) {
+        return s.phase == ExecutionPhase::kDecode;
+      });
+      auto a = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+      ASSERT_TRUE(a) << a.error().detail;
+      ScriptedBatchExecutor::ReleaseGuard guard_a(*exec);
+      ASSERT_TRUE(exec->wait_for_held_count(1));
+
+      const std::size_t mark = exec->observed_submissions().size();
+      auto b = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+      ASSERT_TRUE(b) << b.error().detail;
+      ScriptedBatchExecutor::ReleaseGuard guard_b(*exec);
+
+      if (allow_overlap) {
+        ASSERT_TRUE(exec->wait_for_observed(
+            [mark](const std::vector<ObservedSubmission>& obs) {
+              for (std::size_t i = mark; i < obs.size(); ++i) {
+                if (obs[i].target == ExecutionTarget::kAne &&
+                    obs[i].phase == ExecutionPhase::kPrefill) {
+                  return true;
+                }
+              }
+              return false;
+            }));
+      } else {
+        // Wait until Turn B is admitted and competing while Turn A holds Metal
+        // decode (no negative timing window!).
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((*engine)->active_workers() < 2U &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_EQ((*engine)->active_workers(), 2U);
+      }
+      exec->release_all_holds();
+      EXPECT_EQ(a->wait().assistant_text, "A");
+      EXPECT_EQ(b->wait().assistant_text, "A");
+    }
+
+    // Direction 2 (reversed): Hold ANE kPrefill (Turn B), submit cached Turn A
+    // whose exact prefix hit with retained logits is immediately ready for
+    // Metal kProjectAndSample!
+    {
+      const auto cached_ids = f.encode_single_user("cached-metal-consumer");
+      std::vector<StateOwnerCheckpoint> owners;
+      for (const auto& st : f.model.state) {
+        if (!st.alias_of_state.has_value()) {
+          owners.push_back(make_owner_checkpoint(st, cached_ids.size()));
+        }
+      }
+      ASSERT_TRUE(pool->publish_shared_prefix(
+          "reverse-overlap-scope", (*engine)->execution_identity(),
+          SequenceCacheUpdate{.cached_tokens = cached_ids,
+                              .processed_tokens = cached_ids.size(),
+                              .has_next_token_logits = true,
+                              .state_owners = owners,
+                              .storage_generation = 11}));
+
+      exec->set_hold_predicate([](const ObservedSubmission& s) {
+        return s.target == ExecutionTarget::kAne &&
+               s.phase == ExecutionPhase::kPrefill;
+      });
+      auto b = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+      ASSERT_TRUE(b) << b.error().detail;
+      ScriptedBatchExecutor::ReleaseGuard guard_b(*exec);
+      ASSERT_TRUE(exec->wait_for_held_count(1));
+
+      const std::size_t mark = exec->observed_submissions().size();
+      const PromptMessage cached_msg = make_user_msg("cached-metal-consumer");
+      auto a = (*engine)->generate(std::span(&cached_msg, 1), {}, gopts,
+                                   "reverse-overlap-scope");
+      ASSERT_TRUE(a) << a.error().detail;
+      ScriptedBatchExecutor::ReleaseGuard guard_a(*exec);
+
+      if (allow_overlap) {
+        ASSERT_TRUE(exec->wait_for_observed(
+            [mark](const std::vector<ObservedSubmission>& obs) {
+              for (std::size_t i = mark; i < obs.size(); ++i) {
+                if (obs[i].target == ExecutionTarget::kMetal) {
+                  return true;
+                }
+              }
+              return false;
+            }));
+      } else {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((*engine)->active_workers() < 2U &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_EQ((*engine)->active_workers(), 2U);
+      }
+      exec->release_all_holds();
+      EXPECT_EQ(b->wait().assistant_text, "A");
+      EXPECT_EQ(a->wait().assistant_text, "A");
+    }
+
+    // Verify accepted submissions' recorded live intervals match policy in both
+    // directions (positive overlap when allowed; zero overlap when exclusive).
+    const auto all_obs = exec->observed_submissions();
+    std::map<std::uint64_t, ObservedSubmission> by_id;
+    bool saw_ane_sub = false;
+    bool saw_metal_sub = false;
+    bool saw_ane_during_metal = false;
+    bool saw_metal_during_ane = false;
+    for (const auto& s : all_obs) {
+      by_id[s.submission_id] = s;
+      if (s.target == ExecutionTarget::kAne) saw_ane_sub = true;
+      if (s.target == ExecutionTarget::kMetal) saw_metal_sub = true;
+    }
+    EXPECT_TRUE(saw_ane_sub);
+    EXPECT_TRUE(saw_metal_sub);
+    for (const auto& s : all_obs) {
+      for (const std::uint64_t other_id : s.concurrent_submission_ids) {
+        const auto& other = by_id.at(other_id);
+        if (s.target == ExecutionTarget::kAne &&
+            other.target == ExecutionTarget::kMetal) {
+          saw_ane_during_metal = true;
+        }
+        if (s.target == ExecutionTarget::kMetal &&
+            other.target == ExecutionTarget::kAne) {
+          saw_metal_during_ane = true;
+        }
+      }
+    }
+    EXPECT_EQ(saw_ane_during_metal, allow_overlap);
+    EXPECT_EQ(saw_metal_during_ane, allow_overlap);
+  };
+
+  run_overlap_policy_case(/*allow_overlap=*/false);
+  run_overlap_policy_case(/*allow_overlap=*/true);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Slow reader backpressure, positively-identified shared batch cancellation,
+// and immediate single-slot reuse (including queued cancellation).
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     SlowReaderBackpressureSharedBatchCancellationAndSingleSlotReuse) {
+  SchedulerTestFixture f(256);
+
+  // Part A: Slow reader + cancellation of an exact identified turn in a shared
+  // decode batch.
+  {
+    auto exec =
+        std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+            .capabilities = {.max_in_flight_submissions = 1},
+            .default_tokens = {65, 66, 67, 68, 69, 70, 258}});
+    ScriptedBatchExecutor::ReleaseGuard release_guard(*exec);
+
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.worker_limit = 3;
+    cfg.max_context_tokens = 256;
+    cfg.max_batch_tokens = 64;
+    cfg.max_output_queue_bytes = 64 * kKiB;
+    cfg.max_in_flight_requests = 6;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    SessionOptions slow_opts;
+    slow_opts.max_output_queue_bytes = 2;
+    auto sess_slow = (*engine)->open_session(slow_opts).value();
+    auto sess_cancel = (*engine)->open_session({}).value();
+    auto sess_live = (*engine)->open_session({}).value();
+    auto sess_peer = (*engine)->open_session({}).value();
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 8;
+
+    auto req_slow = sess_slow->submit(make_user_msg("slow"), gopts);
+    auto req_live = sess_live->submit(make_user_msg("live"), gopts);
+    ASSERT_TRUE(req_slow && req_live);
+
+    const std::string live_streamed = drain_stream(*req_live);
+    const auto& live_res = req_live->wait();
+    EXPECT_EQ(live_res.finish_reason, FinishReason::kEosToken);
+    EXPECT_TRUE(live_res.turn_committed);
+    EXPECT_EQ(live_streamed, "ABCDEF");
+    EXPECT_EQ(sess_live->message_count(), 2U);
+
+    const std::string slow_streamed = drain_stream(*req_slow);
+    const auto& slow_res = req_slow->wait();
+    EXPECT_EQ(slow_res.finish_reason, FinishReason::kEosToken);
+    EXPECT_TRUE(slow_res.turn_committed);
+    EXPECT_EQ(slow_streamed, "ABCDEF");
+
+    // Workload 2: fresh shared-batch cancellation, strictly recording from
+    // `sub_mark` and identifying each turn by its unique encoded input span!
+    const std::size_t sub_mark = exec->observed_submissions().size();
+    const std::string cancel_text = "unique-cancel-target-prompt";
+    const std::string peer_text = "unique-peer-neighbour-prompt";
+    const auto cancel_ids = f.encode_single_user(cancel_text);
+    const auto peer_ids = f.encode_single_user(peer_text);
+
+    exec->set_hold_predicate([](const ObservedSubmission& s) {
+      return s.phase == ExecutionPhase::kPrefill;
+    });
+    auto r_cancel = sess_cancel->submit(make_user_msg(cancel_text), gopts);
+    ScriptedBatchExecutor::ReleaseGuard guard_cancel(*exec);
+    ASSERT_TRUE(r_cancel) << r_cancel.error().detail;
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+
+    auto r_peer = sess_peer->submit(make_user_msg(peer_text), gopts);
+    auto r_keep = sess_live->submit(make_user_msg("keep-me"), gopts);
+    ScriptedBatchExecutor::ReleaseGuard guard_shared(*exec);
+    ASSERT_TRUE(r_peer && r_keep);
+
+    exec->set_hold_predicate([](const ObservedSubmission& s) {
+      return s.phase == ExecutionPhase::kDecode && s.rows.size() >= 2;
+    });
+    exec->release_oldest_held();
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+
+    const auto held_obs = exec->observed_submissions();
+    const auto by_turn = collect_prefill_tokens_from(held_obs, sub_mark);
+    const auto tid_cancel = find_turn_by_tokens(by_turn, cancel_ids);
+    const auto tid_peer = find_turn_by_tokens(by_turn, peer_ids);
+    if (!tid_cancel.has_value() || !tid_peer.has_value()) {
+      GTEST_FAIL() << "expected both turns to be observed in prefill";
+    }
+    const std::uint64_t cancel_turn_id = *tid_cancel;
+    const std::uint64_t peer_turn_id = *tid_peer;
+
+    std::set<std::uint64_t> held_batch_turns;
+    for (auto it = held_obs.rbegin(); it != held_obs.rend(); ++it) {
+      if (it->phase == ExecutionPhase::kDecode && it->rows.size() >= 2) {
+        for (const auto& r : it->rows) {
+          held_batch_turns.insert(r.turn_id);
+        }
+        break;
+      }
+    }
+    ASSERT_GE(held_batch_turns.size(), 2U);
+
+    // Positively select a turn whose exact ID is inside the held shared batch.
+    ASSERT_TRUE(held_batch_turns.contains(cancel_turn_id) ||
+                held_batch_turns.contains(peer_turn_id));
+    const bool cancel_first = held_batch_turns.contains(cancel_turn_id);
+    GenerationRequest& to_cancel = cancel_first ? *r_cancel : *r_peer;
+    GenerationRequest& live_other = cancel_first ? *r_peer : *r_cancel;
+    const auto& cancelled_sess = cancel_first ? sess_cancel : sess_peer;
+    const auto& live_other_sess = cancel_first ? sess_peer : sess_cancel;
+
+    to_cancel.cancel();
+    exec->release_all_holds();
+
+    EXPECT_EQ(drain_stream(live_other), "ABCDEF");
+    const auto& other_res = live_other.wait();
+    EXPECT_EQ(other_res.finish_reason, FinishReason::kEosToken);
+    EXPECT_TRUE(other_res.turn_committed);
+    EXPECT_EQ(live_other_sess->message_count(), 2U);
+
+    EXPECT_EQ(drain_stream(*r_keep), "ABCDEF");
+    const auto& keep_res = r_keep->wait();
+    EXPECT_EQ(keep_res.finish_reason, FinishReason::kEosToken);
+    EXPECT_TRUE(keep_res.turn_committed);
+    EXPECT_EQ(sess_live->message_count(), 4U);
+
+    const auto& cancel_res = to_cancel.wait();
+    EXPECT_EQ(cancel_res.finish_reason, FinishReason::kCancelled);
+    EXPECT_FALSE(cancel_res.turn_committed);
+    EXPECT_TRUE(cancel_res.assistant_text.empty());
+    std::array<char, 16> late_buf{};
+    EXPECT_FALSE(to_cancel.next_output(late_buf).has_value())
+        << "cancelled row must suppress late output from the held batch";
+    EXPECT_EQ(cancelled_sess->message_count(), 0U);
+  }
+
+  // Part B: Single-slot immediate reuse (normal, active cancel, queued cancel).
+  {
+    auto exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {79, 75, 258}});
+    ScriptedBatchExecutor::ReleaseGuard release_guard(*exec);
+
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.worker_limit = 1;
+    cfg.max_context_tokens = 256;
+    cfg.max_in_flight_requests = 2;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+    const PromptMessage msg = make_user_msg("reuse");
+
+    // Queued cancellation: hold Turn 1, queue Turn 2, cancel Turn 2 while
+    // Turn 1 is still held -> Turn 2 completes immediately without waiting on
+    // Turn 1, and its request slot is immediately reusable!
+    exec->set_hold_all(true);
+    auto r_busy = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+    ScriptedBatchExecutor::ReleaseGuard guard_busy(*exec);
+    ASSERT_TRUE(r_busy) << r_busy.error().detail;
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+
+    {
+      auto r_queued = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+      ASSERT_TRUE(r_queued) << r_queued.error().detail;
+      r_queued->cancel();
+      const auto& q_res = r_queued->wait();
+      EXPECT_EQ(q_res.finish_reason, FinishReason::kCancelled);
+    }
+    // Only the outer guard owns the hold. The queued handle has returned
+    // its slot, and the busy request must still be waiting on the device.
+    auto r_reused = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+    ScriptedBatchExecutor::ReleaseGuard guard_reused(*exec);
+    ASSERT_TRUE(r_reused) << r_reused.error().detail;
+    EXPECT_TRUE(
+        exec->wait_for_held_count(1, std::chrono::milliseconds::zero()));
+    EXPECT_FALSE(r_busy->done());
+
+    exec->release_all_holds();
+    EXPECT_EQ(r_busy->wait().assistant_text, "OK");
+    EXPECT_EQ(r_reused->wait().assistant_text, "OK");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Fix 5: Distinct per-row error codes, retryability, and details stay
+// isolated after transient backend strings expire, while a surviving neighbour
+// in the same accepted batch completes and commits normally.
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     PerRowErrorDetailsStayIsolatedWithSurvivingNeighbour) {
+  SchedulerTestFixture f(256);
+  constexpr std::uint32_t kWorkers = 3;
+  const auto assessed = assess_grouped_prefills(
+      f, {.worker_limit = kWorkers, .max_batch_tokens = 64});
+  if (!assessed.plan.has_value()) {
+    GTEST_FAIL() << "expected a plan with independent prefill slots";
+  }
+  auto exec =
+      std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+          .capabilities = {.max_in_flight_submissions = kWorkers},
+          .default_tokens = {65, 66, 67, 68, 69, 70, 71, 72, 258}});
+  EngineConfig cfg;
+  cfg.model = f.model;
+  cfg.tokenizer = f.tokenizer;
+  cfg.load_plan = *assessed.plan;
+  cfg.batch_executor = std::make_shared<GroupedPrefills>(exec);
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+  auto sess_fail_a = (*engine)->open_session({}).value();
+  auto sess_fail_b = (*engine)->open_session({}).value();
+  auto sess_ok = (*engine)->open_session({}).value();
+
+  GenerationOptions gopts;
+  gopts.max_output_tokens = 9;
+  const std::string text_a = "row-error-alpha-unique";
+  const std::string text_b = "row-error-bravo-unique";
+  auto req_a = sess_fail_a->submit(make_user_msg(text_a), gopts);
+  auto req_b = sess_fail_b->submit(make_user_msg(text_b), gopts);
+  ScriptedBatchExecutor::ReleaseGuard guard_ab(*exec);
+  ASSERT_TRUE(req_a && req_b);
+  ASSERT_TRUE(exec->wait_for_held_count(2));
+  const auto by_turn =
+      collect_prefill_tokens_from(exec->observed_submissions());
+  const auto a = find_turn_by_tokens(by_turn, f.encode_single_user(text_a));
+  const auto b = find_turn_by_tokens(by_turn, f.encode_single_user(text_b));
+  if (!a.has_value() || !b.has_value()) {
+    GTEST_FAIL() << "expected both prompts in the accepted prefills";
+  }
+  ASSERT_NE(*a, *b);
+  // The third final prefill makes three compatible first projections ready
+  // together. Inject only into a shared submission containing all three.
+  const auto fail_a_id = *a;
+  const auto fail_b_id = *b;
+  exec->set_row_failure_predicate(
+      [fail_a_id, fail_b_id](
+          const ObservedSubmission& s,
+          std::size_t row_idx) -> std::optional<RowFailureScript> {
+        if (s.phase != ExecutionPhase::kProjectAndSample ||
+            s.rows.size() != 3U) {
+          return std::nullopt;
+        }
+        const std::uint64_t tid = s.rows[row_idx].turn_id;
+        if (tid == fail_a_id) {
+          RowFailureScript fail{};
+          fail.error_code = ErrorCode::kIo;
+          fail.retryability = Retryability::kTransient;
+          fail.detail = "alpha distinct transient error";
+          return fail;
+        }
+        if (tid == fail_b_id) {
+          RowFailureScript fail{};
+          fail.error_code = ErrorCode::kResourceExhausted;
+          fail.retryability = Retryability::kPermanent;
+          fail.detail = "bravo distinct permanent error";
+          return fail;
+        }
+        return std::nullopt;
+      });
+
+  auto req_ok =
+      sess_ok->submit(make_user_msg("row-survivor-charlie-unique"), gopts);
+  ScriptedBatchExecutor::ReleaseGuard guard_ok(*exec);
+  ASSERT_TRUE(req_ok);
+  ASSERT_TRUE(exec->wait_for_observed([](const auto& history) {
+    return std::ranges::any_of(history, [](const auto& s) {
+      return s.phase == ExecutionPhase::kProjectAndSample &&
+             s.rows.size() == 3U;
+    });
+  }));
+
+  const auto& res_a = req_a->wait();
+  const auto& res_b = req_b->wait();
+  const auto& res_ok = req_ok->wait();
+
+  EXPECT_EQ(res_a.finish_reason, FinishReason::kError);
+  EXPECT_TRUE(res_a.has_error);
+  EXPECT_EQ(res_a.error_code, ErrorCode::kIo);
+  EXPECT_EQ(res_a.error_retryability, Retryability::kTransient);
+  EXPECT_EQ(res_a.error_detail, "alpha distinct transient error");
+  EXPECT_FALSE(res_a.turn_committed);
+  EXPECT_EQ(sess_fail_a->message_count(), 0U);
+
+  EXPECT_EQ(res_b.finish_reason, FinishReason::kError);
+  EXPECT_TRUE(res_b.has_error);
+  EXPECT_EQ(res_b.error_code, ErrorCode::kResourceExhausted);
+  EXPECT_EQ(res_b.error_retryability, Retryability::kPermanent);
+  EXPECT_EQ(res_b.error_detail, "bravo distinct permanent error");
+  EXPECT_FALSE(res_b.turn_committed);
+  EXPECT_EQ(sess_fail_b->message_count(), 0U);
+
+  EXPECT_EQ(res_ok.finish_reason, FinishReason::kEosToken);
+  EXPECT_FALSE(res_ok.has_error);
+  EXPECT_TRUE(res_ok.turn_committed);
+  EXPECT_EQ(res_ok.assistant_text, "ABCDEFGH");
+  EXPECT_EQ(sess_ok->message_count(), 2U);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Fix 6: Real private sequence state bindings distinct from base cache,
+// held cancelled writes never reused early, retained completed handles do not
+// pin sequence state, failed/unconfirmed writes stay invisible, and per-owner
+// retention across Qwen3, Gemma 4, and Qwen4 MoE topologies.
+// ---------------------------------------------------------------------------
+TEST(
+    SchedulerContractTest,
+    PrivateSequenceStateBindingsRetentionAcrossCancelRetainedHandlesAndModelTopologies) {
+  SchedulerTestFixture f(256);
+
+  // Part A: Two concurrent continuations sharing a base receive disjoint
+  // writable `private_state` bindings; held cancelled row blocks early reuse of
+  // its backing until completion; retained completed handles outlive workers
+  // while later turns reuse sequence state cleanly.
+  {
+    const std::int32_t proj = f.output_projection_step();
+    ASSERT_GT(proj, 1);
+    TestOnlyExecution::Options opt;
+    opt.scratch_schedule_builder =
+        [proj](const ResolvedModel&, const runtime::ShapeEnvelope&,
+               ExecutionTarget) -> Result<ScratchScheduleSpec> {
+      ScratchScheduleSpec sc;
+      sc.allow_prefill_decode_overlap = true;
+      sc.output_slots = 2;
+      sc.buffers = {
+          ScratchBufferSpec{.id = 1,
+                            .name = "prefill_ws_0",
+                            .phase = ExecutionPhase::kPrefill,
+                            .size_bytes = 8 * kKiB,
+                            .alignment = 256,
+                            .first_step = 0,
+                            .last_step = proj - 1,
+                            .slot_index = 0},
+          ScratchBufferSpec{.id = 2,
+                            .name = "prefill_ws_1",
+                            .phase = ExecutionPhase::kPrefill,
+                            .size_bytes = 8 * kKiB,
+                            .alignment = 256,
+                            .first_step = 0,
+                            .last_step = proj - 1,
+                            .slot_index = 1},
+          ScratchBufferSpec{.id = 3,
+                            .name = "decode_ws",
+                            .phase = ExecutionPhase::kDecode,
+                            .size_bytes = 8 * kKiB,
+                            .alignment = 256,
+                            .first_step = 0,
+                            .last_step = proj - 1},
+          ScratchBufferSpec{.id = 4,
+                            .name = "proj_ws",
+                            .phase = ExecutionPhase::kProjectAndSample,
+                            .size_bytes = 8 * kKiB,
+                            .alignment = 256,
+                            .first_step = proj,
+                            .last_step = proj},
+          ScratchBufferSpec{.id = 5,
+                            .name = "handoff_0",
+                            .phase = ExecutionPhase::kHandoff,
+                            .size_bytes = 256,
+                            .alignment = 256,
+                            .first_step = proj - 1,
+                            .last_step = proj,
+                            .role = ScratchBufferRole::kOutputHandoff,
+                            .slot_index = 0},
+          ScratchBufferSpec{.id = 6,
+                            .name = "handoff_1",
+                            .phase = ExecutionPhase::kHandoff,
+                            .size_bytes = 256,
+                            .alignment = 256,
+                            .first_step = proj - 1,
+                            .last_step = proj,
+                            .role = ScratchBufferRole::kOutputHandoff,
+                            .slot_index = 1},
+      };
+      return sc;
+    };
+    ExecutionRegistry reg;
+    reg.add(std::make_shared<TestOnlyExecution>(opt));
+    WorkloadSettings ws;
+    ws.cache_budget_bytes = 64 * kMiB;
+    ws.worker_limit = 2;
+    ws.max_context_tokens = 256;
+    ws.max_batch_tokens = 64;
+    ws.max_in_flight_requests = 6;
+    ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+    auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                    f.tokenizer->resources());
+    ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+    if (!assessed.plan.has_value()) {
+      GTEST_FAIL() << "expected assessed LoadPlan";
+    }
+    const LoadPlan& plan = *assessed.plan;
+
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    auto exec =
+        std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+            .capabilities = {.max_in_flight_submissions = 2},
+            .default_tokens = {79, 75, 258}});
+    ScriptedBatchExecutor::ReleaseGuard release_guard(*exec);
+
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = plan;
+    cfg.cache_pool = pool;
+    cfg.max_in_flight_requests = 6;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    const std::string base_text = "shared-base-context-for-continuations";
+    const auto base_ids = f.encode_single_user(base_text);
+    const std::size_t shared_len = base_ids.size() - 2;
+    std::vector<StateOwnerCheckpoint> base_owners;
+    for (const auto& st : f.model.state) {
+      if (!st.alias_of_state.has_value()) {
+        base_owners.push_back(make_owner_checkpoint(st, shared_len));
+      }
+    }
+    ASSERT_TRUE(pool->publish_shared_prefix(
+        "cow-scope", (*engine)->execution_identity(),
+        SequenceCacheUpdate{
+            .cached_tokens = std::span(base_ids.data(), shared_len),
+            .processed_tokens = shared_len,
+            .has_next_token_logits = false,
+            .state_owners = base_owners,
+            .storage_generation = 42,
+            .backing_id = 999}));
+
+    // Hold kDecode so both continuations are admitted and observed
+    // concurrently.
+    exec->set_hold_predicate([](const ObservedSubmission& s) {
+      return s.phase == ExecutionPhase::kDecode;
+    });
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+    const PromptMessage msg = make_user_msg(base_text);
+    SessionOptions cow_sopts{};
+    cow_sopts.shared_prefix_scope = "cow-scope";
+    auto s1 = (*engine)->open_session(cow_sopts).value();
+    auto s2 = (*engine)->open_session(cow_sopts).value();
+
+    auto r1 = s1->submit(msg, gopts);
+    auto r2 = s2->submit(msg, gopts);
+    ScriptedBatchExecutor::ReleaseGuard guard_r12(*exec);
+    ASSERT_TRUE(r1 && r2);
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+
+    // Wait until both continuations have submitted prefill so we observe both
+    // writable `private_state` bindings side by side.
+    ASSERT_TRUE(
+        exec->wait_for_observed([](const std::vector<ObservedSubmission>& obs) {
+          std::set<std::uint64_t> turns;
+          for (const auto& s : obs) {
+            if (s.phase == ExecutionPhase::kPrefill) {
+              for (const auto& r : s.rows) turns.insert(r.turn_id);
+            }
+          }
+          return turns.size() >= 2U;
+        }));
+
+    std::map<std::uint64_t, ObservedBatchRow> prefill_by_turn;
+    for (const auto& s : exec->observed_submissions()) {
+      if (s.phase == ExecutionPhase::kPrefill) {
+        for (const auto& r : s.rows) {
+          prefill_by_turn[r.turn_id] = r;
+        }
+      }
+    }
+    ASSERT_EQ(prefill_by_turn.size(), 2U);
+    auto it = prefill_by_turn.begin();
+    const ObservedBatchRow& row1 = it->second;
+    const ObservedBatchRow& row2 = (++it)->second;
+
+    // Both share base (backing_id=999, gen=42) yet own strictly disjoint
+    // writable backings, generations, and physical per-owner byte ranges!
+    EXPECT_EQ(row1.base_cache_backing_id, 999U);
+    EXPECT_EQ(row2.base_cache_backing_id, 999U);
+    EXPECT_NE(row1.private_backing_id, 0U);
+    EXPECT_NE(row2.private_backing_id, 0U);
+    EXPECT_NE(row1.private_backing_id, row2.private_backing_id);
+    EXPECT_NE(row1.private_backing_id, row1.base_cache_backing_id);
+    EXPECT_NE(row2.private_backing_id, row2.base_cache_backing_id);
+    EXPECT_NE(row1.private_storage_generation, 0U);
+    EXPECT_NE(row2.private_storage_generation, 0U);
+    EXPECT_NE(row1.private_storage_generation, row2.private_storage_generation);
+    EXPECT_NE(row1.private_storage_generation, row1.base_cache_generation);
+    EXPECT_NE(row2.private_storage_generation, row2.base_cache_generation);
+    expect_owners_within_plan(row1.private_owners, plan.state_owner_ranges());
+    expect_owners_within_plan(row2.private_owners, plan.state_owner_ranges());
+    expect_owners_disjoint_by_id({row1.private_owners, row2.private_owners});
+
+    exec->release_all_holds();
+    // Retain completed handles `r1` and `r2` while later turns run!
+    EXPECT_TRUE(r1->wait().turn_committed);
+    EXPECT_TRUE(r2->wait().turn_committed);
+
+    // Follow-up turn on s1 MUST resume from s1's committed private state
+    // (confirming committed writes are usable on resume while r1/r2 stay held).
+    {
+      auto r1_t2 = s1->submit(make_user_msg("follow-up"), gopts);
+      ASSERT_TRUE(r1_t2) << r1_t2.error().detail;
+      const auto& res_t2 = r1_t2->wait();
+      EXPECT_TRUE(res_t2.turn_committed);
+      EXPECT_FALSE(res_t2.resume_plan.full_recompute);
+      EXPECT_GT(res_t2.resume_plan.resume_position, shared_len);
+    }
+
+    // Hold a cancelled row in flight on s2, verify no early backing reuse while
+    // held, and verify cancelled writes stay invisible on s2's next turn!
+    auto s3 = (*engine)->open_session({}).value();
+    {
+      exec->set_hold_predicate([](const ObservedSubmission& s) {
+        return s.phase == ExecutionPhase::kPrefill;
+      });
+      const std::size_t mark_cancel = exec->observed_submissions().size();
+      auto r_cancel = s2->submit(make_user_msg("cancelled-write"), gopts);
+      ASSERT_TRUE(r_cancel) << r_cancel.error().detail;
+      ScriptedBatchExecutor::ReleaseGuard guard_c(*exec);
+      ASSERT_TRUE(exec->wait_for_held_count(1));
+
+      const auto held_cancel_row =
+          exec->observed_submissions().back().rows.front();
+      const auto held_cancel_owners = held_cancel_row.private_owners;
+      const std::uint64_t held_cancel_backing =
+          held_cancel_row.private_backing_id;
+      r_cancel->cancel();
+
+      // Submit a concurrent turn on a 3rd session while cancelled row is STILL
+      // held in flight -> its writable range MUST NOT reuse
+      // `held_cancel_owners`!
+      exec->set_hold_predicate(nullptr);
+      auto r3 =
+          s3->submit(make_user_msg("concurrent-while-cancel-held"), gopts);
+      ScriptedBatchExecutor::ReleaseGuard guard_r3(*exec);
+      ASSERT_TRUE(r3) << r3.error().detail;
+      EXPECT_TRUE(r3->wait().turn_committed);
+
+      const auto obs_after_cancel = exec->observed_submissions();
+      for (std::size_t i = mark_cancel + 1; i < obs_after_cancel.size(); ++i) {
+        for (const auto& r : obs_after_cancel[i].rows) {
+          if (r.turn_id != held_cancel_row.turn_id) {
+            EXPECT_NE(r.private_backing_id, held_cancel_backing);
+            expect_owners_disjoint_by_id(
+                {r.private_owners, held_cancel_owners});
+          }
+        }
+      }
+
+      exec->release_all_holds();
+      EXPECT_EQ(r_cancel->wait().finish_reason, FinishReason::kCancelled);
+      EXPECT_EQ(s2->message_count(),
+                2U);  // Only Turn 1 committed; cancelled turn invisible!
+    }
+
+    // Failed writes also stay invisible: fail a turn on s3 and verify its
+    // subsequent turn resumes only from s3's previously committed state.
+    std::vector<std::uint32_t> s3_tok_buf(256);
+    const std::size_t s3_committed_tokens_before =
+        s3->committed_tokens(s3_tok_buf).value();
+    {
+      exec->set_failure_predicate(
+          [](const ObservedSubmission&) -> std::optional<FailureScript> {
+            FailureScript fail{};
+            fail.error_code = ErrorCode::kIo;
+            fail.retryability = Retryability::kTransient;
+            fail.detail = "write fault";
+            return fail;
+          });
+      auto r3_fail = s3->submit(make_user_msg("failed-write-invisible"), gopts);
+      ASSERT_TRUE(r3_fail) << r3_fail.error().detail;
+      EXPECT_EQ(r3_fail->wait().finish_reason, FinishReason::kError);
+      exec->set_failure_predicate(nullptr);
+    }
+
+    auto r3_after = s3->submit(make_user_msg("after-failure"), gopts);
+    ASSERT_TRUE(r3_after) << r3_after.error().detail;
+    const auto& r3_after_res = r3_after->wait();
+    EXPECT_TRUE(r3_after_res.turn_committed);
+    EXPECT_LE(r3_after_res.resume_plan.resume_position,
+              s3_committed_tokens_before);
+  }
+
+  // Part B: Backend omitting state confirmation MUST NOT trigger invented
+  // generation 1 or fabricated checkpoints!
+  {
+    auto exec =
+        std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+            .default_tokens = {79, 75, 258}, .omit_state_confirmation = true});
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.worker_limit = 1;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    auto sess = (*engine)->open_session({}).value();
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+    auto t1 = sess->submit(make_user_msg("unconfirmed-turn-1"), gopts);
+    ASSERT_TRUE(t1);
+    EXPECT_TRUE(t1->wait().turn_committed);
+
+    auto t2 = sess->submit(make_user_msg("unconfirmed-turn-2"), gopts);
+    ASSERT_TRUE(t2);
+    const auto& r2 = t2->wait();
+    EXPECT_TRUE(r2.turn_committed);
+    EXPECT_TRUE(r2.resume_plan.full_recompute)
+        << "unconfirmed state must not be published with invented generations";
+    EXPECT_EQ(r2.resume_plan.resume_position, 0U);
+  }
+
+  // Part C: Per-owner retention across differing model topologies (Gemma 4
+  // sliding-window + global + aliased KV, and Qwen4 MoE fixed
+  // recurrent/conv/PLE checkpoints) where backend-confirmed owner checkpoints
+  // govern resume!
+  {
+    // 1. Gemma 4: confirm real sliding-window + global KV owners, aliased KV
+    // deduplication in `private_state.owners`, and sliding-window
+    // `earliest_retained_position` governing resume!
+    auto g4_res = models::AdapterRegistry::default_adapters().resolve(
+        testing::gemma4_full_schedule_description());
+    ASSERT_TRUE(g4_res) << g4_res.error().detail;
+    g4_res->tokenizer.eos_tokens = {258, 256};
+
+    std::size_t sliding_count = 0;
+    std::size_t global_count = 0;
+    std::optional<std::uint32_t> first_global_id;
+    std::size_t last_global_idx = 0;
+    for (std::size_t idx = 0; idx < g4_res->state.size(); ++idx) {
+      const auto& st = g4_res->state[idx];
+      if (std::holds_alternative<models::SlidingWindowKvState>(st.geometry)) {
+        ++sliding_count;
+      } else if (std::holds_alternative<models::FullHistoryKvState>(
+                     st.geometry)) {
+        ++global_count;
+        if (!first_global_id.has_value()) first_global_id = st.id;
+        last_global_idx = idx;
+      }
+    }
+    ASSERT_GT(sliding_count, 0U);
+    ASSERT_GE(global_count, 2U);
+    // Exercise KV aliasing (e.g. Gemma 4 shared-KV variants): alias the final
+    // global KV layer to the first global KV layer and verify private_owners
+    // deduplicates it.
+    g4_res->state[last_global_idx].alias_of_state = first_global_id;
+
+    std::size_t g4_non_alias = 0;
+    for (const auto& st : g4_res->state) {
+      if (!st.alias_of_state.has_value()) ++g4_non_alias;
+    }
+    ASSERT_EQ(g4_non_alias + 1U, g4_res->state.size());
+
+    auto g4_exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {65, 258}});
+    EngineConfig g4_cfg;
+    g4_cfg.model = *g4_res;
+    g4_cfg.tokenizer = f.tokenizer;
+    g4_cfg.worker_limit = 2;
+    g4_cfg.max_context_tokens = 256;
+    g4_cfg.batch_executor = g4_exec;
+    auto g4_eng = InferenceEngine::create(std::move(g4_cfg));
+    ASSERT_TRUE(g4_eng) << g4_eng.error().detail;
+
+    auto g4_sess = (*g4_eng)->open_session({}).value();
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+    auto gt1 = g4_sess->submit(make_user_msg("gemma4-window-turn-1"), gopts);
+    ASSERT_TRUE(gt1);
+    EXPECT_TRUE(gt1->wait().turn_committed);
+    ASSERT_FALSE(g4_exec->observed_submissions().empty());
+    EXPECT_EQ(g4_exec->observed_submissions()
+                  .front()
+                  .rows.front()
+                  .private_owners.size(),
+              g4_non_alias);
+
+    auto gt2 = g4_sess->submit(make_user_msg("gemma4-window-turn-2"), gopts);
+    ASSERT_TRUE(gt2);
+    const auto& gr2 = gt2->wait();
+    EXPECT_TRUE(gr2.turn_committed);
+    EXPECT_FALSE(gr2.resume_plan.full_recompute);
+    EXPECT_GT(gr2.resume_plan.resume_position, 0U);
+
+    // 2. Qwen4 MoE (fixed recurrent/conv/PLE state): when the backend confirms
+    //    an explicit checkpoint ONLY at position 8 (not at prompt end), Turn 2
+    //    MUST resume strictly at position 8 — proving the host publishes
+    //    backend-confirmed checkpoints rather than fabricating one at end!
+    auto q4_res = models::AdapterRegistry::default_adapters().resolve(
+        testing::qwen4_full_schedule_description());
+    ASSERT_TRUE(q4_res) << q4_res.error().detail;
+    q4_res->tokenizer.eos_tokens = {258, 256};
+
+    auto q4_exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {65, 258}});
+    q4_exec->set_owner_outcome_hook(
+        [](const ObservedSubmission&, std::size_t, std::uint64_t confirmed_pos,
+           std::span<BatchStateOwnerOutcome> owners) {
+          for (auto& o : owners) {
+            if (o.checkpoint_count > 0 && confirmed_pos >= 8U) {
+              // Report explicit saved checkpoint ONLY at position 8!
+              o.checkpoint_positions[0] = 8U;
+              o.checkpoint_count = 1U;
+            }
+          }
+        });
+    EngineConfig q4_cfg;
+    q4_cfg.model = *q4_res;
+    q4_cfg.tokenizer = f.tokenizer;
+    q4_cfg.worker_limit = 2;
+    q4_cfg.max_context_tokens = 256;
+    q4_cfg.batch_executor = q4_exec;
+    auto q4_eng = InferenceEngine::create(std::move(q4_cfg));
+    ASSERT_TRUE(q4_eng) << q4_eng.error().detail;
+
+    auto q4_sess = (*q4_eng)->open_session({}).value();
+    auto qt1 =
+        q4_sess->submit(make_user_msg("qwen4-fixed-checkpoint-turn-1"), gopts);
+    ASSERT_TRUE(qt1);
+    const auto& qr1 = qt1->wait();
+    EXPECT_TRUE(qr1.turn_committed);
+    ASSERT_GT(qr1.prompt_tokens, 12U);
+
+    auto qt2 =
+        q4_sess->submit(make_user_msg("qwen4-fixed-checkpoint-turn-2"), gopts);
+    ASSERT_TRUE(qt2);
+    const auto& qr2 = qt2->wait();
+    EXPECT_TRUE(qr2.turn_committed);
+    EXPECT_EQ(qr2.resume_plan.resume_position, 8U)
+        << "fixed-state model must resume only at backend-confirmed checkpoint "
+           "8, never a host-fabricated checkpoint";
+  }
+
+  // Part D (Fix 2): Real 1-sequence assessed plan (`max_sequences == 1`):
+  // retaining the first completed handle across Turn 2 must NEVER alias a
+  // pinned read-only base with private writes! Instead the unpinned base is
+  // retired, no stale base is advertised, committed history replays coherently,
+  // and cancelled/failed continuations keep the committed history recoverable!
+  {
+    ExecutionRegistry reg;
+    reg.add(std::make_shared<TestOnlyExecution>(TestOnlyExecution::Options{}));
+    WorkloadSettings ws;
+    ws.cache_budget_bytes = 64 * kMiB;
+    ws.worker_limit = 1;
+    ws.max_context_tokens = 256;
+    ws.max_batch_tokens = 64;
+    ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+    auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                    f.tokenizer->resources());
+    ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+    if (!assessed.plan.has_value()) {
+      GTEST_FAIL() << "missing 1-sequence assessed LoadPlan";
+    }
+    const LoadPlan& plan = *assessed.plan;
+    ASSERT_EQ(plan.max_sequences(), 1U);
+
+    auto exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {65, 258}});
+    ScriptedBatchExecutor::ReleaseGuard guard_1seq(*exec);
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = plan;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    auto sess = (*engine)->open_session({}).value();
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+
+    // Turn 1 commits and its completed handle `a` stays retained across Turn 2!
+    auto a = sess->submit(make_user_msg("one-seq-turn-one"), gopts);
+    ASSERT_TRUE(a) << a.error().detail;
+    const auto& res_a = a->wait();
+    ASSERT_TRUE(res_a.turn_committed);
+    EXPECT_EQ(res_a.assistant_text, "A");
+
+    std::vector<std::uint32_t> tok_buf(256);
+    const std::size_t t1_committed_len =
+        sess->committed_tokens(tok_buf).value();
+    const std::vector<std::uint32_t> t1_committed(
+        tok_buf.begin(),
+        tok_buf.begin() + static_cast<std::ptrdiff_t>(t1_committed_len));
+    ASSERT_GT(t1_committed.size(), 0U);
+
+    const auto obs_before_b = exec->observed_submissions();
+    ASSERT_FALSE(obs_before_b.empty());
+    const auto first_row = obs_before_b.back().rows.front();
+    expect_owners_within_plan(first_row.private_owners,
+                              plan.state_owner_ranges());
+
+    // Turn 2 on the 1-sequence plan while handle `a` is still retained:
+    // must retire the unpinned base, advertise NO stale base (`base == 0`),
+    // and coherently replay Turn 1's committed history + Turn 2's prompt!
+    auto b = sess->submit(make_user_msg("one-seq-turn-two"), gopts);
+    ASSERT_TRUE(b) << b.error().detail;
+    const auto& res_b = b->wait();
+    ASSERT_TRUE(res_b.turn_committed);
+    EXPECT_EQ(res_b.assistant_text, "A");
+    EXPECT_TRUE(res_b.resume_plan.full_recompute);
+    EXPECT_EQ(res_b.resume_plan.resume_position, 0U);
+
+    const auto obs_after_b = exec->observed_submissions();
+    ASSERT_GT(obs_after_b.size(), obs_before_b.size());
+    const auto next_row = obs_after_b[obs_before_b.size()].rows.front();
+    expect_owners_within_plan(next_row.private_owners,
+                              plan.state_owner_ranges());
+    // Must NEVER alias a pinned base with private writes!
+    EXPECT_EQ(next_row.base_cache_backing_id, 0U);
+    EXPECT_NE(next_row.private_backing_id, 0U);
+    EXPECT_NE(next_row.private_backing_id, first_row.private_backing_id);
+    EXPECT_EQ(next_row.start_position, 0U);
+    // Verify coherent replay of Turn 1's committed tokens as a prefix of Turn
+    // 2's replayed prefill tokens!
+    const auto b_prefill_by_turn =
+        collect_prefill_tokens_from(obs_after_b, obs_before_b.size());
+    ASSERT_TRUE(b_prefill_by_turn.contains(next_row.turn_id));
+    const auto& b_replayed = b_prefill_by_turn.at(next_row.turn_id);
+    ASSERT_GT(b_replayed.size(), t1_committed.size());
+    EXPECT_TRUE(std::equal(t1_committed.begin(), t1_committed.end(),
+                           b_replayed.begin()));
+    // Retained handle `a` still exposes Turn 1's result intact!
+    EXPECT_EQ(a->wait().assistant_text, "A");
+
+    // Capture Turn 1+2 committed history, then verify both a cancelled
+    // continuation and a failed continuation leave committed history intact and
+    // provisional writes invisible, followed by a clean retry!
+    const std::size_t t2_committed_len =
+        sess->committed_tokens(tok_buf).value();
+    const std::vector<std::uint32_t> t2_committed(
+        tok_buf.begin(),
+        tok_buf.begin() + static_cast<std::ptrdiff_t>(t2_committed_len));
+    ASSERT_EQ(sess->message_count(), 4U);
+
+    {
+      exec->set_hold_predicate([](const ObservedSubmission& s) {
+        return s.phase == ExecutionPhase::kPrefill;
+      });
+      auto c = sess->submit(make_user_msg("one-seq-cancelled"), gopts);
+      ASSERT_TRUE(c) << c.error().detail;
+      ScriptedBatchExecutor::ReleaseGuard guard_c(*exec);
+      ASSERT_TRUE(exec->wait_for_held_count(1));
+      c->cancel();
+      exec->release_all_holds();
+      EXPECT_EQ(c->wait().finish_reason, FinishReason::kCancelled);
+      exec->set_hold_predicate(nullptr);
+    }
+    EXPECT_EQ(sess->message_count(), 4U);
+
+    {
+      exec->set_failure_predicate(
+          [](const ObservedSubmission&) -> std::optional<FailureScript> {
+            FailureScript fail{};
+            fail.error_code = ErrorCode::kIo;
+            fail.retryability = Retryability::kTransient;
+            fail.detail = "one-seq write failure";
+            return fail;
+          });
+      auto f_req = sess->submit(make_user_msg("one-seq-failed"), gopts);
+      ASSERT_TRUE(f_req) << f_req.error().detail;
+      EXPECT_EQ(f_req->wait().finish_reason, FinishReason::kError);
+      exec->set_failure_predicate(nullptr);
+    }
+    EXPECT_EQ(sess->message_count(), 4U);
+
+    // Retry succeeds and replays Turn 1+2 committed history without any
+    // cancelled/failed text!
+    const std::size_t mark_retry = exec->observed_submissions().size();
+    auto retry = sess->submit(make_user_msg("one-seq-retry"), gopts);
+    ASSERT_TRUE(retry) << retry.error().detail;
+    const auto& res_retry = retry->wait();
+    ASSERT_TRUE(res_retry.turn_committed);
+    EXPECT_EQ(res_retry.assistant_text, "A");
+    EXPECT_EQ(sess->message_count(), 6U);
+
+    const auto obs_retry = exec->observed_submissions();
+    const auto retry_by_turn =
+        collect_prefill_tokens_from(obs_retry, mark_retry);
+    ASSERT_EQ(retry_by_turn.size(), 1U);
+    const auto& retry_toks = retry_by_turn.begin()->second;
+    ASSERT_GT(retry_toks.size(), t2_committed.size());
+    EXPECT_TRUE(std::equal(t2_committed.begin(), t2_committed.end(),
+                           retry_toks.begin()));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Exact prefix hit (with/without logits), partial replay, multi-chunk ANE
+// prefill, and masked padded tail (padding never advances state).
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     ExactPrefixHitReplayChunkingAndMaskedAnePaddedTail) {
+  SchedulerTestFixture f(256);
+
+  TestOnlyExecution::Options opt;
+  opt.ane_capability = make_ane_fresh_capability(/*supports_overlap=*/true);
+
+  ExecutionRegistry reg;
+  reg.add(std::make_shared<TestOnlyExecution>(opt));
+  WorkloadSettings ws;
+  ws.cache_budget_bytes = 64 * kMiB;
+  ws.worker_limit = 2;
+  ws.max_context_tokens = 256;
+  ws.max_batch_tokens = 8;
+  ws.ane_prefill = AnePrefillPolicy::kAuto;
+  ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+  auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                  f.tokenizer->resources());
+  ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+  if (!assessed.plan.has_value()) {
+    GTEST_FAIL() << "expected assessed LoadPlan";
+  }
+  const LoadPlan& plan = *assessed.plan;
+  ASSERT_EQ(plan.prefill_preview().selected_fresh_target,
+            ExecutionTarget::kAne);
+  ASSERT_EQ(plan.prefill_preview().selected_resumed_target,
+            ExecutionTarget::kMetal);
+
+  auto pool = std::make_shared<SequenceCachePool>(8);
+  auto exec =
+      std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+          .capabilities = {.max_in_flight_submissions = 2},
+          .default_tokens = {72, 73, 258}});
+  ScriptedBatchExecutor::ReleaseGuard release_guard(*exec);
+
+  EngineConfig cfg;
+  cfg.model = f.model;
+  cfg.tokenizer = f.tokenizer;
+  cfg.load_plan = plan;
+  cfg.cache_pool = pool;
+  cfg.batch_executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  std::string prompt_text = "ane-fresh-prompt-abc";
+  std::vector<std::uint32_t> prompt_ids;
+  for (int pad_chars = 0; pad_chars < 8; ++pad_chars) {
+    prompt_ids = f.encode_single_user(prompt_text);
+    if (prompt_ids.size() > 8 && (prompt_ids.size() % 8) != 0) {
+      break;
+    }
+    prompt_text.push_back('x');
+  }
+  const std::size_t prompt_len = prompt_ids.size();
+  ASSERT_GT(prompt_len, 8U);
+  ASSERT_NE(prompt_len % 8, 0U);
+
+  GenerationOptions gopts;
+  gopts.max_output_tokens = 4;
+
+  // 1. Fresh prompt -> ANE multi-chunk prefill with masked padded final tail.
+  const PromptMessage fresh_msg = make_user_msg(prompt_text);
+  auto fresh_req = (*engine)->generate(std::span(&fresh_msg, 1), {}, gopts);
+  ASSERT_TRUE(fresh_req) << fresh_req.error().detail;
+  const auto& fresh_res = fresh_req->wait();
+  EXPECT_EQ(fresh_res.finish_reason, FinishReason::kEosToken);
+  EXPECT_EQ(fresh_res.assistant_text, "HI");
+  EXPECT_TRUE(fresh_res.resume_plan.full_recompute);
+
+  const auto obs_after_fresh = exec->observed_submissions();
+  std::vector<std::uint32_t> observed_fresh_inputs;
+  std::size_t ane_chunks = 0;
+  bool saw_masked_tail = false;
+  bool saw_handoff_reserved_before_ane_final = false;
+  bool saw_proj_at_exact_valid_end = false;
+  for (const auto& s : obs_after_fresh) {
+    if (s.phase == ExecutionPhase::kPrefill) {
+      EXPECT_EQ(s.target, ExecutionTarget::kAne);
+      ASSERT_EQ(s.rows.size(), 1U);
+      const auto& r = s.rows[0];
+      EXPECT_EQ(r.padded_tokens, 8U);
+      EXPECT_EQ(r.input_tokens.size(), r.valid_tokens);
+      EXPECT_EQ(r.start_position, observed_fresh_inputs.size());
+      EXPECT_FALSE(r.sample_next_token);
+      observed_fresh_inputs.insert(observed_fresh_inputs.end(),
+                                   r.input_tokens.begin(),
+                                   r.input_tokens.end());
+      ++ane_chunks;
+      if (r.is_final_chunk) {
+        EXPECT_TRUE(r.mask_padding_tail);
+        EXPECT_LT(r.valid_tokens, r.padded_tokens);
+        saw_masked_tail = true;
+        saw_handoff_reserved_before_ane_final = r.handoff_lease.has_value();
+      } else {
+        EXPECT_FALSE(r.mask_padding_tail);
+      }
+    } else if (s.phase == ExecutionPhase::kProjectAndSample) {
+      EXPECT_EQ(s.target, ExecutionTarget::kMetal);
+      ASSERT_EQ(s.rows.size(), 1U);
+      EXPECT_EQ(s.rows[0].start_position, prompt_len);
+      EXPECT_FALSE(s.rows[0].uses_retained_logits);
+      saw_proj_at_exact_valid_end = true;
+    }
+  }
+  EXPECT_EQ(observed_fresh_inputs, prompt_ids);
+  EXPECT_GE(ane_chunks, 2U);
+  EXPECT_TRUE(saw_masked_tail);
+  EXPECT_TRUE(saw_handoff_reserved_before_ane_final);
+  EXPECT_TRUE(saw_proj_at_exact_valid_end);
+
+  // 2. Exact prefix hit WITH usable logits -> skips prefill straight to Metal
+  //    kProjectAndSample.
+  std::vector<StateOwnerCheckpoint> full_owners;
+  for (const auto& st : f.model.state) {
+    if (!st.alias_of_state.has_value()) {
+      full_owners.push_back(make_owner_checkpoint(st, prompt_len));
+    }
+  }
+  ASSERT_TRUE(pool->publish_shared_prefix(
+      "exact-with-logits", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = prompt_ids,
+                          .processed_tokens = prompt_len,
+                          .has_next_token_logits = true,
+                          .state_owners = full_owners,
+                          .storage_generation = 1}));
+
+  const std::size_t obs_mark_1 = exec->observed_submissions().size();
+  auto exact_logits_req = (*engine)->generate(std::span(&fresh_msg, 1), {},
+                                              gopts, "exact-with-logits");
+  ASSERT_TRUE(exact_logits_req);
+  const auto& exact_logits_res = exact_logits_req->wait();
+  EXPECT_EQ(exact_logits_res.resume_plan.resume_position, prompt_len);
+  EXPECT_EQ(exact_logits_res.resume_plan.replay_tokens, 0U);
+  EXPECT_EQ(exact_logits_res.assistant_text, "HI");
+
+  const auto obs_after_logits = exec->observed_submissions();
+  bool saw_prefill_on_exact_logits = false;
+  bool saw_retained_logits_proj = false;
+  for (std::size_t i = obs_mark_1; i < obs_after_logits.size(); ++i) {
+    const auto& s = obs_after_logits[i];
+    if (s.phase == ExecutionPhase::kPrefill) {
+      saw_prefill_on_exact_logits = true;
+    } else if (s.phase == ExecutionPhase::kProjectAndSample) {
+      ASSERT_EQ(s.rows.size(), 1U);
+      EXPECT_TRUE(s.rows[0].uses_retained_logits);
+      EXPECT_EQ(s.rows[0].start_position, prompt_len);
+      saw_retained_logits_proj = true;
+    }
+  }
+  EXPECT_FALSE(saw_prefill_on_exact_logits);
+  EXPECT_TRUE(saw_retained_logits_proj);
+
+  // 3. Exact prefix hit WITHOUT usable logits -> replays final token on Metal.
+  ASSERT_TRUE(pool->publish_shared_prefix(
+      "exact-no-logits", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = prompt_ids,
+                          .processed_tokens = prompt_len,
+                          .has_next_token_logits = false,
+                          .state_owners = full_owners,
+                          .storage_generation = 2}));
+
+  const std::size_t obs_mark_2 = exec->observed_submissions().size();
+  auto exact_nologits_req = (*engine)->generate(std::span(&fresh_msg, 1), {},
+                                                gopts, "exact-no-logits");
+  ASSERT_TRUE(exact_nologits_req);
+  const auto& exact_nologits_res = exact_nologits_req->wait();
+  EXPECT_EQ(exact_nologits_res.resume_plan.resume_position, prompt_len - 1);
+  EXPECT_EQ(exact_nologits_res.resume_plan.replay_tokens, 1U);
+  EXPECT_EQ(exact_nologits_res.assistant_text, "HI");
+
+  bool saw_resumed_metal_replay = false;
+  const auto obs_after_nologits = exec->observed_submissions();
+  for (std::size_t i = obs_mark_2; i < obs_after_nologits.size(); ++i) {
+    const auto& s = obs_after_nologits[i];
+    if (s.phase == ExecutionPhase::kPrefill) {
+      EXPECT_EQ(s.target, ExecutionTarget::kMetal);
+      ASSERT_EQ(s.rows.size(), 1U);
+      EXPECT_EQ(s.rows[0].start_position, prompt_len - 1);
+      EXPECT_EQ(s.rows[0].valid_tokens, 1U);
+      EXPECT_EQ(s.rows[0].padded_tokens, 1U);
+      EXPECT_FALSE(s.rows[0].mask_padding_tail);
+      EXPECT_EQ(s.rows[0].input_tokens[0], prompt_ids.back());
+      saw_resumed_metal_replay = true;
+    }
+  }
+  EXPECT_TRUE(saw_resumed_metal_replay);
+}
+
+// ---------------------------------------------------------------------------
+// 13. Refusal, async ANE fallback, incompatible persisted plan reject/rebuild,
+// and held-submission cancellation, drain, and safe reuse (final Metal
+// PreparedModel::ActiveUse teardown and rebind is covered in
+// PreparationGpuTest.BatchSchedulerPinsPreparedModelActiveUseThroughCompletionAndRebinds).
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     RefusalFallbackIncompatiblePlanRebuildAndCancelledDrainReuse) {
+  SchedulerTestFixture f(256);
+
+  TestOnlyExecution::Options opt;
+  opt.version = 1;
+  opt.ane_capability = make_ane_fresh_capability(/*supports_overlap=*/true);
+
+  ExecutionRegistry reg_v1;
+  reg_v1.add(std::make_shared<TestOnlyExecution>(opt));
+  WorkloadSettings ws;
+  ws.cache_budget_bytes = 64 * kMiB;
+  ws.worker_limit = 2;
+  ws.max_context_tokens = 256;
+  ws.max_batch_tokens = 8;
+  ws.ane_prefill = AnePrefillPolicy::kAuto;
+
+  // 1. Persisted configuration round-trip + genuinely incompatible stored
+  //    configuration reject (`allow_local_rebuild=false`) and refresh
+  //    (`allow_local_rebuild=true`) using only public APIs.
+  auto configured = runtime::configure_model(f.store, f.model, f.device, reg_v1,
+                                             ws, {}, f.tokenizer->resources());
+  ASSERT_TRUE(configured) << configured.error().detail;
+  if (!configured->plan.has_value()) {
+    GTEST_FAIL() << "expected configured plan";
+  }
+  const auto& cfg_plan = *configured->plan;
+  EXPECT_GT(cfg_plan.host_storage_requirements().scheduler_bytes, 0U);
+
+  auto reloaded = runtime::load_active_configuration(
+      f.store, f.model, f.device, reg_v1, /*allow_local_rebuild=*/false, {},
+      f.tokenizer->resources());
+  ASSERT_TRUE(reloaded) << reloaded.error().detail;
+  EXPECT_EQ(reloaded->host_storage_requirements(),
+            cfg_plan.host_storage_requirements());
+
+  // Incompatible backend version rejects stored configuration without rebuild,
+  // and cleanly refreshes when local rebuild is enabled.
+  TestOnlyExecution::Options opt_v2 = opt;
+  opt_v2.version = 2;
+  ExecutionRegistry reg_v2;
+  reg_v2.add(std::make_shared<TestOnlyExecution>(opt_v2));
+
+  auto rejected = runtime::load_active_configuration(
+      f.store, f.model, f.device, reg_v2, /*allow_local_rebuild=*/false, {},
+      f.tokenizer->resources());
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code, ErrorCode::kInconsistent);
+
+  auto rebuilt = runtime::load_active_configuration(
+      f.store, f.model, f.device, reg_v2, /*allow_local_rebuild=*/true, {},
+      f.tokenizer->resources());
+  ASSERT_TRUE(rebuilt) << rebuilt.error().detail;
+  EXPECT_GT(rebuilt->host_storage_requirements().scheduler_bytes, 0U);
+
+  ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+  auto assessed = runtime::assess(*rebuilt, f.model, f.device, reg_v2, ledger);
+  ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+  if (!assessed.plan.has_value()) {
+    GTEST_FAIL() << "expected assessed LoadPlan";
+  }
+  const LoadPlan& plan = *assessed.plan;
+  ASSERT_NE(plan.fallback_prefill_schedule(), nullptr);
+
+  auto exec =
+      std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+          .capabilities = {.max_in_flight_submissions = 2},
+          .default_tokens = {79, 75, 258}});
+  ScriptedBatchExecutor::ReleaseGuard release_guard(*exec);
+
+  EngineConfig cfg;
+  cfg.model = f.model;
+  cfg.tokenizer = f.tokenizer;
+  cfg.load_plan = plan;
+  cfg.batch_executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  GenerationOptions gopts;
+  gopts.max_output_tokens = 4;
+
+  // 2. Refusal before submission releases provisional leases immediately.
+  const PromptMessage short_msg = make_user_msg("retry");
+  {
+    std::atomic<bool> refuse_once{true};
+    ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+    exec->set_refusal_predicate(
+        [&refuse_once](const ObservedSubmission&) -> std::optional<Error> {
+          if (refuse_once.exchange(false)) {
+            return Error{.stage = Stage::kInference,
+                         .code = ErrorCode::kResourceExhausted,
+                         .retryability = Retryability::kTransient,
+                         .artifact = {},
+                         .file = {},
+                         .detail = "backend queue refused submission"};
+          }
+          return std::nullopt;
+        });
+
+    auto refused_req = (*engine)->generate(std::span(&short_msg, 1), {}, gopts);
+    ASSERT_TRUE(refused_req);
+    const auto& refused_res = refused_req->wait();
+    EXPECT_EQ(refused_res.finish_reason, FinishReason::kError);
+    EXPECT_EQ(refused_res.error_code, ErrorCode::kResourceExhausted);
+    EXPECT_EQ(exec->current_in_flight(), 0U);
+  }
+
+  {
+    auto retry_req = (*engine)->generate(std::span(&short_msg, 1), {}, gopts);
+    ASSERT_TRUE(retry_req);
+    EXPECT_EQ(retry_req->wait().assistant_text, "OK");
+  }
+
+  // 3. Asynchronous ANE failure on chunk 2 with intact checkpoint 8 resumes on
+  //    Metal fallback from position 8.
+  const std::size_t obs_before_fb = exec->observed_submissions().size();
+  const PromptMessage fb_msg =
+      make_user_msg("long-prompt-triggering-ane-chunk-2-fallback");
+  {
+    std::atomic<bool> fail_second_ane_chunk{true};
+    ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+    exec->set_failure_predicate(
+        [&fail_second_ane_chunk](
+            const ObservedSubmission& s) -> std::optional<FailureScript> {
+          if (s.phase == ExecutionPhase::kPrefill &&
+              s.target == ExecutionTarget::kAne && !s.rows.empty() &&
+              s.rows[0].start_position == 8 &&
+              fail_second_ane_chunk.exchange(false)) {
+            return FailureScript{.error_code = ErrorCode::kIo,
+                                 .retryability = Retryability::kTransient,
+                                 .detail = "transient ANE fault on chunk 2",
+                                 .fallback_eligible = true,
+                                 .state_intact = true,
+                                 .intact_checkpoint_position = 8};
+          }
+          return std::nullopt;
+        });
+
+    auto fb_req = (*engine)->generate(std::span(&fb_msg, 1), {}, gopts);
+    ASSERT_TRUE(fb_req);
+    EXPECT_EQ(fb_req->wait().assistant_text, "OK");
+  }
+
+  bool saw_ane_chunk_0 = false;
+  bool saw_ane_chunk_8_failed = false;
+  bool saw_metal_fallback_from_8 = false;
+  const auto obs_after_fb = exec->observed_submissions();
+  for (std::size_t i = obs_before_fb; i < obs_after_fb.size(); ++i) {
+    const auto& s = obs_after_fb[i];
+    if (s.phase == ExecutionPhase::kPrefill && !s.rows.empty()) {
+      const auto& r = s.rows[0];
+      if (s.target == ExecutionTarget::kAne && r.start_position == 0) {
+        saw_ane_chunk_0 = true;
+      } else if (s.target == ExecutionTarget::kAne && r.start_position == 8) {
+        saw_ane_chunk_8_failed = true;
+      } else if (s.target == ExecutionTarget::kMetal && r.uses_metal_fallback &&
+                 r.start_position == 8) {
+        saw_metal_fallback_from_8 = true;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_ane_chunk_0);
+  EXPECT_TRUE(saw_ane_chunk_8_failed);
+  EXPECT_TRUE(saw_metal_fallback_from_8);
+
+  // 4. Observable held cancellation, drain, and safe reuse: hold an accepted
+  //    submission, explicitly cancel the request while held, observe that
+  //    in-flight execution and worker ownership stay protected until the held
+  //    completion is released, verify cancellation and full drain, then verify
+  //    a subsequent request succeeds cleanly on the same engine before
+  //    teardown.
+  {
+    exec->set_hold_all(true);
+    auto drain_req = (*engine)->generate(std::span(&short_msg, 1), {}, gopts);
+    ScriptedBatchExecutor::ReleaseGuard guard_drain(*exec);
+    ASSERT_TRUE(drain_req) << drain_req.error().detail;
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+
+    drain_req->cancel();
+    EXPECT_EQ(exec->current_in_flight(), 1U);
+    EXPECT_EQ((*engine)->active_workers(), 1U);
+
+    exec->release_all_holds();
+    const auto& drain_res = drain_req->wait();
+    EXPECT_EQ(drain_res.finish_reason, FinishReason::kCancelled);
+    EXPECT_FALSE(drain_res.turn_committed);
+    ASSERT_TRUE(exec->wait_for_in_flight_zero());
+  }
+
+  // After the cancelled submission drains, worker ownership is released and
+  // the engine safely accepts and completes a fresh turn.
+  {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((*engine)->active_workers() != 0U &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ((*engine)->active_workers(), 0U);
+
+    auto reuse_req = (*engine)->generate(std::span(&short_msg, 1), {}, gopts);
+    ASSERT_TRUE(reuse_req) << reuse_req.error().detail;
+    const auto& reuse_res = reuse_req->wait();
+    EXPECT_EQ(reuse_res.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(reuse_res.assistant_text, "OK");
+  }
+
+  engine->reset();
+  EXPECT_EQ(exec->current_in_flight(), 0U);
+}
+
+}  // namespace
+}  // namespace metallm::inference

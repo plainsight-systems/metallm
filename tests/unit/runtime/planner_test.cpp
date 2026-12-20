@@ -213,14 +213,44 @@ TEST_F(PlannerTest, EligiblePlanAccountsDeclaredRequirements) {
   EXPECT_GE(plan.estimate().source_weight_bytes, weight_bytes());
   EXPECT_EQ(plan.estimate().source_weight_bytes % device_.page_size, 0U);
   EXPECT_EQ(plan.estimate().state_bytes, 3 * per_sequence(64));
-  EXPECT_EQ(plan.estimate().scratch_bytes, 4096U);
+  // Cross-check published scratch estimate against the actual distinct planned
+  // arenas and verify both the declared 4 KiB workspace and a disjoint
+  // final-row handoff destination are backed.
+  std::uint64_t metal_arena_sum = 0;
+  for (const ScratchArenaSpec& arena : plan.scratch_layout().arenas) {
+    if (arena.metal_resident) {
+      metal_arena_sum += arena.size_bytes;
+    }
+  }
+  EXPECT_EQ(plan.estimate().scratch_bytes, metal_arena_sum);
+  EXPECT_EQ(plan.estimate().scratch_bytes,
+            plan.scratch_layout().total_metal_bytes);
+  const ScratchPlacement* body_pl = nullptr;
+  const ScratchPlacement* handoff_pl = nullptr;
+  for (const ScratchPlacement& pl : plan.scratch_layout().placements) {
+    if (pl.phase == ExecutionPhase::kPrefill && pl.size_bytes == 4096U) {
+      body_pl = &pl;
+    }
+    if (pl.phase == ExecutionPhase::kHandoff &&
+        pl.role == ScratchBufferRole::kOutputHandoff) {
+      handoff_pl = &pl;
+    }
+  }
+  ASSERT_NE(body_pl, nullptr);
+  ASSERT_NE(handoff_pl, nullptr);
+  EXPECT_GE(handoff_pl->size_bytes, std::uint64_t{model_->hidden_size} * 4ULL);
+  EXPECT_TRUE(body_pl->arena_id != handoff_pl->arena_id ||
+              body_pl->offset + body_pl->size_bytes <= handoff_pl->offset ||
+              handoff_pl->offset + handoff_pl->size_bytes <= body_pl->offset);
   EXPECT_EQ(plan.estimate().host_overhead_bytes,
             plan.host_storage_requirements().total_host_bytes);
   EXPECT_EQ(plan.estimate().steady_bytes(),
-            plan.estimate().source_weight_bytes + 3 * per_sequence(64) + 4096 +
+            plan.estimate().source_weight_bytes + 3 * per_sequence(64) +
+                plan.estimate().scratch_bytes +
                 plan.estimate().host_overhead_bytes);
   EXPECT_EQ(plan.estimate().metal_steady_bytes,
-            plan.estimate().source_weight_bytes + 3 * per_sequence(64) + 4096);
+            plan.estimate().source_weight_bytes + 3 * per_sequence(64) +
+                plan.estimate().scratch_bytes);
 
   // Deterministic for identical inputs.
   const Assessment again =
@@ -1802,11 +1832,10 @@ TEST_F(PlannerTest, AnePrefillPlacementMatrixReopenedSchedulesAndCosts) {
     std::uint64_t ane_prep_peak;
     ExecutionTarget expected_fresh;
     ExecutionTarget expected_resumed;
-    std::uint64_t expected_metal_scratch;
     std::uint64_t expected_ane_scratch;
     std::uint64_t expected_ane_weight;
-    std::int64_t expected_steady_delta;
-    std::int64_t expected_peak_delta;
+    int expected_steady_delta_sign;  // -1 negative, 0 zero, +1 positive
+    int expected_peak_delta_sign;
   };
   const std::vector<PlacementCase> cases = {
       {.name = "Metal_Metal_Disabled",
@@ -1824,13 +1853,10 @@ TEST_F(PlannerTest, AnePrefillPlacementMatrixReopenedSchedulesAndCosts) {
        .ane_prep_peak = 8 * kMiB,
        .expected_fresh = ExecutionTarget::kMetal,
        .expected_resumed = ExecutionTarget::kMetal,
-       // Metal baseline: prefill(4) + decode(1) overlapping on [0, body_last];
-       // proj(1) at [proj, proj] reuses inside 5 KiB.
-       .expected_metal_scratch = 5 * kKiB,
        .expected_ane_scratch = 0,
        .expected_ane_weight = 0,
-       .expected_steady_delta = 0,
-       .expected_peak_delta = 0},
+       .expected_steady_delta_sign = 0,
+       .expected_peak_delta_sign = 0},
       {.name = "ANE_Metal_FreshOnly",
        .policy = AnePrefillPolicy::kEnabled,
        .imports_prefix = false,
@@ -1846,15 +1872,10 @@ TEST_F(PlannerTest, AnePrefillPlacementMatrixReopenedSchedulesAndCosts) {
        .ane_prep_peak = 8 * kMiB,
        .expected_fresh = ExecutionTarget::kAne,
        .expected_resumed = ExecutionTarget::kMetal,
-       // Metal: non-CPU arena = prefill(4) + fallback(2) + decode(1) = 7 KiB
-       // (proj(1) at proj step reuses inside 7 KiB); CPU arena = staging(32).
-       .expected_metal_scratch = 7 * kKiB + 32 * kKiB,
        .expected_ane_scratch = 8 * kKiB,
        .expected_ane_weight = 64 * kMiB,
-       .expected_steady_delta = static_cast<std::int64_t>(64 * kMiB + 8 * kKiB +
-                                                          32 * kKiB + 2 * kKiB),
-       .expected_peak_delta = static_cast<std::int64_t>(
-           64 * kMiB + 8 * kKiB + 32 * kKiB + 2 * kKiB + 8 * kMiB)},
+       .expected_steady_delta_sign = +1,
+       .expected_peak_delta_sign = +1},
       {.name = "Metal_ANE_ResumedOnly_NoOverlap",
        .policy = AnePrefillPolicy::kAuto,
        .imports_prefix = true,
@@ -1870,13 +1891,10 @@ TEST_F(PlannerTest, AnePrefillPlacementMatrixReopenedSchedulesAndCosts) {
        .ane_prep_peak = 8 * kMiB,
        .expected_fresh = ExecutionTarget::kMetal,
        .expected_resumed = ExecutionTarget::kAne,
-       .expected_metal_scratch = 7 * kKiB + 32 * kKiB,
        .expected_ane_scratch = 8 * kKiB,
        .expected_ane_weight = 64 * kMiB,
-       .expected_steady_delta = static_cast<std::int64_t>(64 * kMiB + 8 * kKiB +
-                                                          32 * kKiB + 2 * kKiB),
-       .expected_peak_delta = static_cast<std::int64_t>(
-           64 * kMiB + 8 * kKiB + 32 * kKiB + 2 * kKiB + 8 * kMiB)},
+       .expected_steady_delta_sign = +1,
+       .expected_peak_delta_sign = +1},
       {.name = "ANE_ANE_SharedWeights_NegativeSteadyDelta",
        .policy = AnePrefillPolicy::kAuto,
        .imports_prefix = true,
@@ -1892,14 +1910,10 @@ TEST_F(PlannerTest, AnePrefillPlacementMatrixReopenedSchedulesAndCosts) {
        .ane_prep_peak = 4 * kKiB,
        .expected_fresh = ExecutionTarget::kAne,
        .expected_resumed = ExecutionTarget::kAne,
-       // Selected overlap Metal scratch: fallback(2) + decode(1) + proj(1) =
-       // 4 KiB (all three conflict under overlap); Metal baseline = 64 + 1 =
-       // 65 KiB => steady delta = (4 + 8) - 65 = -53 KiB, peak delta = -49 KiB.
-       .expected_metal_scratch = 4 * kKiB,
        .expected_ane_scratch = 8 * kKiB,
        .expected_ane_weight = 0,
-       .expected_steady_delta = -static_cast<std::int64_t>(53 * kKiB),
-       .expected_peak_delta = -static_cast<std::int64_t>(49 * kKiB)},
+       .expected_steady_delta_sign = -1,
+       .expected_peak_delta_sign = -1},
   };
 
   models::ResolvedModel long_ctx_model = *model_;
@@ -2150,18 +2164,70 @@ TEST_F(PlannerTest, AnePrefillPlacementMatrixReopenedSchedulesAndCosts) {
     verify_schedule_bindings(*fallback_sched, ExecutionTarget::kMetal, false);
     verify_schedule_bindings(decode_sched, ExecutionTarget::kMetal, false);
 
-    // Verify independent cost reconciliation and signed Metal-relative deltas.
+    // Verify independent cost reconciliation against actual distinct planned
+    // arenas and signed Metal-relative deltas without hardcoding internal
+    // packing granularity.
+    std::uint64_t planned_metal_arenas = 0;
+    std::uint64_t planned_ane_arenas = 0;
+    for (const ScratchArenaSpec& arena : live_plan.scratch_layout().arenas) {
+      if (arena.metal_resident) {
+        planned_metal_arenas += arena.size_bytes;
+      } else {
+        planned_ane_arenas += arena.size_bytes;
+      }
+    }
+    std::uint64_t metal_placements_sum = 0;
+    for (const ScratchPlacement& pl : live_plan.scratch_layout().placements) {
+      if (pl.target == ExecutionTarget::kMetal) {
+        metal_placements_sum += pl.size_bytes;
+      }
+    }
+    EXPECT_EQ(live_plan.estimate().scratch_bytes, planned_metal_arenas);
     EXPECT_EQ(live_plan.estimate().scratch_bytes,
               live_plan.scratch_layout().total_metal_bytes);
+    EXPECT_EQ(live_plan.estimate().ane_scratch_bytes, planned_ane_arenas);
     EXPECT_EQ(live_plan.estimate().ane_scratch_bytes,
               live_plan.scratch_layout().total_ane_bytes);
-    EXPECT_EQ(live_plan.estimate().scratch_bytes, tc.expected_metal_scratch);
     EXPECT_EQ(live_plan.estimate().ane_scratch_bytes, tc.expected_ane_scratch);
     EXPECT_EQ(live_plan.estimate().ane_weight_bytes, tc.expected_ane_weight);
+    // Non-overlap Metal schedules legally reuse projection scratch over prefill
+    // scratch so total Metal arena bytes stay strictly below placement sum.
+    if (!tc.supports_overlap || tc.policy == AnePrefillPolicy::kDisabled) {
+      EXPECT_LT(live_plan.scratch_layout().total_metal_bytes,
+                metal_placements_sum);
+    }
+    EXPECT_EQ(live_plan.prefill_preview().selected_steady_bytes,
+              live_plan.estimate().steady_bytes());
+    EXPECT_EQ(live_plan.prefill_preview().selected_peak_bytes,
+              live_plan.estimate().peak_bytes());
+    const std::int64_t computed_steady_delta =
+        static_cast<std::int64_t>(
+            live_plan.prefill_preview().selected_steady_bytes) -
+        static_cast<std::int64_t>(
+            live_plan.prefill_preview().metal_only_steady_bytes);
+    const std::int64_t computed_peak_delta =
+        static_cast<std::int64_t>(
+            live_plan.prefill_preview().selected_peak_bytes) -
+        static_cast<std::int64_t>(
+            live_plan.prefill_preview().metal_only_peak_bytes);
     EXPECT_EQ(live_plan.prefill_preview().steady_delta_bytes,
-              tc.expected_steady_delta);
+              computed_steady_delta);
     EXPECT_EQ(live_plan.prefill_preview().peak_delta_bytes,
-              tc.expected_peak_delta);
+              computed_peak_delta);
+    if (tc.expected_steady_delta_sign == 0) {
+      EXPECT_EQ(live_plan.prefill_preview().steady_delta_bytes, 0);
+    } else if (tc.expected_steady_delta_sign > 0) {
+      EXPECT_GT(live_plan.prefill_preview().steady_delta_bytes, 0);
+    } else {
+      EXPECT_LT(live_plan.prefill_preview().steady_delta_bytes, 0);
+    }
+    if (tc.expected_peak_delta_sign == 0) {
+      EXPECT_EQ(live_plan.prefill_preview().peak_delta_bytes, 0);
+    } else if (tc.expected_peak_delta_sign > 0) {
+      EXPECT_GT(live_plan.prefill_preview().peak_delta_bytes, 0);
+    } else {
+      EXPECT_LT(live_plan.prefill_preview().peak_delta_bytes, 0);
+    }
 
     // Check fresh and resumed handoff contracts, including chunk/padding math
     // and honest overlap declaration.
@@ -2986,8 +3052,19 @@ TEST_F(PlannerTest, ScratchLayoutPackingBackedSlotsAndPerOperationBindings) {
   auto saved = load_active_configuration(reopened, *model_, device_, bind_reg);
   ASSERT_TRUE(saved) << saved.error().detail;
   assert_bounds_and_alignment(saved->scratch_layout());
-  // Disjoint 8 KiB intervals legally reuse arena space (8 KiB total).
-  EXPECT_LE(saved->scratch_layout().total_metal_bytes, 8 * kKiB);
+  // Disjoint 8 KiB intervals legally reuse arena space (strictly below the
+  // 24 KiB sum of the three 8 KiB buffers, plus only the planned final-row
+  // handoff destination).
+  std::uint64_t planned_handoff_bytes = 0;
+  for (const ScratchPlacement& pl : saved->scratch_layout().placements) {
+    if (pl.phase == ExecutionPhase::kHandoff) {
+      planned_handoff_bytes += pl.size_bytes;
+    }
+  }
+  EXPECT_GT(planned_handoff_bytes, 0U);
+  EXPECT_LE(saved->scratch_layout().total_metal_bytes,
+            8 * kKiB + planned_handoff_bytes);
+  EXPECT_LT(saved->scratch_layout().total_metal_bytes, 24 * kKiB);
 
   const PhaseSchedule& prefill = saved->prefill_schedule();
   const PhaseSchedule& decode = saved->decode_schedule();

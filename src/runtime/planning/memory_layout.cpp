@@ -204,6 +204,9 @@ inference::HostStorageSpec derive_host_storage_spec(
       std::max<std::size_t>(16, settings.max_stop_string_bytes);
   spec.max_stop_tokens = std::max<std::size_t>(
       model.tokenizer.eos_tokens.size() + 8, settings.max_stop_tokens);
+  spec.max_batch_tokens = std::max<std::uint32_t>(1, settings.max_batch_tokens);
+  spec.max_in_flight_submissions = std::max<std::uint32_t>(4U, workers * 2U);
+  spec.max_scratch_placements = 64U;
   return spec;
 }
 

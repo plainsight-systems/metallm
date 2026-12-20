@@ -15,6 +15,7 @@
 
 #include "metallm/core/error.hpp"
 #include "metallm/inference/host_storage.hpp"
+#include "metallm/inference/scheduler.hpp"
 #include "metallm/models/adapter.hpp"
 #include "metallm/runtime/preparation.hpp"
 #include "metallm/tokenizer/tokenizer.hpp"
@@ -48,6 +49,9 @@ struct SequenceCacheUpdate {
   bool has_next_token_logits = false;
   std::span<const StateOwnerCheckpoint> state_owners;
   std::uint64_t storage_generation = 0;
+  // Sequence state backing reservation identity transferred on commit (0 for
+  // external or unbound updates).
+  std::uint64_t backing_id = 0;
 };
 
 // Compatible execution identity binding retained sequence cache state to the
@@ -104,6 +108,9 @@ struct SequenceCacheHandle {
   // immutable prefixes are never mutated in place; continuations copy-on-write
   // into a new private handle.
   std::uint64_t storage_generation = 0;
+  // Sequence state backing reservation identity retained by this cache entry
+  // until eviction or replacement (0 for external/unbound entries).
+  std::uint64_t backing_id = 0;
 };
 
 // Result of comparing a new prompt's exact token IDs against a candidate
@@ -255,6 +262,32 @@ class SequenceCachePool {
   // executing memory-pressure reclamation). Active pinned entries are
   // untouched.
   std::size_t evict_idle();
+
+  // Evicts the single least-recently-used unpinned live entry and returns its
+  // reclaimed `processed_tokens` (0 if no unpinned entries exist). Performs
+  // zero heap allocations.
+  std::uint64_t evict_lru_idle();
+
+  // Total `processed_tokens` currently held by live unpinned entries. Performs
+  // zero heap allocations.
+  std::uint64_t idle_unpinned_tokens() const;
+
+  // Total `processed_tokens` currently held by live pinned entries (counting
+  // each shared or private entry once regardless of pin count). Zero heap
+  // allocations.
+  std::uint64_t pinned_tokens() const;
+
+  // Total `processed_tokens` currently held by all live entries (both pinned
+  // and unpinned, counting each entry once). Zero heap allocations.
+  std::uint64_t live_tokens() const;
+
+  // Returns true iff a live (non-evicted) cache entry currently retains
+  // `backing_id`. Zero heap allocations.
+  bool is_backing_live(std::uint64_t backing_id) const;
+
+  // Returns the current active pin count for `handle_id` (0 if unpinned or
+  // evicted). Zero heap allocations.
+  std::size_t pin_count(std::uint64_t handle_id) const;
 
   // Marks a specific handle evicted if not pinned. Returns true if evicted.
   bool evict_handle(std::uint64_t handle_id);
@@ -564,6 +597,11 @@ struct EngineConfig {
   // Optional prepared device model; when provided, retained across every
   // active request until completion and authoritative for host/session bounds.
   std::shared_ptr<const runtime::PreparedModel> prepared_model;
+  // Optional immutable assessed LoadPlan for host-only execution without bound
+  // device buffers (mutually exclusive with `prepared_model`). Authoritative
+  // for compiled phase schedules, scratch/handoff ranges, ANE chunk shape, and
+  // host storage bounds.
+  std::optional<runtime::LoadPlan> load_plan;
   // Unset => prepared_model->plan().max_sequences() when bound, else 1.
   std::optional<std::uint32_t> worker_limit;
   // Effective context limit; unset or 0 uses prepared plan limit or
@@ -595,9 +633,24 @@ struct EngineConfig {
   // Maximum sequence cache entries when `cache_pool` is null. Unset inherits
   // planned bound when bound, else 64.
   std::optional<std::size_t> max_cache_entries;
+  // Maximum input tokens combined in one Metal batch submission. Unset or 0
+  // inherits prepared plan `max_batch_tokens` when bound, else 512. Must not
+  // exceed the prepared plan bound when bound.
+  std::optional<std::uint32_t> max_batch_tokens;
+  // Optional shared sequence token budget across active admitted turns and
+  // reclaimable idle cached prefixes. Unset defaults to
+  // `worker_limit * max_context_tokens` (no idle prefix token pressure). When
+  // set, admission reclaims idle unpinned prefixes before delaying admission
+  // and applies oldest-fitting + first-claim-after-bypass scheduling.
+  std::optional<std::uint64_t> max_active_sequence_tokens;
   std::shared_ptr<SequenceCachePool> cache_pool;
-  // Null defaults to unavailable_turn_executor().
+  // Optional whole-turn executor (mutually exclusive with `batch_executor`).
+  // When both `executor` and `batch_executor` are null, defaults to
+  // unavailable_turn_executor() returning honest ErrorCode::kUnsupported.
   std::shared_ptr<const TurnExecutor> executor;
+  // Optional asynchronous batch-submission backend driven by the host
+  // scheduler coordinator (mutually exclusive with `executor`).
+  std::shared_ptr<const BatchExecutor> batch_executor;
 };
 
 class InferenceEngine;

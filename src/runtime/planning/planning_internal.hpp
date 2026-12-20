@@ -20,7 +20,7 @@ namespace metallm::runtime {
 
 namespace planning_internal {
 
-inline constexpr std::uint32_t kExecutionPlanFormatVersion = 5;
+inline constexpr std::uint32_t kExecutionPlanFormatVersion = 6;
 
 // Schedule-class membership matching `build_phase_schedule`:
 //  - Prefill-side schedules (fresh, resumed, fallback) consume `kPrefill`,
