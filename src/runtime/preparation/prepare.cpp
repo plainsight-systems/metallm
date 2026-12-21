@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/alloc_diag.hpp"
 #include "core/bytes.hpp"
 #include "core/checked.hpp"
 #include "core/errors.hpp"
@@ -144,6 +145,7 @@ Result<void> map_source_weights(PreparedModel::State& state,
 
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
     void* base = const_cast<std::byte*>(bytes.data() + span.map_offset);
+    METALLM_DIAG_DEVICE_ALLOC(span.map_length);
     MTL::Buffer* buffer = device.newBuffer(
         base, span.map_length, MTL::ResourceStorageModeShared, nullptr);
     if (buffer == nullptr) {
@@ -337,9 +339,11 @@ Result<void> transform_weights(PreparedModel::State& state,
           state.plan.device_registry_id(), output, locations);
     }
 
+    const std::uint64_t alloc_bytes =
+        std::max<std::uint64_t>(output.output_bytes, 1);
+    METALLM_DIAG_DEVICE_ALLOC(alloc_bytes);
     MTL::Buffer* buffer =
-        device.newBuffer(std::max<std::uint64_t>(output.output_bytes, 1),
-                         MTL::ResourceStorageModeShared);
+        device.newBuffer(alloc_bytes, MTL::ResourceStorageModeShared);
     if (buffer == nullptr) {
       return fail(kStage, ErrorCode::kResourceExhausted,
                   "Metal could not allocate a transformed weight buffer");
@@ -442,6 +446,7 @@ Result<void> allocate_state_pool(PreparedModel::State& state,
         return cancelled();
       }
       const std::uint64_t chunk = std::min(left, max_buf);
+      METALLM_DIAG_DEVICE_ALLOC(chunk);
       MTL::Buffer* buffer =
           device.newBuffer(chunk, MTL::ResourceStorageModePrivate);
       if (buffer == nullptr) {
@@ -487,6 +492,7 @@ Result<void> allocate_state_pool(PreparedModel::State& state,
       return fail(kStage, ErrorCode::kResourceExhausted,
                   "planned state pool buffer exceeds device maxBufferLength");
     }
+    METALLM_DIAG_DEVICE_ALLOC(sz);
     MTL::Buffer* buffer = device.newBuffer(sz, MTL::ResourceStorageModePrivate);
     if (buffer == nullptr) {
       return fail(kStage, ErrorCode::kResourceExhausted,
@@ -585,6 +591,7 @@ Result<void> allocate_scratch_arenas(PreparedModel::State& state,
     const MTL::ResourceOptions opts = arena.cpu_visible
                                           ? MTL::ResourceStorageModeShared
                                           : MTL::ResourceStorageModePrivate;
+    METALLM_DIAG_DEVICE_ALLOC(arena.size_bytes);
     MTL::Buffer* buffer = device.newBuffer(arena.size_bytes, opts);
     if (buffer == nullptr) {
       return fail(kStage, ErrorCode::kResourceExhausted,

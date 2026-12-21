@@ -315,6 +315,7 @@ struct EstimateInputs {
   std::uint64_t derived_weight_bytes = 0;
   std::uint64_t state_bytes = 0;
   std::uint64_t host_overhead_bytes = 0;
+  std::uint64_t metal_overhead_bytes = 0;
   std::uint64_t transient_metal_prep_bytes = 0;
 };
 
@@ -357,6 +358,9 @@ Result<MemoryEstimate> compute_target_estimate(
                               : std::nullopt;
   metal_steady =
       metal_steady ? checked_add(*metal_steady, metal_scratch) : std::nullopt;
+  metal_steady = metal_steady
+                     ? checked_add(*metal_steady, base.metal_overhead_bytes)
+                     : std::nullopt;
   const auto metal_peak =
       metal_steady ? checked_add(*metal_steady, base.transient_metal_prep_bytes)
                    : std::nullopt;
@@ -1330,7 +1334,26 @@ Result<ExecutionPlan> build_plan_for_implementation(
                             .max_batch_tokens = settings.max_batch_tokens,
                             .max_context_tokens = settings.max_context_tokens};
 
-  // 6. Derive Round 1 host & session storage requirements once.
+  // 6. Query shape- and concurrency-dependent backend costs and derive Round 1
+  // host & session storage requirements once against the real ShapeEnvelope.
+  auto shape_cost =
+      implementation.shape_costs(model, device, shape, ExecutionTarget::kMetal);
+  if (!shape_cost) {
+    return std::unexpected(shape_cost.error());
+  }
+  const auto backend_host_overhead = checked_add(
+      requirements->host_overhead_bytes, shape_cost->host_overhead_bytes);
+  const auto unified_metal_overhead =
+      backend_host_overhead ? checked_add(*backend_host_overhead,
+                                          shape_cost->metal_overhead_bytes)
+                            : std::nullopt;
+  const auto transient_metal_prep =
+      checked_add(requirements->transient_preparation_bytes,
+                  shape_cost->transient_preparation_bytes);
+  if (!unified_metal_overhead || !transient_metal_prep) {
+    return fail(ErrorCode::kLimitExceeded, "byte accounting overflows");
+  }
+
   inference::HostStorageSpec host_spec = derive_host_storage_spec(
       model, settings, effective_sequences, tokenizer_resources);
   inference::HostStorageRequirements host_req =
@@ -1347,8 +1370,7 @@ Result<ExecutionPlan> build_plan_for_implementation(
   }
   auto compute_host_overhead = [&](const inference::HostStorageRequirements& hr)
       -> std::optional<std::uint64_t> {
-    auto sum =
-        checked_add(requirements->host_overhead_bytes, hr.total_host_bytes);
+    auto sum = checked_add(*unified_metal_overhead, hr.total_host_bytes);
     return sum && total_session_bytes ? checked_add(*sum, *total_session_bytes)
                                       : std::nullopt;
   };
@@ -1362,12 +1384,13 @@ Result<ExecutionPlan> build_plan_for_implementation(
       .derived_weight_bytes = *derived,
       .state_bytes = planned_state_bytes,
       .host_overhead_bytes = *host_overhead,
-      .transient_metal_prep_bytes = requirements->transient_preparation_bytes,
+      .metal_overhead_bytes = shape_cost->metal_overhead_bytes,
+      .transient_metal_prep_bytes = *transient_metal_prep,
   };
 
   // 7. Compute Metal-only baseline at identical limits for preview deltas.
-  auto metal_schedule =
-      implementation.scratch_schedule(model, shape, ExecutionTarget::kMetal);
+  auto metal_schedule = implementation.scratch_schedule(
+      model, device, shape, ExecutionTarget::kMetal);
   if (!metal_schedule) {
     return std::unexpected(metal_schedule.error());
   }
@@ -1473,8 +1496,8 @@ Result<ExecutionPlan> build_plan_for_implementation(
       preview.selected_resumed_target == ExecutionTarget::kAne;
   ScratchLayoutPlan selected_scratch_layout = *metal_scratch_layout;
   if (uses_ane) {
-    auto ane_schedule =
-        implementation.scratch_schedule(model, shape, ExecutionTarget::kAne);
+    auto ane_schedule = implementation.scratch_schedule(model, device, shape,
+                                                        ExecutionTarget::kAne);
     if (!ane_schedule) {
       return std::unexpected(ane_schedule.error());
     }

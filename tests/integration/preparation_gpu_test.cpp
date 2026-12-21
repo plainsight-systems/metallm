@@ -27,6 +27,7 @@
 #include <type_traits>
 
 #include "metallm/inference/session.hpp"
+#include "metallm/metal/runtime.hpp"
 #include "metallm/models/adapter.hpp"
 #include "metallm/runtime/execution_plan.hpp"
 #include "metallm/runtime/planner.hpp"
@@ -2235,6 +2236,69 @@ TEST_F(PreparationGpuTest,
   prepared.reset();
   EXPECT_EQ(dual_ledger.unified_reserved(), 0U);
   EXPECT_EQ(dual_ledger.metal_working_set_reserved(), 0U);
+}
+
+// Contract: On a live Metal host, query_default_device() distinguishes macOS
+// version, Metal 4 API support, Apple9+ GPU family, and compute limits;
+// unsupported hosts stop at capability rejection, while supported hosts verify
+// executor input validation and missing-asset rejection.
+TEST_F(PreparationGpuTest,
+       LiveMetal4CapabilitiesProductionHonestyAndExecutorValidation) {
+  auto live_dev = query_default_device();
+  ASSERT_TRUE(live_dev) << live_dev.error().detail;
+
+  int max_apple = 0;
+  for (const int fam : live_dev->apple_families) {
+    max_apple = std::max(max_apple, fam);
+  }
+  const bool host_meets_metal4_contract =
+      live_dev->os_major_version >= 26U && live_dev->supports_metal4 &&
+      max_apple >= 9 && live_dev->max_threadgroup_memory_length >= 256U &&
+      live_dev->max_threads_per_threadgroup_x >= 64U;
+
+  const auto support = metal::check_metal4_device_support(*live_dev);
+  if (!host_meets_metal4_contract) {
+    ASSERT_FALSE(support);
+    EXPECT_EQ(support.error().code, ErrorCode::kUnsupported);
+    return;
+  }
+  ASSERT_TRUE(support) << support.error().detail;
+
+  // Executor factory validates inputs and refuses PreparedModel without bound
+  // Metal 4 program assets.
+  {
+    const auto bad_null = metal::create_metal_batch_executor(nullptr);
+    ASSERT_FALSE(bad_null);
+    EXPECT_EQ(bad_null.error().code, ErrorCode::kInvalidArgument);
+  }
+
+  testing::TestOnlyExecution test_impl;
+  ExecutionRegistry test_reg;
+  test_reg.add(std::shared_ptr<const ExecutionImplementation>(
+      &test_impl, [](const ExecutionImplementation*) {}));
+  const Assessment test_a =
+      assess(*model_, *live_dev, test_reg,
+             WorkloadSettings{.cache_budget_bytes = 64 << 20,
+                              .worker_limit = 1,
+                              .max_context_tokens = 64,
+                              .max_batch_tokens = 16},
+             ledger_);
+  ASSERT_EQ(test_a.status, Assessment::Status::kEligible);
+  if (!test_a.plan.has_value()) {
+    GTEST_FAIL() << "eligible assessment without a plan";
+  }
+  const LoadPlan& test_plan = *test_a.plan;
+  auto res = ledger_.reserve(test_plan);
+  ASSERT_TRUE(res) << res.error().detail;
+  auto prepared = prepare(*model_, test_plan, std::move(*res), test_impl,
+                          store_, std::stop_token{});
+  ASSERT_TRUE(prepared) << prepared.error().detail;
+
+  {
+    const auto no_program = metal::create_metal_batch_executor(*prepared);
+    ASSERT_FALSE(no_program);
+    EXPECT_EQ(no_program.error().code, ErrorCode::kNotFound);
+  }
 }
 
 }  // namespace

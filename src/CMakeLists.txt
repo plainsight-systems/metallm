@@ -1,5 +1,7 @@
+include("${PROJECT_SOURCE_DIR}/cmake/Metal.cmake")
+
 # Each area lists its own sources with target_sources(metallm PRIVATE ...).
-target_sources(metallm PRIVATE metal/metal_cpp.cpp)
+add_subdirectory(metal)
 add_subdirectory(core)
 add_subdirectory(models/store)
 add_subdirectory(models/formats)

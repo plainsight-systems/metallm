@@ -35,6 +35,17 @@ struct DeviceCapabilities {
   // OS build identifier (e.g. macOS kern.osversion) used for backend and
   // compiled-asset compatibility scoping.
   std::string os_build;
+  // Host OS major version (e.g. 26 on macOS 26.x; 0 when unspecified in
+  // synthetic tests).
+  std::uint32_t os_major_version = 0;
+  // True when running on macOS 26+ and the Metal device reports
+  // MTL::GPUFamilyMetal4.
+  bool supports_metal4 = false;
+  // Device compute threadgroup limits reported by MTL::Device.
+  std::uint64_t max_threadgroup_memory_length = 0;
+  std::uint32_t max_threads_per_threadgroup_x = 0;
+  std::uint32_t max_threads_per_threadgroup_y = 0;
+  std::uint32_t max_threads_per_threadgroup_z = 0;
   friend bool operator==(const DeviceCapabilities&,
                          const DeviceCapabilities&) = default;
 };
@@ -329,6 +340,26 @@ struct ExecutionRequirements {
   std::string missing_cost_reason;
 };
 
+struct ScratchLayoutPlan;
+
+// Shape- and concurrency-dependent steady and transient costs beyond
+// model-only `ExecutionRequirements`. Returned by
+// `ExecutionImplementation::shape_costs()` once the real `ShapeEnvelope` is
+// known.
+struct ExecutionShapeCosts {
+  // Additional steady host bytes (command slot state, pipeline metadata,
+  // diagnostic capture capacity in diagnostic builds).
+  std::uint64_t host_overhead_bytes = 0;
+  // Additional steady Metal working set bytes beyond `ScratchLayoutPlan`
+  // arenas (command allocator backing, compiled pipeline GPU storage).
+  // Counted in both unified steady bytes and combined live Metal working set.
+  std::uint64_t metal_overhead_bytes = 0;
+  // Additional transient preparation peak bytes during pipeline compilation.
+  std::uint64_t transient_preparation_bytes = 0;
+  friend bool operator==(const ExecutionShapeCosts&,
+                         const ExecutionShapeCosts&) = default;
+};
+
 // Opaque RAII handle representing one backend-bound prepared program asset
 // (e.g., compiled Metal pipeline library or Core ML program handle) retained
 // by a `PreparedModel` for its full lifetime (and kept alive by `ActiveUse`).
@@ -369,6 +400,20 @@ class ExecutionImplementation {
       const models::ResolvedModel& model, const ShapeEnvelope& shape,
       ExecutionTarget prefill_target) const;
 
+  // Device-aware scratch schedule overload invoked by the planner so backends
+  // select once against actual hardware capabilities rather than fabricating
+  // device limits. Defaults to forwarding to the 3-argument overload.
+  virtual Result<ScratchScheduleSpec> scratch_schedule(
+      const models::ResolvedModel& model, const DeviceCapabilities& device,
+      const ShapeEnvelope& shape, ExecutionTarget prefill_target) const;
+
+  // Shape- and concurrency-dependent steady host, steady Metal, and transient
+  // preparation costs computed once the real `ShapeEnvelope` is resolved.
+  // Defaults to zero additional cost beyond `requirements()`.
+  virtual Result<ExecutionShapeCosts> shape_costs(
+      const models::ResolvedModel& model, const DeviceCapabilities& device,
+      const ShapeEnvelope& shape, ExecutionTarget prefill_target) const;
+
   // Optional full-phase ANE prefill capability for this model, device and
   // envelope. Returns std::nullopt when ANE prefill is not supported.
   virtual std::optional<AnePrefillCapability> ane_prefill_capability(
@@ -384,6 +429,24 @@ class ExecutionImplementation {
       const ShapeEnvelope& shape, ExecutionTarget prefill_target,
       const std::filesystem::path& derived_root,
       const std::stop_token& stop) const;
+
+  // Layout-aware program preparation overload receiving the final
+  // `ScratchLayoutPlan` so physical range hazards are derived from the exact
+  // placements bound at load. Defaults to forwarding to the 6-argument hook.
+  virtual Result<std::vector<std::string>> prepare_program_assets(
+      const models::ResolvedModel& model, const DeviceCapabilities& device,
+      const ShapeEnvelope& shape, const ScratchLayoutPlan& scratch_layout,
+      ExecutionTarget prefill_target, const std::filesystem::path& derived_root,
+      const std::stop_token& stop) const;
+
+  // Verifies that persisted program assets under `derived_root` exist and are
+  // compatible with the selected program and target hardware without mutating
+  // disk or recompiling shaders. Defaults to true (existence-only check).
+  virtual Result<bool> verify_program_assets(
+      const models::ResolvedModel& model, const DeviceCapabilities& device,
+      const ShapeEnvelope& shape, const ScratchLayoutPlan& scratch_layout,
+      ExecutionTarget prefill_target, const std::filesystem::path& derived_root,
+      std::span<const std::string> asset_keys) const;
 
   // Binds one persisted program asset referenced by
   // `ExecutionPlan::program_assets()` during `prepare()`. The default

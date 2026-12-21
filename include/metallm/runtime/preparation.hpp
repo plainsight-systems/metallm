@@ -25,6 +25,10 @@ class InferenceEngine;
 
 namespace metallm::runtime {
 
+namespace preparation_internal {
+struct PreparedModelAccess;
+}  // namespace preparation_internal
+
 // Where one bound weight (or one of its resident auxiliaries) lives after
 // preparation. `buffer` indexes the prepared model's device buffers; the range
 // is within that buffer.
@@ -126,6 +130,7 @@ class PreparedModel : public std::enable_shared_from_this<PreparedModel> {
 
  private:
   friend class metallm::inference::InferenceEngine;
+  friend struct preparation_internal::PreparedModelAccess;
   bool try_bind_engine() const noexcept;
   void unbind_engine() const noexcept;
   bool try_charge_overlapping_host_bytes(std::uint64_t bytes) const noexcept;

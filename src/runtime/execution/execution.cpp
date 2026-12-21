@@ -60,6 +60,26 @@ std::string query_os_build() {
   return {};
 }
 
+std::uint32_t query_os_major_version() {
+  std::array<char, 64> buffer{};
+  std::size_t length = buffer.size();
+  if (::sysctlbyname("kern.osproductversion", buffer.data(), &length, nullptr,
+                     0) != 0 ||
+      length == 0) {
+    return 0;
+  }
+  std::uint32_t major = 0;
+  for (std::size_t i = 0; i < length; ++i) {
+    const char ch = buffer[i];
+    if (ch >= '0' && ch <= '9') {
+      major = major * 10U + static_cast<std::uint32_t>(ch - '0');
+    } else {
+      break;
+    }
+  }
+  return major;
+}
+
 }  // namespace
 
 Result<DeviceCapabilities> query_default_device() {
@@ -87,6 +107,20 @@ Result<DeviceCapabilities> query_default_device() {
   capabilities.page_size = page > 0 ? static_cast<std::uint64_t>(page) : 0;
   capabilities.unified_memory_bytes = query_unified_memory_bytes();
   capabilities.os_build = query_os_build();
+  capabilities.os_major_version = query_os_major_version();
+  if (capabilities.os_major_version >= 26U) {
+    capabilities.supports_metal4 =
+        device.object->supportsFamily(MTL::GPUFamilyMetal4);
+  }
+  capabilities.max_threadgroup_memory_length =
+      device.object->maxThreadgroupMemoryLength();
+  const MTL::Size max_tg = device.object->maxThreadsPerThreadgroup();
+  capabilities.max_threads_per_threadgroup_x =
+      static_cast<std::uint32_t>(max_tg.width);
+  capabilities.max_threads_per_threadgroup_y =
+      static_cast<std::uint32_t>(max_tg.height);
+  capabilities.max_threads_per_threadgroup_z =
+      static_cast<std::uint32_t>(max_tg.depth);
   return capabilities;
 }
 
@@ -176,6 +210,19 @@ Result<ScratchScheduleSpec> ExecutionImplementation::scratch_schedule(
   return schedule;
 }
 
+Result<ScratchScheduleSpec> ExecutionImplementation::scratch_schedule(
+    const models::ResolvedModel& model, const DeviceCapabilities& /*device*/,
+    const ShapeEnvelope& shape, ExecutionTarget prefill_target) const {
+  return scratch_schedule(model, shape, prefill_target);
+}
+
+Result<ExecutionShapeCosts> ExecutionImplementation::shape_costs(
+    const models::ResolvedModel& /*model*/,
+    const DeviceCapabilities& /*device*/, const ShapeEnvelope& /*shape*/,
+    ExecutionTarget /*prefill_target*/) const {
+  return ExecutionShapeCosts{};
+}
+
 std::optional<AnePrefillCapability>
 ExecutionImplementation::ane_prefill_capability(
     const models::ResolvedModel& /*model*/,
@@ -192,6 +239,26 @@ ExecutionImplementation::prepare_program_assets(
     const std::filesystem::path& /*derived_root*/,
     const std::stop_token& /*stop*/) const {
   return std::vector<std::string>{};
+}
+
+Result<std::vector<std::string>>
+ExecutionImplementation::prepare_program_assets(
+    const models::ResolvedModel& model, const DeviceCapabilities& device,
+    const ShapeEnvelope& shape, const ScratchLayoutPlan& /*scratch_layout*/,
+    ExecutionTarget prefill_target, const std::filesystem::path& derived_root,
+    const std::stop_token& stop) const {
+  return prepare_program_assets(model, device, shape, prefill_target,
+                                derived_root, stop);
+}
+
+Result<bool> ExecutionImplementation::verify_program_assets(
+    const models::ResolvedModel& /*model*/,
+    const DeviceCapabilities& /*device*/, const ShapeEnvelope& /*shape*/,
+    const ScratchLayoutPlan& /*scratch_layout*/,
+    ExecutionTarget /*prefill_target*/,
+    const std::filesystem::path& /*derived_root*/,
+    std::span<const std::string> /*asset_keys*/) const {
+  return true;
 }
 
 namespace {

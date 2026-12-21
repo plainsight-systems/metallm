@@ -153,6 +153,17 @@ std::string serialize_profile(const InstallationProfile& profile) {
       {"unified_memory_bytes",
        JsonValue::make_unsigned(profile.device.unified_memory_bytes)},
       {"os_build", JsonValue::make_string(profile.device.os_build)},
+      {"os_major_version",
+       JsonValue::make_unsigned(profile.device.os_major_version)},
+      {"supports_metal4", JsonValue::make_bool(profile.device.supports_metal4)},
+      {"max_threadgroup_memory_length",
+       JsonValue::make_unsigned(profile.device.max_threadgroup_memory_length)},
+      {"max_threads_per_threadgroup_x",
+       JsonValue::make_unsigned(profile.device.max_threads_per_threadgroup_x)},
+      {"max_threads_per_threadgroup_y",
+       JsonValue::make_unsigned(profile.device.max_threads_per_threadgroup_y)},
+      {"max_threads_per_threadgroup_z",
+       JsonValue::make_unsigned(profile.device.max_threads_per_threadgroup_z)},
   }));
 }
 
@@ -196,6 +207,43 @@ Result<InstallationProfile> parse_profile(std::string_view text,
   profile.device.page_size = *page;
   profile.device.unified_memory_bytes = *ram;
   profile.device.os_build = std::move(*os_build);
+  if (const JsonValue* v = parsed->find("os_major_version"); v != nullptr) {
+    if (const auto u = v->as_uint64(); u.has_value()) {
+      profile.device.os_major_version = static_cast<std::uint32_t>(*u);
+    }
+  }
+  if (const JsonValue* v = parsed->find("supports_metal4"); v != nullptr) {
+    if (const auto b = v->as_bool(); b.has_value()) {
+      profile.device.supports_metal4 = *b;
+    }
+  }
+  if (const JsonValue* v = parsed->find("max_threadgroup_memory_length");
+      v != nullptr) {
+    if (const auto u = v->as_uint64(); u.has_value()) {
+      profile.device.max_threadgroup_memory_length = *u;
+    }
+  }
+  if (const JsonValue* v = parsed->find("max_threads_per_threadgroup_x");
+      v != nullptr) {
+    if (const auto u = v->as_uint64(); u.has_value()) {
+      profile.device.max_threads_per_threadgroup_x =
+          static_cast<std::uint32_t>(*u);
+    }
+  }
+  if (const JsonValue* v = parsed->find("max_threads_per_threadgroup_y");
+      v != nullptr) {
+    if (const auto u = v->as_uint64(); u.has_value()) {
+      profile.device.max_threads_per_threadgroup_y =
+          static_cast<std::uint32_t>(*u);
+    }
+  }
+  if (const JsonValue* v = parsed->find("max_threads_per_threadgroup_z");
+      v != nullptr) {
+    if (const auto u = v->as_uint64(); u.has_value()) {
+      profile.device.max_threads_per_threadgroup_z =
+          static_cast<std::uint32_t>(*u);
+    }
+  }
   if (const JsonValue* fams = parsed->find("apple_families");
       fams != nullptr && fams->is_array()) {
     for (const JsonValue& item : fams->items) {
@@ -2331,7 +2379,27 @@ Result<ConfigurationOutcome> configure_model(
           existing_plan && existing_plan->plan_id() == plan.plan_id()) {
         const DependencyStatus deps =
             verify_plan_dependencies(store, *existing_plan);
-        if (deps.graph_ok && deps.transforms_ok && deps.programs_ok) {
+        bool programs_compatible = deps.programs_ok;
+        if (deps.graph_ok && deps.transforms_ok && programs_compatible) {
+          const ShapeEnvelope existing_shape{
+              .max_sequences = existing_plan->effective_max_sequences(),
+              .max_batch_tokens = existing_plan->settings().max_batch_tokens,
+              .max_context_tokens =
+                  existing_plan->settings().max_context_tokens,
+          };
+          for (const ExecutionTarget target :
+               required_program_targets(*existing_plan)) {
+            auto ok = candidate.implementation->verify_program_assets(
+                model, device, existing_shape, existing_plan->scratch_layout(),
+                target, store.state()->derived,
+                existing_plan->program_assets());
+            if (!ok || !*ok) {
+              programs_compatible = false;
+              break;
+            }
+          }
+        }
+        if (deps.graph_ok && deps.transforms_ok && programs_compatible) {
           // Apply the caller's requested policy metadata (stored in the
           // active pointer) while reusing the identical immutable plan_id.
           plan = planning_internal::ExecutionPlanAccess::with_policy(
@@ -2385,7 +2453,8 @@ Result<ConfigurationOutcome> configure_model(
                     "configuration was cancelled");
       }
       auto prog_keys = candidate.implementation->prepare_program_assets(
-          model, device, shape, target, store.state()->derived, stop);
+          model, device, shape, plan.scratch_layout(), target,
+          store.state()->derived, stop);
       if (!prog_keys) {
         return std::unexpected(internal::restage(prog_keys.error(), kStage));
       }
@@ -2522,7 +2591,28 @@ Result<ExecutionPlan> load_active_configuration(
       find_matching_implementation(registry, plan, device);
   const bool backend_ok = matching_impl != nullptr;
   const bool device_ok = plan_matches_device(plan, device);
-  const DependencyStatus deps = verify_plan_dependencies(store, plan);
+  DependencyStatus deps = verify_plan_dependencies(store, plan);
+  if (backend_ok && device_ok && deps.programs_ok) {
+    const ShapeEnvelope shape{
+        .max_sequences = plan.effective_max_sequences(),
+        .max_batch_tokens = plan.settings().max_batch_tokens,
+        .max_context_tokens = plan.settings().max_context_tokens,
+    };
+    for (const ExecutionTarget target : required_program_targets(plan)) {
+      auto ok = matching_impl->verify_program_assets(
+          model, device, shape, plan.scratch_layout(), target,
+          store.state()->derived, plan.program_assets());
+      if (!ok || !*ok) {
+        deps.programs_ok = false;
+        if (deps.detail.empty()) {
+          deps.detail = ok ? "persisted program asset is incompatible with "
+                             "current configuration or hardware"
+                           : ok.error().detail.str();
+        }
+        break;
+      }
+    }
+  }
 
   if (backend_ok && device_ok && deps.graph_ok && deps.transforms_ok &&
       deps.programs_ok) {
@@ -2591,7 +2681,8 @@ Result<ExecutionPlan> load_active_configuration(
     };
     for (const ExecutionTarget target : required_program_targets(plan)) {
       auto rebuilt_progs = matching_impl->prepare_program_assets(
-          model, device, shape, target, store.state()->derived, stop);
+          model, device, shape, plan.scratch_layout(), target,
+          store.state()->derived, stop);
       if (!rebuilt_progs) {
         return std::unexpected(
             internal::restage(rebuilt_progs.error(), kStage));
@@ -2601,6 +2692,15 @@ Result<ExecutionPlan> load_active_configuration(
       if (!program_asset_exists(store, p)) {
         return fail(kStage, ErrorCode::kIntegrity,
                     "local rebuild failed to restore missing program asset", p);
+      }
+    }
+    for (const ExecutionTarget target : required_program_targets(plan)) {
+      auto ok = matching_impl->verify_program_assets(
+          model, device, shape, plan.scratch_layout(), target,
+          store.state()->derived, plan.program_assets());
+      if (!ok || !*ok) {
+        return fail(kStage, ErrorCode::kIntegrity,
+                    "local rebuild produced an incompatible program asset");
       }
     }
   }

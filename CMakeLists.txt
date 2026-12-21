@@ -37,6 +37,12 @@ add_subdirectory(src)
 
 if(METALLM_DIAGNOSTICS)
     add_subdirectory(tools/alloc_diag)
+    add_subdirectory(tools/metal_segment_diag)
+endif()
+
+option(METALLM_BENCHMARKS "Build local uninstrumented benchmark executables" ON)
+if(METALLM_BENCHMARKS AND NOT METALLM_DIAGNOSTICS AND NOT METALLM_SANITIZERS)
+    add_subdirectory(benchmarks/kernels)
 endif()
 
 option(METALLM_APPS "Build the command-line application" ON)

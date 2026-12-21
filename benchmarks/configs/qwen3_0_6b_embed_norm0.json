@@ -1,0 +1,14 @@
+{
+  "name": "qwen3_0_6b_embed_norm0",
+  "model_family": "qwen3",
+  "segment": "embedding_and_layer0_input_rmsnorm",
+  "seed": 20261220,
+  "token_counts": [1, 5, 17, 64, 128],
+  "sequences_per_size": 16,
+  "warmup_submissions": 50,
+  "blocks": 5,
+  "submissions_per_block": 200,
+  "alternate_variant_order_by_block": true,
+  "max_in_flight": 1,
+  "command_slots": 2
+}

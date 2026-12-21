@@ -22,6 +22,7 @@
 #include <type_traits>
 
 #include "metallm/inference/session.hpp"
+#include "metallm/metal/runtime.hpp"
 #include "metallm/models/adapter.hpp"
 #include "metallm/models/catalog.hpp"
 #include "metallm/runtime/execution_plan.hpp"
@@ -3612,6 +3613,110 @@ TEST_F(PlannerTest,
   EXPECT_TRUE(saw_qsa_step);
   EXPECT_TRUE(saw_ple_step);
   EXPECT_EQ(q4_reloaded->state_owner_ranges().size(), q4->state.size());
+}
+
+// Contract: Metal 4 runtime capability gating enforces macOS 26+, Metal 4
+// support, Apple9+ GPU family, and valid compute threadgroup limits, and
+// InstallationProfile persists those device capability fields faithfully.
+TEST_F(PlannerTest, Metal4DeviceCapabilityGatingAndProfilePersistence) {
+  DeviceCapabilities valid = device_;
+  valid.os_major_version = 26;
+  valid.supports_metal4 = true;
+  valid.apple_families = {7, 8, 9};
+  valid.max_threadgroup_memory_length = 32768;
+  valid.max_threads_per_threadgroup_x = 1024;
+  valid.max_threads_per_threadgroup_y = 1024;
+  valid.max_threads_per_threadgroup_z = 1024;
+
+  EXPECT_TRUE(metal::check_metal4_device_support(valid));
+
+  struct RejectCase {
+    const char* name;
+    void (*mutate)(DeviceCapabilities&);
+  };
+  const RejectCase cases[] = {
+      {"os_below_26", [](DeviceCapabilities& d) { d.os_major_version = 15; }},
+      {"no_metal4", [](DeviceCapabilities& d) { d.supports_metal4 = false; }},
+      {"pre_apple9", [](DeviceCapabilities& d) { d.apple_families = {7, 8}; }},
+      {"small_threadgroup_x",
+       [](DeviceCapabilities& d) { d.max_threads_per_threadgroup_x = 32; }},
+      {"small_threadgroup_memory",
+       [](DeviceCapabilities& d) { d.max_threadgroup_memory_length = 128; }},
+  };
+  for (const RejectCase& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    DeviceCapabilities bad = valid;
+    tc.mutate(bad);
+    const auto r = metal::check_metal4_device_support(bad);
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error().code, ErrorCode::kUnsupported);
+  }
+
+  // InstallationProfile persists and restores Metal 4 capability fields.
+  const InstallationProfile expected_profile{.device = valid, .abi_version = 1};
+  ASSERT_TRUE(record_installation_profile(store_, expected_profile));
+  auto loaded = load_installation_profile(store_);
+  ASSERT_TRUE(loaded);
+  if (!loaded->has_value()) {
+    GTEST_FAIL() << "installation profile not found";
+  }
+  const InstallationProfile& got = loaded->value();
+  EXPECT_EQ(got, expected_profile);
+}
+
+// Contract: Production Metal 4 execution rejects a compatible BF16 Qwen3 model
+// because later operations (such as layer 0 attention) are uncovered, and
+// withholds any runnable LoadPlan or published active configuration.
+TEST_F(PlannerTest, Metal4ProductionExecutionWithholdsIncompletePlan) {
+  DeviceCapabilities m4_dev = device_;
+  m4_dev.os_major_version = 26;
+  m4_dev.supports_metal4 = true;
+  m4_dev.apple_families = {9};
+  m4_dev.max_threadgroup_memory_length = 32768;
+  m4_dev.max_threads_per_threadgroup_x = 1024;
+  m4_dev.max_threads_per_threadgroup_y = 1024;
+  m4_dev.max_threads_per_threadgroup_z = 1024;
+
+  testing::Qwen3Shape bf16_shape = shape_;
+  bf16_shape.dtype = "BF16";
+  const auto files = testing::qwen3_safetensors(bf16_shape);
+  const models::ArtifactId bf16_id =
+      testing::publish_files(store_, files).manifest().id;
+  auto indexed = models::describe(store_, bf16_id, models::ParseLimits{});
+  ASSERT_TRUE(indexed && indexed->inspection);
+  auto bf16_model =
+      models::AdapterRegistry::default_adapters().resolve(*indexed->inspection);
+  ASSERT_TRUE(bf16_model) << bf16_model.error().detail;
+
+  const auto metal_impl = metal::make_metal_execution();
+  ASSERT_NE(metal_impl, nullptr);
+
+  const auto req = metal_impl->requirements(*bf16_model, m4_dev);
+  ASSERT_FALSE(req);
+  EXPECT_EQ(req.error().code, ErrorCode::kUnsupported);
+  EXPECT_NE(req.error().detail.find("attention"), std::string::npos)
+      << "expected refusal due to uncovered attention op, got: "
+      << req.error().detail;
+
+  ReservationLedger ledger(8 * kGiB, 8 * kGiB);
+  ExecutionRegistry metal_reg;
+  metal_reg.add(metal_impl);
+  const Assessment a =
+      assess(*bf16_model, m4_dev, metal_reg, settings(kGiB, 1, 64), ledger);
+  EXPECT_EQ(a.status, Assessment::Status::kIneligible);
+  EXPECT_FALSE(a.plan.has_value());
+  ASSERT_FALSE(a.reasons.empty());
+  EXPECT_EQ(a.reasons.front().code, ErrorCode::kUnsupported);
+
+  // Configuration refuses to publish an incomplete production plan.
+  const auto cfg = configure_model(store_, *bf16_model, m4_dev, metal_reg,
+                                   settings(kGiB, 1, 64), std::stop_token{});
+  EXPECT_FALSE(cfg);
+  const auto readiness = inspect_configuration_readiness(
+      store_, bf16_model->artifact.manifest.id, bf16_model->selection, m4_dev,
+      &metal_reg);
+  ASSERT_TRUE(readiness);
+  EXPECT_EQ(readiness->status, ConfigurationReadiness::Status::kMissing);
 }
 
 }  // namespace

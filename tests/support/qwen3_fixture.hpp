@@ -30,6 +30,7 @@ struct Qwen3Shape {
   std::uint32_t context = 64;
   bool tied = false;
   bool include_tokenizer = true;
+  std::string dtype = "F32";  // Safetensors element dtype ("F32" or "BF16").
   // Mutations for rejection tests.
   std::set<std::string> omit;  // Tensor names to leave out.
   std::string extra_tensor;    // Added when non-empty.
@@ -204,19 +205,35 @@ inline std::vector<InMemoryFile> qwen3_safetensors(const Qwen3Shape& s) {
   std::string header = "{";
   Bytes data;
   bool first = true;
+  const bool bf16 = (s.dtype == "BF16");
+  const std::string& dtype = bf16 ? s.dtype : std::string("F32");
   for (const auto& t : qwen3_tensors(s, false)) {
     const std::uint64_t begin = data.size();
     for (std::uint64_t i = 0; i < element_count(t.shape); ++i) {
-      data.put(static_cast<float>(i % 5));
+      if (bf16) {
+        data.put(std::uint16_t{0x3F80});  // 1.0 in BF16.
+      } else {
+        data.put(static_cast<float>(i % 5));
+      }
     }
     std::string shape;
     for (std::size_t i = 0; i < t.shape.size(); ++i) {
       shape += (i == 0 ? "" : ",") + std::to_string(t.shape[i]);
     }
-    header += (first ? "" : ",") + std::string("\"") + t.name +
-              "\":{\"dtype\":\"F32\",\"shape\":[" + shape +
-              "],\"data_offsets\":[" + std::to_string(begin) + "," +
-              std::to_string(data.size()) + "]}";
+    if (!first) {
+      header += ',';
+    }
+    header += '"';
+    header += t.name;
+    header += "\":{\"dtype\":\"";
+    header += dtype;
+    header += "\",\"shape\":[";
+    header += shape;
+    header += "],\"data_offsets\":[";
+    header += std::to_string(begin);
+    header += ',';
+    header += std::to_string(data.size());
+    header += "]}";
     first = false;
   }
   header += "}";

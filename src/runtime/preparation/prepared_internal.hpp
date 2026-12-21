@@ -56,6 +56,17 @@ struct PreparedModel::State {
   }
 };
 
+namespace preparation_internal {
+
+struct PreparedModelAccess {
+  static const PreparedModel::State& state(
+      const PreparedModel& model) noexcept {
+    return *model.state_;
+  }
+};
+
+}  // namespace preparation_internal
+
 }  // namespace metallm::runtime
 
 #endif  // METALLM_SRC_RUNTIME_PREPARATION_PREPARED_INTERNAL_HPP_
