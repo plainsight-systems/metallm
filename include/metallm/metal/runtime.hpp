@@ -100,7 +100,7 @@ struct MetalExecutorOptions {
 #endif
 };
 
-// Verifies the Metal 4 inference baseline: macOS 26+, Metal 4 support, Apple9
+// Verifies the Metal 4 inference baseline: macOS 26.1+, Metal 4 support, Apple9
 // (M3/M4) or newer GPU family, and valid compute threadgroup limits.
 // Returns `ErrorCode::kUnsupported` with a specific reason when unsatisfied.
 Result<void> check_metal4_device_support(

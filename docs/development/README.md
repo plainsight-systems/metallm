@@ -2,7 +2,8 @@
 
 ## Requirements
 
-Use an Apple silicon Mac, Xcode 26 or newer with its macOS SDK and Metal compiler,
+Use an Apple silicon Mac running macOS 26.1 or later, Xcode with the
+macOS 26.1 or newer SDK and Metal compiler,
 Homebrew, CMake >= 3.25, Ninja, LLVM 22 tooling, and Python >= 3.11. The build uses
 Apple Clang/libc++ for normal builds and Homebrew LLVM 22 for sanitizer builds
 and analysis/editor tools.
@@ -83,7 +84,7 @@ keep validation out of performance measurements.
 
 Normal presets select /usr/bin/clang++ explicitly so a Homebrew clang++ earlier on PATH
 does not silently replace Apple Clang. Shared defaults are arm64, C++23, macOS
-15.0 deployment target, and Metal language 3.0. Use ignored CMakeUserPresets.json
+26.1 deployment target, and Metal language 4.0. Use ignored CMakeUserPresets.json
 for local variants.
 
 clangd uses build/debug/compile_commands.json through .clangd. Use the LLVM

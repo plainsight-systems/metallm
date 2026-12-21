@@ -30,6 +30,18 @@ std::string sha256_str(std::string_view material) {
       std::as_bytes(std::span<const char>(material.data(), material.size()))));
 }
 
+void append_target(std::string& material,
+                   const runtime::DeviceCapabilities& device) {
+  material += "|os=";
+  material += device.os_build;
+  material += "|os_version=";
+  material += std::to_string(device.os_major_version);
+  material += ".";
+  material += std::to_string(device.os_minor_version);
+  material += "|dev=";
+  material += std::to_string(device.registry_id);
+}
+
 std::string compute_pipeline_key(const PipelineSpec& spec,
                                  std::string_view shader_sha256,
                                  const runtime::DeviceCapabilities& device) {
@@ -47,12 +59,7 @@ std::string compute_pipeline_key(const PipelineSpec& spec,
   material += std::to_string(spec.threads_per_group);
   material += "|mow=";
   material += spec.multiple_of_execution_width ? "1" : "0";
-  material += "|os=";
-  material += device.os_build;
-  material += "|os_major=";
-  material += std::to_string(device.os_major_version);
-  material += "|dev=";
-  material += std::to_string(device.registry_id);
+  append_target(material, device);
   return sha256_str(material);
 }
 
@@ -78,12 +85,7 @@ std::string compute_archive_key(const MetalDispatchProgram& program,
   material += program.shader_library_sha256;
   material += "|abi=";
   material += std::to_string(program.binding_abi_version);
-  material += "|os=";
-  material += device.os_build;
-  material += "|os_major=";
-  material += std::to_string(device.os_major_version);
-  material += "|dev=";
-  material += std::to_string(device.registry_id);
+  append_target(material, device);
   for (const std::string& pk : sorted_keys) {
     material += "|P:";
     material += pk;
@@ -112,12 +114,7 @@ std::string compute_program_key(const MetalDispatchProgram& program,
   material += kernel_selection_mode_name(program.resolved_mode);
   material += "|seg=";
   material += std::to_string(static_cast<std::uint32_t>(program.segment_mode));
-  material += "|os=";
-  material += device.os_build;
-  material += "|os_major=";
-  material += std::to_string(device.os_major_version);
-  material += "|dev=";
-  material += std::to_string(device.registry_id);
+  append_target(material, device);
   material += "|H=";
   material += std::to_string(program.hidden_size);
   material += "|V=";

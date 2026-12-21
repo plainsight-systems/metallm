@@ -6,7 +6,7 @@ Metal phases into GPU dispatch programs for the installed Mac. Loading binds
 those programs to live pipelines and buffers. Each batch runs a prepared
 variant with the current tokens, positions and state ranges.
 
-The inference baseline is macOS 26 or later, Metal 4 and the Apple9 GPU
+The inference baseline is macOS 26.1 or later, Metal 4 and the Apple9 GPU
 features shared by M3 and M4. Configuration checks OS availability,
 `supportsFamily` for Metal4 and Apple9, then each kernel's device and
 pipeline limits. [Apple's feature tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf#page=2)
@@ -19,7 +19,7 @@ distinguish the Metal API version from the GPU hardware family.
 | `LogicalGraph` and `PhaseSchedule` | [Execution planner](execution-planning.md) | Define model operations, dependencies, state owners, accelerator placement and phase boundaries. Reference the prepared programs by asset key. |
 | `KernelRegistry` | Metal backend | Describe each shader entry point, the computation it implements, supported shapes, types and layouts, function constants, binding requirements and resource limits. |
 | `ExecutionImplementation` | Metal backend | Select implementations, declare weight transforms and scratch lifetimes, prepare program assets and bind them at load. |
-| `DispatchProgram` | Metal backend | Store one variant's shape constraints, ordered dispatches, source operation IDs, pipeline keys, binding slots, grid dimensions or sizing rules, and synchronization. |
+| `MetalDispatchProgram` | Metal backend | Store one variant's shape constraints, ordered dispatches, source operation IDs, pipeline keys, binding slots, grid dimensions or sizing rules, and synchronization. |
 | `PreparedModel` | Resource runtime | Own the bound `PreparedProgramAsset` objects, weight mappings, buffers and reservation. Keep them live through every `ActiveUse`. |
 | `MetalBatchExecutor` implementing `BatchExecutor` | Engine | Advertise `BatchCapabilities`, encode a `BatchSubmission` and publish the outcome through `BatchCompletion`. |
 
@@ -53,6 +53,11 @@ flowchart TD
 
 ### Selection and fusion
 
+[Metal linear algebra](metal-linear-algebra.md) maps each projection to
+vector and TensorOps variants, sharing a prepared weight representation.
+The macOS 26.1 deployment target supports [BF16 TensorOps](https://developer.apple.com/videos/play/tech-talks/111432/).
+The backend selects tiles and fusion boundaries for the installed GPU.
+
 One logical attention operation can expand into projections, rotary
 encoding, cache updates and attention dispatches. Conversely, a single
 dispatch can satisfy several computations. Each dispatch records the
@@ -78,8 +83,8 @@ flowchart LR
 
 With a single consumer, the fused kernel can keep the activation in a
 register and eliminate the temporary's write, read and scratch allocation.
-Submitting both standalone dispatches in one command buffer still requires
-that intermediate result.
+Fusing both projections with SwiGLU also eliminates the gate and up
+output buffers. The down projection consumes the resulting product.
 
 The planner applies three rules when choosing a kernel.
 

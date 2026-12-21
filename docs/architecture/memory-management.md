@@ -15,7 +15,7 @@ loaded model's pools. All workers share the prepared weights.
 ```mermaid
 flowchart TD
     inputs["Download, import or reconfigure<br/>Installed Mac and workload limits"] --> state["Size each sequence and derive the worker limit"]
-    state --> schedule["Apply ANE prefill policy to eligible schedules<br/>and determine permitted overlap"]
+    state --> schedule["Select prefill routes and size permitted<br/>ANE prefill plus Metal decode overlap"]
     schedule --> layout["Assign storage, views and aligned offsets"]
     layout --> plan["Persist pool sizes, offsets and costs<br/>with the immutable ExecutionPlan"]
     plan -->|Load requested| assess["Assess against current capacity"]
@@ -28,8 +28,8 @@ flowchart TD
 ```
 
 The [execution planner](execution-planning.md#configuration-and-reuse)
-computes a layout for each candidate schedule. It records allocation
-identities, sizes, alignment, access requirements and lifetimes. Each
+computes one layout covering every route in a candidate plan. It records
+allocation identities, sizes, alignment, access requirements and lifetimes. Each
 tensor view names its backing, byte range, encoding, shape and strides.
 The runtime resolves those identities to mappings, buffers and framework
 objects at load. The same plan can bind at different addresses on each load.
@@ -64,11 +64,17 @@ submissions.
 
 The [ANE prefill preview](execution-planning.md#ane-prefill-policy) compares
 steady and load peak bytes against Metal alone at the same workload limits.
-It includes additional weight representations, framework state, scratch,
-transfer slots and any retained Metal fallback. Only the selected plan
-draws a reservation on load. Disabled leaves cached ANE assets on disk and
-reserves no ANE storage. A policy change reports any required reload and
-accounts for the old plan while its users finish.
+Auto retains Metal prefill capacity. When the plan adds ANE, load reserves
+its compiled weights, framework state, scratch and handoff slots alongside
+the Metal resources needed for concurrent decode. Size this reservation
+for the peak live set across permitted schedules, including the supported
+prefix shapes resident together. The planner weighs the cost of additional
+compiled shapes against the work they save on padded positions.
+
+The reservation stays fixed as requests arrive and leave. A Metal-only
+plan incurs no ANE charge, even when compiled assets remain on disk.
+A policy change reports any required reload and accounts for the old
+plan while its users finish.
 
 | `MemoryEstimate` category | Storage and lifetime |
 | --- | --- |
@@ -86,6 +92,12 @@ of page-aligned buffer ranges per file, including gaps spanned by a single
 binding. A conversion that keeps two representations live charges both.
 The backend includes framework-owned storage in the applicable category.
 A missing cost makes that candidate's assessment incomplete.
+
+For [linear projections](metal-linear-algebra.md#weight-layout-and-fusion),
+vector and matrix kernels share one weight allocation. The plan charges
+scratch for the largest live set across eligible row ranges, including
+tile padding and intermediate values needed by separate dispatches.
+Mutually exclusive variants can reuse those bytes.
 
 Metal-only scratch and state default to private buffers. CPU-visible
 submission inputs and selected IDs use shared buffers. The backend splits
@@ -137,6 +149,7 @@ sequenceDiagram
     participant D as Metal or ANE
     S->>C: Pin the resume position and reserve growth
     C-->>S: Retained ranges and private write capacity
+    S->>S: Select a prepared route using active decodes and free slots
     loop Each ready prefill chunk or decode batch
         S->>P: Borrow slots for the prepared variant
         P-->>S: Bound ranges and completion dependencies
@@ -185,19 +198,28 @@ can share 64 MiB. If both are live together they need 80 MiB, plus any
 separate handoff storage. The [overlap policy](execution-planning.md#diagnostics-and-measurement)
 also accounts for the effect of concurrent prefill on active decode latency.
 
-At the [ANE-to-Metal handoff](execution-planning.md#state-handoff), the
-runtime retains the final hidden row through projection and every state
-range through its last reader. For direct reuse, the cache supplies writable
-storage for the output and retains it as sequence state. This keeps idle
-prefixes from occupying submission slots. If the backend returns different
-backing, the runtime uses a budgeted copy path or restarts from a compatible
-checkpoint on Metal. Staging becomes reusable when the import finishes.
+For [concurrent prefill](scheduling-and-execution.md#prefill-placement),
+the scheduler reserves the incoming turn's handoff destination independently
+of the active stream's decode scratch. A direct KV handoff uses shared
+sequence storage with compatible strides and alignment. Each ANE chunk
+reads the valid prefix and writes new rows into disjoint reserved ranges.
+Only valid rows advance the sequence. The cache reserves growth through
+the output allowance so Metal can append the next row without rebuilding
+the prompt cache. Retained prefixes occupy sequence storage after the
+submission slots return to the pool.
+
+At the [ANE-to-Metal handoff](execution-planning.md#state-handoff), only
+the incoming turn waits for its new state and final hidden row.
+The runtime holds the row through projection and each state range through
+its last reader. If the backend returns different backing, the runtime
+uses a budgeted copy path or restarts from a compatible checkpoint on
+Metal. Staging becomes reusable when the import finishes.
 One ANE prediction at a time can still require two output slots if Metal
 reads the previous result while the ANE writes the next one.
 
-On a resumed turn, the plan accounts for any prefix import back to the ANE.
-When Metal retains the matching prefix, a compatible ANE graph can export
-just the changed ranges.
+Auto pins a resumed Metal prefix in place. An Enabled route that imports
+the prefix into ANE budgets the import and any simultaneous representations.
+A compatible graph can export just the changed ranges.
 
 ### Cancellation and unload
 

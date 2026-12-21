@@ -806,6 +806,7 @@ bool write_results_json(const std::filesystem::path& output_path,
   }
   os << "],\n";
   os << "    \"os_major_version\": " << device.os_major_version << ",\n";
+  os << "    \"os_minor_version\": " << device.os_minor_version << ",\n";
   os << "    \"os_build\": \"" << json_escape(device.os_build) << "\",\n";
   os << "    \"kernel_release\": \""
      << json_escape(have_uts ? uts.release : "unknown") << "\",\n";

@@ -19,7 +19,7 @@ endif()
 # Compiles one or more .metal sources into a .metallib.
 # Preserves the 2-argument signature `metallm_add_metal_library(target source)`
 # while supporting additional sources and optional `STD` / `MIN_OS` overrides:
-#   metallm_add_metal_library(target source1 [source2 ...] [STD metal4.0] [MIN_OS 26.0])
+#   metallm_add_metal_library(target source1 [source2 ...] [STD metal4.0] [MIN_OS 26.1])
 function(metallm_add_metal_library target)
     if(NOT METALLM_HAS_METAL_COMPILER)
         message(FATAL_ERROR "metallm_add_metal_library(${target}) requires the Xcode Metal toolchain")
@@ -34,7 +34,7 @@ function(metallm_add_metal_library target)
         message(FATAL_ERROR "metallm_add_metal_library(${target}) requires at least one .metal source")
     endif()
     if(NOT ARG_STD)
-        set(ARG_STD "metal3.0")
+        set(ARG_STD "metal4.0")
     endif()
     if(NOT ARG_MIN_OS)
         set(ARG_MIN_OS "${CMAKE_OSX_DEPLOYMENT_TARGET}")

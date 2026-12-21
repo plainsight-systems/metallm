@@ -4,7 +4,6 @@ metallm_add_embedded_metal_library(
     SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/embedding_rmsnorm.metal"
     STD metal4.0
-    MIN_OS 26.0
 )
 
 target_sources(metallm PRIVATE

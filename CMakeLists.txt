@@ -1,8 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
 
-# Baseline is configurable; validate older OS versions before promising support.
+set(METALLM_MIN_MACOS "26.1")
 set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Supported host architecture")
-set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum deployment target")
+set(CMAKE_OSX_DEPLOYMENT_TARGET "${METALLM_MIN_MACOS}" CACHE STRING "Minimum deployment target")
+if(CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS METALLM_MIN_MACOS)
+    message(FATAL_ERROR "metallm requires a macOS deployment target of ${METALLM_MIN_MACOS} or later")
+endif()
 project(metallm VERSION 0.1.0 LANGUAGES CXX OBJCXX)
 
 if(NOT APPLE OR NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")

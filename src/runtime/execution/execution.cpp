@@ -5,6 +5,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#include <Foundation/NSProcessInfo.hpp>
 #include <Metal/Metal.hpp>
 #include <array>
 #include <cerrno>
@@ -60,26 +61,6 @@ std::string query_os_build() {
   return {};
 }
 
-std::uint32_t query_os_major_version() {
-  std::array<char, 64> buffer{};
-  std::size_t length = buffer.size();
-  if (::sysctlbyname("kern.osproductversion", buffer.data(), &length, nullptr,
-                     0) != 0 ||
-      length == 0) {
-    return 0;
-  }
-  std::uint32_t major = 0;
-  for (std::size_t i = 0; i < length; ++i) {
-    const char ch = buffer[i];
-    if (ch >= '0' && ch <= '9') {
-      major = major * 10U + static_cast<std::uint32_t>(ch - '0');
-    } else {
-      break;
-    }
-  }
-  return major;
-}
-
 }  // namespace
 
 Result<DeviceCapabilities> query_default_device() {
@@ -107,11 +88,13 @@ Result<DeviceCapabilities> query_default_device() {
   capabilities.page_size = page > 0 ? static_cast<std::uint64_t>(page) : 0;
   capabilities.unified_memory_bytes = query_unified_memory_bytes();
   capabilities.os_build = query_os_build();
-  capabilities.os_major_version = query_os_major_version();
-  if (capabilities.os_major_version >= 26U) {
-    capabilities.supports_metal4 =
-        device.object->supportsFamily(MTL::GPUFamilyMetal4);
-  }
+  const auto version = NS::ProcessInfo::processInfo()->operatingSystemVersion();
+  capabilities.os_major_version =
+      static_cast<std::uint32_t>(version.majorVersion);
+  capabilities.os_minor_version =
+      static_cast<std::uint32_t>(version.minorVersion);
+  capabilities.supports_metal4 =
+      device.object->supportsFamily(MTL::GPUFamilyMetal4);
   capabilities.max_threadgroup_memory_length =
       device.object->maxThreadgroupMemoryLength();
   const MTL::Size max_tg = device.object->maxThreadsPerThreadgroup();

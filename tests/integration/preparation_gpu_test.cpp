@@ -2252,8 +2252,11 @@ TEST_F(PreparationGpuTest,
     max_apple = std::max(max_apple, fam);
   }
   const bool host_meets_metal4_contract =
-      live_dev->os_major_version >= 26U && live_dev->supports_metal4 &&
-      max_apple >= 9 && live_dev->max_threadgroup_memory_length >= 256U &&
+      (live_dev->os_major_version > 26U ||
+       (live_dev->os_major_version == 26U &&
+        live_dev->os_minor_version >= 1U)) &&
+      live_dev->supports_metal4 && max_apple >= 9 &&
+      live_dev->max_threadgroup_memory_length >= 256U &&
       live_dev->max_threads_per_threadgroup_x >= 64U;
 
   const auto support = metal::check_metal4_device_support(*live_dev);

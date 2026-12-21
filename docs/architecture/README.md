@@ -32,6 +32,9 @@ batching, prefill and decode fairness, projection ownership and completion.
 See [metal-execution-runtime](metal-execution-runtime.md) for kernel selection,
 fusion, pipeline specialization, command submission and GPU synchronization.
 
+See [metal-linear-algebra](metal-linear-algebra.md) for projection kernels,
+weight layouts, fusion and row-count selection for each model and device.
+
 | Boundary | Responsibility |
 | --- | --- |
 | `include/metallm/`, `src/` | Native C++23 library interface, inference, and execution |
@@ -45,7 +48,7 @@ The CLI and server share the library; inference logic belongs behind its public
 interface. Metal resources stay alive until the GPU work using them completes.
 
 Host code targets Apple silicon ARM64. The Metal inference baseline is
-macOS 26 or later with Metal 4 and Apple9 GPU features (M3 and M4).
+macOS 26.1 or later with Metal 4 and Apple9 GPU features (M3 and M4).
 The runtime selects kernels by device capabilities.
 
 C++23 is the host language; Metal Shading Language is compiled separately.

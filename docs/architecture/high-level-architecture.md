@@ -95,16 +95,18 @@ request results, errors, and timing observations independently of HTTP or UI.
 
 Each installation targets one Mac. Installation records its hardware profile
 once. The library, CLI and web server use that profile to configure every
-downloaded or imported model. Available memory and active reservations are
-live inputs to admission.
+downloaded or imported model. Each model's [Metal projection schedule](metal-linear-algebra.md)
+binds its weights to kernels selected for that Mac. Available memory and
+active reservations are live inputs to admission.
 
 The CLI, C++ library and web UI expose the same per-model
 [ANE prefill policy](execution-planning.md#ane-prefill-policy).
-**Auto** follows the planner's recommendation by default. **Enabled**
+**Auto** selects prepared ANE prefill for eligible fresh prompts while
+other requests decode on the GPU. **Enabled**
 prefers eligible ANE prefill. **Disabled** keeps execution on Metal.
 The web server passes the selected value to the library and returns the
-same preview the CLI displays, including the recommendation, selected
-path, memory difference and reasons. Decode stays on Metal.
+same preview the CLI displays, including the recommendation, prepared
+routes, memory difference and reasons. Decode stays on Metal.
 
 The model directory is library configuration, set directly by library callers,
 through the CLI, or through the web UI's server configuration. It identifies the

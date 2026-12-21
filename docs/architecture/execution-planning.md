@@ -13,7 +13,7 @@ flowchart TD
     model["Download or import<br/>Resolve model and component selection"] --> logical["Build and store the logical graph"]
     logical --> configure["Apply model configuration"]
     target["Installed Mac, ANE prefill policy<br/>and workload limits"] --> configure
-    configure --> decide["Check eligible paths, recommend placement<br/>and apply the user's policy"]
+    configure --> decide["Check eligibility and measured overlap<br/>Apply policy and select routes to prepare"]
     decide -->|Eligible| lookup{"Matching plan and assets?"}
     decide -->|Unavailable choice| reason
     lookup -->|Yes| saved["Stored plan, layout and prepared assets"]
@@ -26,6 +26,7 @@ flowchart TD
     load -->|Reserved| bind["Bind resources to the plan"]
     load -->|Capacity changed| reason
     bind --> ready["PreparedModel shared by active requests"]
+    ready --> admit["At turn admission, choose a prepared route<br/>using the prefix and active GPU decodes"]
 ```
 
 The **execution plan** describes how to run the model within configured
@@ -39,11 +40,11 @@ capacity available for a reservation. The execution schedule stays valid.
 | --- | --- | --- |
 | Model adapter and graph compiler | `ResolvedModel` → logical graph | Record ordered operations, tensor views, weight bindings, state reads and writes, and dependencies for the selected components. |
 | Execution implementation | Graph and device capabilities → candidate placements | Declare supported operations, precisions, layouts, weight transforms, state representations and shape limits. |
-| Execution planner | Eligible placements, ANE prefill policy and effective workload limits → `ExecutionPlan` | Recommend placement, apply the policy, compile phase schedules and persist storage assignments, dependencies and prepared asset identities. |
+| Execution planner | Eligible placements, measurements, policy and workload limits → `ExecutionPlan` | Persist routing rules, phase schedules, storage assignments, dependencies and prepared asset identities. |
 | Backend preparation | Selected layouts and source tensors → derived assets | Pack weights and compile reusable programs during configuration. Share compatible outputs across plans. |
 | Resource planner | Plan requirements, tokenizer costs and current capacity → `Assessment` | Return eligibility, effective limits and reasons. Only a successful assessment creates an immutable `LoadPlan` bound to the selected execution plan. |
 | Runtime | `LoadPlan` and its reservation → `PreparedModel` | Map prepared assets, allocate pools, instantiate pipelines and bind live resources. |
-| Scheduler | Ready requests and available slots → submissions | Select a prepared variant, supply request data and retain its resources through completion. |
+| Scheduler | Ready requests and available slots → submissions | Choose the prefill route at admission, bind compatible variants and retain their resources through completion. |
 
 The logical graph preserves the [model's semantics](model-semantics-and-resources.md#semantic-interfaces).
 For example, Qwen3's embedding lookup and output projection can read the
@@ -52,6 +53,9 @@ distinct. During configuration the [Metal backend](metal-execution-runtime.md#mo
 maps each phase to physical dispatches. It selects fused or standalone
 kernels and specializes pipelines before scratch placement. The schedule
 keeps the logical operation IDs even when several operations share a dispatch.
+Each model configuration stores [projection choices](metal-linear-algebra.md#configuration-workflow)
+by operation and valid row range. Layers with the same dimensions and
+arithmetic can reuse specialized pipelines with separate weight bindings.
 
 ## ANE prefill policy
 
@@ -62,20 +66,32 @@ web server maps the selector to the same `ane_prefill` values as the CLI.
 
 | Web UI · ANE prefill | CLI | Library · `WorkloadSettings::ane_prefill` | Selection at configuration |
 | --- | --- | --- | --- |
-| Auto (recommended) | `--ane-prefill auto` | `AnePrefillPolicy::kAuto` | Use the planner's recommendation. |
+| Auto (recommended) | `--ane-prefill auto` | `AnePrefillPolicy::kAuto` | Prepare Metal and add ANE prefill where overlap with GPU decode benefits concurrent requests. |
 | Enabled | `--ane-prefill enabled` | `AnePrefillPolicy::kEnabled` | Prefer full ANE prefill for every eligible prompt, even when the planner predicts better performance on Metal. |
 | Disabled | `--ane-prefill disabled` | `AnePrefillPolicy::kDisabled` | Use Metal exclusively for prefill and decode. |
 
-The planner first checks operator coverage, supported shapes, state export
-to Metal and [memory requirements](memory-management.md#capacity-and-placement).
-It evaluates prefix import separately for resumed turns. Among eligible
-paths it recommends placement using the configured worker count, expected
-time to first token, effect on ongoing decode latency, bandwidth contention
-and transfer costs. Auto uses Metal where measurements give no basis for
-preferring ANE.
+**Auto uses ANE prefill to keep other requests decoding on the GPU.**
+Configuration checks operator coverage, shape support, state export to
+Metal and [memory requirements](memory-management.md#capacity-and-placement).
+It retains Metal prefill for every admitted shape. Adding an ANE route
+requires enough active workers and independent resources to overlap
+prefill with decode.
+
+The planner uses measurements from the prepared Metal and ANE paths on
+the target Mac, grouped by model, precision, prompt length and active
+decode count. It weighs incoming time to first
+token against ongoing inter-token gaps and aggregate throughput, including
+handoff and the first decode after prefill. A longer prompt can justify
+slower first-token delivery when it materially improves ongoing streams.
+The plan stores the measured ranges where ANE wins that tradeoff. Metal
+serves unmeasured ranges.
+
+At [turn admission](scheduling-and-execution.md#prefill-placement), the
+coordinator applies these rules to the live workload. A change in the
+number of decoding requests leaves the plan and its reservations intact.
 
 The configuration preview reports the requested policy, ANE availability,
-recommendation, selected path for fresh and resumed prompts, estimated
+recommendation, prepared routes and their selection conditions, estimated
 additional memory over Metal and reasons for the decision. The web UI
 disables **Enabled** and shows the reason when no ANE path qualifies.
 If a caller explicitly requests Enabled in that case, the library rejects
@@ -83,10 +99,10 @@ the change with the reason and preserves the prior configuration. A
 recommendation for Metal on performance grounds leaves Enabled available.
 Temporary load pressure affects admission and preserves the saved choice.
 
-For example, a plan can use ANE for fresh prompts and Metal for follow-up
-turns when the ANE graph cannot import the retained state. The scheduler
-dispatches by shape and resume position using the stored choices. Output
-projection, sampling and decode stay on Metal in all three modes.
+Auto keeps a resumed turn with a usable Metal prefix on the GPU. Enabled
+can also use ANE for a resumed turn when the graph can import the complete
+prefix within budget. Output projection, sampling and decode stay on
+Metal in all three modes.
 
 ## Configuration and reuse
 
@@ -99,7 +115,7 @@ and eligibility before applying a configuration.
 The derived store keys the graph by artifact, component selection and the
 version of the model semantics. The plan key adds the installation profile,
 OS and backend compatibility, compiler and layout versions, precision,
-effective placement rules, state import and export paths, effective shapes,
+effective routing ranges, state import and export paths, effective shapes,
 host limits and concurrency. The configuration stores the requested policy
 and recommendation alongside the plan identity. One writer publishes the
 plan atomically after its referenced assets are ready. Configuration
@@ -110,8 +126,8 @@ Live addresses, reservations and request state belong to the runtime.
 | --- | --- |
 | Checkpoint, component selection or model semantics | Resolve the affected graph and its dependents. |
 | OS, compiler or backend update | Rebuild only assets whose compatibility changed and refresh dependent plans. |
-| Precision, layout or placement | Rebuild affected transforms, variants and dependent schedules. |
-| ANE prefill policy | Reassess placement and memory. Reuse the plan if the effective schedules and layout match. Otherwise prepare missing assets and publish a new immutable plan. |
+| Precision, layout, placement or projection measurements | Reassess affected row ranges and rebuild changed transforms, variants and dependent schedules. |
+| ANE prefill policy or placement measurements | Reassess routes and memory. Changes to routing rules produce a new plan that reuses compatible programs and layouts. |
 | Worker, batch, context, cache or host limits | Recompute capacity and pool sizes. Reuse variants that cover the effective shapes and regenerate offsets when lifetimes or concurrency change. |
 | Other loads, releases or a new process | Reassess live capacity and bind process-local resources on load. |
 
@@ -149,22 +165,16 @@ sequenceDiagram
     end
 ```
 
-Full ANE prefill runs embedding lookup, normalization, rotary encoding,
-attention, feed-forward computation and state updates on the ANE. Placement
-is verified for the compiled graph and supported shapes. The graph carries
-state across chunks and releases intermediate activations after their last
+The ANE prefill graph takes token IDs through embedding lookup and all
+transformer layers. The planner accounts for the placement of each stage,
+including CPU embedding lookup when required by the compiled graph.
+The graph carries state across chunks and releases activations after their last
 use. **One logical handoff from ANE to Metal** delivers the completed state
 and the final normalized hidden row after the last chunk.
 
 A prompt can require several ANE submissions. Only B depends on their
 completion. The scheduler keeps that wait off A's queue and adds B to a
 compatible decode batch as soon as its first token is ready.
-
-A hybrid plan that sends individual subgraphs to the ANE incurs a pair of
-device transitions each time Metal delegates work and consumes the result.
-When the policy permits ANE, the planner considers this alternative only
-when measurements including all crossings justify it against the available
-whole-phase plans.
 
 ### Fresh prompts and resumed turns
 
@@ -175,22 +185,24 @@ from Metal are separate capabilities.
 
 ```mermaid
 flowchart TD
-    start["Prompt suffix at position P"] --> eligible{"Stored policy and shape rules<br/>select ANE prefill?"}
-    eligible -->|No| gpu["Metal: prefill from P"]
-    eligible -->|Fresh prompt| ane["ANE: prefill from P"]
-    eligible -->|Resumed turn| accept{"Can import all state at P<br/>within the planned budget?"}
-    accept -->|No| gpu
-    accept -->|Bind or convert prefix| ane
+    start["Prompt suffix at position P"] --> policy{"ANE prefill policy?"}
+    policy -->|Disabled| gpu["Metal: prefill from P"]
+    policy -->|Auto| overlap{"Fresh prompt, active GPU decode<br/>and measured overlap range?"}
+    overlap -->|No| gpu
+    overlap -->|Yes| available{"ANE and handoff capacity available?"}
+    available -->|No| gpu
+    available -->|Yes| ane["ANE: prefill from P"]
+    policy -->|Enabled| eligible{"Prepared ANE shape and<br/>any required prefix import?"}
+    eligible -->|No| gpu
+    eligible -->|Yes| ane
     ane -->|Updated state and final row| project["Metal: project final row<br/>and sample first token"]
     gpu --> project
     project --> decode["Metal: decode and extend state"]
 ```
 
-For example, a variant that starts only at position zero can serve a fresh
-prompt. After Metal extends the cache during decode, a follow-up turn can
-stay on Metal and process just the suffix. An ANE variant that accepts the
-retained prefix can resume there when the import cost fits its measured
-operating range.
+The resume position determines whether the prompt is fresh. An evicted
+session that must replay from position zero qualifies for the same routes
+as a new session. An exact hit with usable logits goes straight to selection.
 
 ### State handoff
 

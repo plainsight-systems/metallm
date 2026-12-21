@@ -24,12 +24,13 @@ std::string_view kernel_selection_mode_name(KernelSelectionMode mode) noexcept {
 
 Result<void> check_metal4_device_support(
     const runtime::DeviceCapabilities& device) {
-  if (device.os_major_version < 26U) {
+  if (device.os_major_version < 26U ||
+      (device.os_major_version == 26U && device.os_minor_version < 1U)) {
     return internal::fail(
         Stage::kPlanning, ErrorCode::kUnsupported,
-        "Metal 4 inference requires macOS 26 or later (reported OS major "
-        "version " +
-            std::to_string(device.os_major_version) + ")");
+        "Metal 4 inference requires macOS 26.1 or later (reported " +
+            std::to_string(device.os_major_version) + "." +
+            std::to_string(device.os_minor_version) + ")");
   }
   if (!device.supports_metal4) {
     return internal::fail(

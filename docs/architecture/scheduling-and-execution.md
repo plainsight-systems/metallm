@@ -18,7 +18,7 @@ submit through the same library interfaces.
 | `Session::submit` and `InferenceEngine::generate` | Validate the request, claim a bounded request slot and return a `GenerationRequest` lease. |
 | Admission, CPU | Assign an active worker, pin the resume position and reserve private sequence growth for the turn. |
 | `TurnExecutor::run_turn`, CPU worker | Register the turn with the coordinator. Consume completed results, call `TurnExecutionSink` and report whether the turn can continue. |
-| Scheduler, CPU coordinator | Choose ready rows, enforce the plan limits, acquire submission resources and route each completion to its turn. |
+| Scheduler, CPU coordinator | Select the prefill route at admission, choose ready rows, enforce plan limits, acquire submission resources and route each completion to its turn. |
 | Execution runtime, CPU | Bind the selected schedule to live ranges, encode dependencies and submit through the Metal or ANE adapter. |
 | ANE | Execute eligible prompt chunks and return the state and final hidden row required by Metal. |
 | Metal GPU | Execute Metal prefill, all decode work, projection, logit processing and token selection. |
@@ -44,7 +44,8 @@ flowchart TD
     admit -->|Yes| resume["Pin compatible prefix and reserve private growth"]
     resume --> hit{"Complete hit with usable logits?"}
     hit -->|Yes| select["Metal token selection"]
-    hit -->|No| prefill["Process the next prompt chunk"]
+    hit -->|No| route["Select prefill route from policy, prefix,<br/>active GPU decodes and available slots"]
+    route --> prefill["Process the next chunk on the selected device"]
     prefill -->|More valid IDs| prefill
     prefill -->|Final row ready| project["Metal projection"]
     project --> select
@@ -67,6 +68,25 @@ only. Sampling leaves the selected ID pending until its decode step consumes
 it. An exact prefix hit without usable logits replays enough input to produce
 the next prediction. Intermediate prefill chunks advance state without
 sampling.
+
+### Prefill placement
+
+The coordinator selects one route for the entire suffix after pinning the
+resume position. Under [Auto](execution-planning.md#ane-prefill-policy),
+count other turns with a Metal decode ready or in flight. Queued requests
+and streams blocked on output contribute no decode work.
+
+| Work at admission under Auto | Route |
+| --- | --- |
+| Retained prefix on Metal | Process the suffix on Metal. |
+| Fresh prompt with no active GPU decode | Prefill on Metal. |
+| Fresh prompt with active GPU decode | Use ANE when the prompt length and decode count fall in a prepared overlap range and prediction and handoff slots are free. Otherwise schedule bounded Metal chunks. |
+
+Disabled always uses Metal. Enabled prefers ANE for every eligible suffix
+and waits for its slots when busy. The coordinator acquires the first
+submission's resources together before dispatch. Subsequent chunks keep
+the selected route even if another stream finishes or a slot becomes busy.
+Only recovery from a compatible checkpoint can switch devices mid-prefill.
 
 ## Choosing the next batch
 
@@ -108,6 +128,12 @@ Each row identifies its turn, input range, position, valid length, state
 owners, private write ranges, sampling state and output destination.
 Batch order never determines request identity or random-number state.
 
+The [projection schedule](metal-linear-algebra.md#submission-workflow)
+uses the valid rows sharing a weight matrix. For example, three decodes
+and 125 prompt tokens can share a 128-row projection. If the prompt
+continues into another chunk, only the three decodes need vocabulary
+projection. The executor selects the prepared range for each operation.
+
 Configuration sizes the row tables, ready queues, completion records and
 result storage. Engine creation allocates them from the planned host
 budget. Each outstanding submission owns a fixed row map and a completion
@@ -130,8 +156,9 @@ sequenceDiagram
         S->>G: Decode A and sample using projection slot
         G-->>S: A selected ID and completion
         S-->>W: Deliver A and release finished device uses
-    and B arrives
-        S->>N: Prefill B from its resume position
+    and Fresh prompt B arrives
+        S->>S: Match B and active decode A to an Auto overlap range
+        S->>N: Prefill B into its reserved state
         N-->>S: B state and final row ready
     end
     S->>G: Project B when the shared slot is free

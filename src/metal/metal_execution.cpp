@@ -319,6 +319,7 @@ struct SelectionCacheKey {
   std::uint64_t device_registry_id = 0;
   std::string os_build;
   std::uint32_t os_major = 0;
+  std::uint32_t os_minor = 0;
   std::uint32_t max_sequences = 0;
   std::uint32_t max_batch_tokens = 0;
   std::uint64_t max_context_tokens = 0;
@@ -363,8 +364,10 @@ class MetalExecutionImplementation final
     key += detail::embedded_metallib_sha256().substr(0, 16);
     key += ":os=";
     key += device.os_build.empty() ? "unknown-os" : device.os_build;
-    key += ":os_major=";
+    key += ":os_version=";
     key += std::to_string(device.os_major_version);
+    key += ".";
+    key += std::to_string(device.os_minor_version);
     key += ":m4=";
     key += device.supports_metal4 ? "1" : "0";
     key += ":apple=";
@@ -980,6 +983,7 @@ class MetalExecutionImplementation final
         .device_registry_id = device.registry_id,
         .os_build = device.os_build,
         .os_major = device.os_major_version,
+        .os_minor = device.os_minor_version,
         .max_sequences = shape.max_sequences,
         .max_batch_tokens = shape.max_batch_tokens,
         .max_context_tokens = shape.max_context_tokens,

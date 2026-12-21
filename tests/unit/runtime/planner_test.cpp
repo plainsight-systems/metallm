@@ -3615,12 +3615,13 @@ TEST_F(PlannerTest,
   EXPECT_EQ(q4_reloaded->state_owner_ranges().size(), q4->state.size());
 }
 
-// Contract: Metal 4 runtime capability gating enforces macOS 26+, Metal 4
+// Contract: Metal 4 runtime capability gating enforces macOS 26.1+, Metal 4
 // support, Apple9+ GPU family, and valid compute threadgroup limits, and
 // InstallationProfile persists those device capability fields faithfully.
 TEST_F(PlannerTest, Metal4DeviceCapabilityGatingAndProfilePersistence) {
   DeviceCapabilities valid = device_;
   valid.os_major_version = 26;
+  valid.os_minor_version = 1;
   valid.supports_metal4 = true;
   valid.apple_families = {7, 8, 9};
   valid.max_threadgroup_memory_length = 32768;
@@ -3629,12 +3630,17 @@ TEST_F(PlannerTest, Metal4DeviceCapabilityGatingAndProfilePersistence) {
   valid.max_threads_per_threadgroup_z = 1024;
 
   EXPECT_TRUE(metal::check_metal4_device_support(valid));
+  DeviceCapabilities next_major = valid;
+  next_major.os_major_version = 27;
+  next_major.os_minor_version = 0;
+  EXPECT_TRUE(metal::check_metal4_device_support(next_major));
 
   struct RejectCase {
     const char* name;
     void (*mutate)(DeviceCapabilities&);
   };
   const RejectCase cases[] = {
+      {"macos_26_0", [](DeviceCapabilities& d) { d.os_minor_version = 0; }},
       {"os_below_26", [](DeviceCapabilities& d) { d.os_major_version = 15; }},
       {"no_metal4", [](DeviceCapabilities& d) { d.supports_metal4 = false; }},
       {"pre_apple9", [](DeviceCapabilities& d) { d.apple_families = {7, 8}; }},
@@ -3670,6 +3676,7 @@ TEST_F(PlannerTest, Metal4DeviceCapabilityGatingAndProfilePersistence) {
 TEST_F(PlannerTest, Metal4ProductionExecutionWithholdsIncompletePlan) {
   DeviceCapabilities m4_dev = device_;
   m4_dev.os_major_version = 26;
+  m4_dev.os_minor_version = 1;
   m4_dev.supports_metal4 = true;
   m4_dev.apple_families = {9};
   m4_dev.max_threadgroup_memory_length = 32768;

@@ -83,6 +83,11 @@ router scoring and normalization, expert count, active selection, expert shapes
 and shared branches. Ordered normalization, residual operations, activation,
 gating and logit processing preserve the model's computation.
 
+The adapter supplies the ordered weight bindings and activation for each
+projection. [Metal linear algebra](metal-linear-algebra.md#what-transfers-between-models)
+uses those facts to select kernels across layers and models. Routed and
+shared experts keep their distinct weight identities and row assignments.
+
 Position parameters belong to the layers that use them, including rotary
 dimension, scaling parameters and local/global differences. Configuration scopes
 remain explicit: a nested text configuration and its parent generation settings

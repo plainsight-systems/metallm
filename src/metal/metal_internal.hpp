@@ -60,7 +60,7 @@ inline constexpr std::uint32_t kDispatchProgramFormatVersion = 2;
 
 // Bump when persisted plan costs or admission rules change, even if the
 // shader ABI and dispatch program format stay compatible.
-inline constexpr std::uint32_t kImplementationVersion = 3;
+inline constexpr std::uint32_t kImplementationVersion = 4;
 
 // Function constant indices shared with `src/metal/kernels/*.metal`.
 inline constexpr std::uint32_t kFcHiddenSize = 0;

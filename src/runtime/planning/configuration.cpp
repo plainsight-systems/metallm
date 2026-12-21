@@ -155,6 +155,8 @@ std::string serialize_profile(const InstallationProfile& profile) {
       {"os_build", JsonValue::make_string(profile.device.os_build)},
       {"os_major_version",
        JsonValue::make_unsigned(profile.device.os_major_version)},
+      {"os_minor_version",
+       JsonValue::make_unsigned(profile.device.os_minor_version)},
       {"supports_metal4", JsonValue::make_bool(profile.device.supports_metal4)},
       {"max_threadgroup_memory_length",
        JsonValue::make_unsigned(profile.device.max_threadgroup_memory_length)},
@@ -210,6 +212,11 @@ Result<InstallationProfile> parse_profile(std::string_view text,
   if (const JsonValue* v = parsed->find("os_major_version"); v != nullptr) {
     if (const auto u = v->as_uint64(); u.has_value()) {
       profile.device.os_major_version = static_cast<std::uint32_t>(*u);
+    }
+  }
+  if (const JsonValue* v = parsed->find("os_minor_version"); v != nullptr) {
+    if (const auto u = v->as_uint64(); u.has_value()) {
+      profile.device.os_minor_version = static_cast<std::uint32_t>(*u);
     }
   }
   if (const JsonValue* v = parsed->find("supports_metal4"); v != nullptr) {

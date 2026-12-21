@@ -35,11 +35,10 @@ struct DeviceCapabilities {
   // OS build identifier (e.g. macOS kern.osversion) used for backend and
   // compiled-asset compatibility scoping.
   std::string os_build;
-  // Host OS major version (e.g. 26 on macOS 26.x; 0 when unspecified in
-  // synthetic tests).
+  // Host product version for API availability, independent of GPU family.
   std::uint32_t os_major_version = 0;
-  // True when running on macOS 26+ and the Metal device reports
-  // MTL::GPUFamilyMetal4.
+  std::uint32_t os_minor_version = 0;
+  // True when the Metal device reports MTL::GPUFamilyMetal4.
   bool supports_metal4 = false;
   // Device compute threadgroup limits reported by MTL::Device.
   std::uint64_t max_threadgroup_memory_length = 0;

@@ -6,7 +6,8 @@ A low-level C++23 and Metal inference harness for Apple silicon, by Plainsight S
 
 ## Development
 
-Requires an Apple silicon Mac, full Xcode with the Metal toolchain, and Homebrew.
+Requires an Apple silicon Mac running macOS 26.1 or later, full Xcode with
+the Metal toolchain, and Homebrew.
 
 ```sh
 ./scripts/bootstrap.sh
