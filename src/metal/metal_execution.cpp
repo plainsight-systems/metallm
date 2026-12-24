@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <cstdint>
@@ -112,10 +113,19 @@ Result<OwnedMtl<MTL4::ComputePipelineDescriptor>> make_compute_pipeline_desc(
     return internal::fail(Stage::kPreparation, ErrorCode::kResourceExhausted,
                           "failed to allocate MTLFunctionConstantValues");
   }
-  constants->setConstantValue(&spec.hidden_size, MTL::DataTypeUInt,
-                              kFcHiddenSize);
+  constants->setConstantValue(&spec.input_dim, MTL::DataTypeUInt, kFcInputDim);
   constants->setConstantValue(&spec.threads_per_group, MTL::DataTypeUInt,
                               kFcThreadsPerGroup);
+  if (spec.has_linear_constants) {
+    constants->setConstantValue(&spec.output_dim, MTL::DataTypeUInt,
+                                kFcOutputDim);
+    constants->setConstantValue(&spec.output_f32, MTL::DataTypeBool,
+                                kFcOutputF32);
+    constants->setConstantValue(&spec.round_gate_up_bf16, MTL::DataTypeBool,
+                                kFcRoundGateUpBf16);
+    constants->setConstantValue(&spec.use_row_indices, MTL::DataTypeBool,
+                                kFcUseRowIndices);
+  }
 
   auto spec_fn = own_mtl(MTL4::SpecializedFunctionDescriptor::alloc()->init());
   if (!spec_fn) {
@@ -149,25 +159,82 @@ using detail::own_mtl;
 using detail::OwnedMtl;
 using detail::PipelineSpec;
 using detail::PreparedMetalProgramAsset;
+using detail::SegmentConfigOptions;
 using detail::SegmentExecutionMode;
+using detail::SegmentWorkloadKind;
 
-std::string build_impl_id(const MetalExecutionOptions& options,
-                          SegmentExecutionMode seg_mode) {
-  if (seg_mode == SegmentExecutionMode::kBenchmarkSegment) {
-    return "metal4-bench-qwen3-embed-norm0-" +
-           std::string(kernel_selection_mode_name(options.selection_mode));
+std::string_view workload_slug(SegmentWorkloadKind wl) noexcept {
+  switch (wl) {
+    case SegmentWorkloadKind::kNone:
+      return "none";
+    case SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm:
+      return "qwen3-embed-norm0";
+    case SegmentWorkloadKind::kQwen3EmbeddingToLayer0Qkv:
+      return "qwen3-embed-norm0-qkv";
+    case SegmentWorkloadKind::kQwen3Layer0Qkv:
+      return "qwen3-qkv";
+    case SegmentWorkloadKind::kQwen3Layer0AttentionOutput:
+      return "qwen3-attn-out";
+    case SegmentWorkloadKind::kQwen3Layer0GateUp:
+      return "qwen3-gate-up";
+    case SegmentWorkloadKind::kQwen3Layer0GateUpSeparateSwiGlu:
+      return "qwen3-gate-up-sep-swiglu";
+    case SegmentWorkloadKind::kQwen3Layer0GateUpFusedSwiGlu:
+      return "qwen3-gate-up-fused-swiglu";
+    case SegmentWorkloadKind::kQwen3Layer0FusedSwiGluToDown:
+      return "qwen3-fused-swiglu-down";
+    case SegmentWorkloadKind::kQwen3Layer0Down:
+      return "qwen3-down";
+    case SegmentWorkloadKind::kQwen3TiedVocabulary:
+      return "qwen3-tied-vocab";
+  }
+  return "none";
+}
+
+std::string_view linear_variant_slug(
+    benchmark_internal::BenchmarkLinearVariant lv) noexcept {
+  switch (lv) {
+    case benchmark_internal::BenchmarkLinearVariant::kPolicy:
+      return "policy";
+    case benchmark_internal::BenchmarkLinearVariant::kForceVector:
+      return "vec";
+    case benchmark_internal::BenchmarkLinearVariant::kForceTensorOps:
+      return "to";
+  }
+  return "policy";
+}
+
+std::string build_impl_id(const SegmentConfigOptions& cfg) {
+  if (cfg.segment_mode == SegmentExecutionMode::kBenchmarkSegment) {
+    std::string id = "metal4-bench-";
+    id += workload_slug(cfg.workload);
+    if (cfg.use_handoff_leases) {
+      id += "-handoff";
+    }
+    id += "-";
+    id += kernel_selection_mode_name(cfg.base.selection_mode);
+    if (cfg.linear_variant !=
+        benchmark_internal::BenchmarkLinearVariant::kPolicy) {
+      id += "-";
+      id += linear_variant_slug(cfg.linear_variant);
+    }
+    return id;
   }
 #ifdef METALLM_DIAGNOSTICS
-  if (seg_mode == SegmentExecutionMode::kDiagnosticSegment) {
-    return "metal4-diag-qwen3-embed-norm0-" +
-           std::string(kernel_selection_mode_name(options.selection_mode));
+  if (cfg.segment_mode == SegmentExecutionMode::kDiagnosticSegment) {
+    std::string id = "metal4-diag-";
+    id += workload_slug(cfg.workload);
+    if (cfg.use_handoff_leases) {
+      id += "-handoff";
+    }
+    id += "-";
+    id += kernel_selection_mode_name(cfg.base.selection_mode);
+    return id;
   }
 #endif
   return "metal4";
 }
 
-// File identity used to scope verified pipeline-asset reuse strictly to the
-// exact unchanged manifest and archive files on disk.
 struct FileIdentity {
   std::uint64_t dev = 0;
   std::uint64_t ino = 0;
@@ -204,9 +271,6 @@ struct VerifiedAssetCacheKey {
                          const VerifiedAssetCacheKey&) = default;
 };
 
-// Opens an existing Metal 4 binary archive on disk, resolves and validates
-// every required pipeline WITHOUT invoking `MTL4::Compiler` or mutating disk,
-// and returns the reusable bound `PreparedMetalProgramAsset`.
 Result<std::shared_ptr<const PreparedMetalProgramAsset>>
 load_and_verify_archive_asset(std::string asset_key, MetalDispatchProgram prog,
                               const std::filesystem::path& archive_path,
@@ -299,9 +363,13 @@ bool manifest_matches_program(const std::filesystem::path& manifest_path,
          parsed->binding_abi_version == expected.binding_abi_version &&
          parsed->resolved_mode == expected.resolved_mode &&
          parsed->segment_mode == expected.segment_mode &&
+         parsed->workload == expected.workload &&
+         parsed->linear_variant == expected.linear_variant &&
          parsed->hidden_size == expected.hidden_size &&
          parsed->vocab_size == expected.vocab_size &&
          parsed->max_batch_tokens == expected.max_batch_tokens &&
+         parsed->external_input_rows == expected.external_input_rows &&
+         parsed->use_handoff_leases == expected.use_handoff_leases &&
          parsed->max_in_flight_submissions ==
              expected.max_in_flight_submissions &&
          parsed->command_slots == expected.command_slots &&
@@ -327,14 +395,86 @@ struct SelectionCacheKey {
                          const SelectionCacheKey&) = default;
 };
 
+Result<void> maybe_add_concat_transform(
+    const models::ResolvedModel& model,
+    const runtime::DeviceCapabilities& device,
+    std::span<const std::uint32_t> binding_indices,
+    std::span<const std::string_view> role_names, std::string_view param_tag,
+    runtime::ExecutionRequirements& req, std::uint32_t& next_tx_id) {
+  if (detail::bindings_are_contiguous_aligned_source(
+          model, binding_indices, device.max_buffer_length)) {
+    // Compatible contiguous 8-byte aligned source ranges: bind directly with
+    // zero derived copy.
+    return {};
+  }
+  if (!model.artifact.tensors.has_value()) {
+    return internal::fail(Stage::kPlanning, ErrorCode::kInvalidArgument,
+                          "resolved model has no tensor inventory");
+  }
+  const models::TensorSet& tset = *model.artifact.tensors;
+  runtime::TransformOutputSpec spec;
+  spec.id = next_tx_id++;
+  spec.output_encoding = Encoding::kBF16;
+  spec.alignment = 256;
+  spec.parameters = "concat_bf16_rows:" + std::string(param_tag);
+  spec.inputs.reserve(binding_indices.size());
+
+  std::uint64_t total_bytes = 0;
+  std::vector<std::uint64_t> offsets;
+  std::vector<std::uint64_t> lengths;
+  offsets.reserve(binding_indices.size());
+  lengths.reserve(binding_indices.size());
+
+  for (std::size_t i = 0; i < binding_indices.size(); ++i) {
+    const models::TensorBinding& b = model.bindings[binding_indices[i]];
+    if (b.view.has_value()) {
+      return internal::fail(
+          Stage::kPlanning, ErrorCode::kUnsupported,
+          "combined BF16 weight transform requires dense unviewed tensors");
+    }
+    const TensorDescriptor& t = tset.tensors[b.tensor];
+    const std::uint64_t in_len = t.byte_extent;
+    const auto next_total = internal::checked_add(total_bytes, in_len);
+    if (!next_total) {
+      return internal::fail(
+          Stage::kPlanning, ErrorCode::kLimitExceeded,
+          "combined BF16 weight transform byte size overflow");
+    }
+    spec.inputs.push_back(runtime::TransformInput{
+        .name = std::string(role_names[i]),
+        .tensor = b.tensor,
+        .byte_offset = 0ULL,
+        .byte_length = 0ULL,
+    });
+    offsets.push_back(total_bytes);
+    lengths.push_back(in_len);
+    total_bytes = *next_total;
+  }
+  spec.output_bytes = total_bytes;
+  req.transforms.push_back(std::move(spec));
+
+  // Point each binding's primary WeightPlacement to its view inside the
+  // combined TransformOutputSpec.
+  for (std::size_t i = 0; i < binding_indices.size(); ++i) {
+    const std::uint32_t target_bi = binding_indices[i];
+    for (runtime::WeightPlacement& wp : req.weights) {
+      if (wp.binding == target_bi && !wp.auxiliary_name.has_value()) {
+        wp.kind = runtime::WeightPlacement::Kind::kTransformed;
+        wp.transform_output = req.transforms.back().id;
+        wp.view_offset = offsets[i];
+        wp.view_length = lengths[i];
+        break;
+      }
+    }
+  }
+  return {};
+}
+
 class MetalExecutionImplementation final
     : public runtime::ExecutionImplementation {
  public:
-  MetalExecutionImplementation(MetalExecutionOptions options,
-                               SegmentExecutionMode seg_mode)
-      : options_(options),
-        segment_mode_(seg_mode),
-        id_(build_impl_id(options, seg_mode)) {}
+  explicit MetalExecutionImplementation(SegmentConfigOptions config)
+      : config_(config), id_(build_impl_id(config)) {}
 
   std::string_view id() const override { return id_; }
   std::uint32_t version() const override { return kImplementationVersion; }
@@ -346,20 +486,31 @@ class MetalExecutionImplementation final
       max_apple = std::max(max_apple, fam);
     }
     const std::uint32_t slots =
-        options_.command_slots == 0
-            ? std::max<std::uint32_t>(2U, options_.max_in_flight_submissions)
-            : options_.command_slots;
+        config_.base.command_slots == 0
+            ? std::max<std::uint32_t>(2U,
+                                      config_.base.max_in_flight_submissions)
+            : config_.base.command_slots;
     std::string key(id_);
     key += "@v";
     key += std::to_string(kImplementationVersion);
     key += ":abi=";
     key += std::to_string(kBindingAbiVersion);
+    key += ":wl=";
+    key += workload_slug(config_.workload);
+    key += ":lv=";
+    key += linear_variant_slug(config_.linear_variant);
     key += ":mode=";
-    key += kernel_selection_mode_name(options_.selection_mode);
+    key += kernel_selection_mode_name(config_.base.selection_mode);
     key += ":if=";
-    key += std::to_string(options_.max_in_flight_submissions);
+    key += std::to_string(config_.base.max_in_flight_submissions);
     key += ":slots=";
     key += std::to_string(slots);
+    key += ":exr=";
+    key += std::to_string(config_.external_input_rows);
+    key += ":ridx=";
+    key += config_.use_row_indices ? "1" : "0";
+    key += ":minb=";
+    key += config_.minimal_legal_backing ? "1" : "0";
     key += ":shader=";
     key += detail::embedded_metallib_sha256().substr(0, 16);
     key += ":os=";
@@ -378,12 +529,7 @@ class MetalExecutionImplementation final
   Result<runtime::ExecutionRequirements> requirements(
       const models::ResolvedModel& model,
       const runtime::DeviceCapabilities& device) const override {
-    // Validate hardware, model facts, logical graph, and coverage gate
-    // WITHOUT fabricating a shape envelope. Shape- and concurrency-derived
-    // costs are supplied once the real `ShapeEnvelope` is known via
-    // `shape_costs()` and `scratch_schedule()`.
-    auto facts =
-        detail::validate_qwen3_segment_model(model, &device, segment_mode_);
+    auto facts = detail::validate_qwen3_segment_model(model, &device, config_);
     if (!facts) {
       return std::unexpected(facts.error());
     }
@@ -404,6 +550,106 @@ class MetalExecutionImplementation final
             .kind = runtime::WeightPlacement::Kind::kSourceBytes,
         });
       }
+    }
+
+    // Prepare aligned combined QKV or gate/up derived weights ONLY where
+    // source tensors are not already contiguous and 8-byte aligned in one file.
+    // Preserve tied vocabulary weights without an extra resident copy.
+    std::uint32_t next_tx_id = 1;
+    switch (config_.workload) {
+      case SegmentWorkloadKind::kQwen3EmbeddingToLayer0Qkv:
+      case SegmentWorkloadKind::kQwen3Layer0Qkv: {
+        const std::array<std::uint32_t, 3> qkv_b = {
+            facts->q_binding_index,
+            facts->k_binding_index,
+            facts->v_binding_index,
+        };
+        const std::array<std::string_view, 3> qkv_names = {"q", "k", "v"};
+        if (auto ok = maybe_add_concat_transform(
+                model, device, qkv_b, qkv_names, "layer0_qkv", req, next_tx_id);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+        break;
+      }
+      case SegmentWorkloadKind::kQwen3Layer0AttentionOutput: {
+        const std::array<std::uint32_t, 1> o_b = {facts->o_binding_index};
+        const std::array<std::string_view, 1> o_names = {"o"};
+        if (auto ok =
+                maybe_add_concat_transform(model, device, o_b, o_names,
+                                           "layer0_o_aligned", req, next_tx_id);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+        break;
+      }
+      case SegmentWorkloadKind::kQwen3Layer0GateUp:
+      case SegmentWorkloadKind::kQwen3Layer0GateUpSeparateSwiGlu:
+      case SegmentWorkloadKind::kQwen3Layer0GateUpFusedSwiGlu: {
+        const std::array<std::uint32_t, 2> gu_b = {
+            facts->gate_binding_index,
+            facts->up_binding_index,
+        };
+        const std::array<std::string_view, 2> gu_names = {"gate", "up"};
+        if (auto ok =
+                maybe_add_concat_transform(model, device, gu_b, gu_names,
+                                           "layer0_gate_up", req, next_tx_id);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+        break;
+      }
+      case SegmentWorkloadKind::kQwen3Layer0FusedSwiGluToDown: {
+        const std::array<std::uint32_t, 2> gu_b = {
+            facts->gate_binding_index,
+            facts->up_binding_index,
+        };
+        const std::array<std::string_view, 2> gu_names = {"gate", "up"};
+        if (auto ok =
+                maybe_add_concat_transform(model, device, gu_b, gu_names,
+                                           "layer0_gate_up", req, next_tx_id);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+        const std::array<std::uint32_t, 1> d_b = {facts->down_binding_index};
+        const std::array<std::string_view, 1> d_names = {"down"};
+        if (auto ok = maybe_add_concat_transform(model, device, d_b, d_names,
+                                                 "layer0_down_aligned", req,
+                                                 next_tx_id);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+        break;
+      }
+      case SegmentWorkloadKind::kQwen3Layer0Down: {
+        const std::array<std::uint32_t, 1> d_b = {facts->down_binding_index};
+        const std::array<std::string_view, 1> d_names = {"down"};
+        if (auto ok = maybe_add_concat_transform(model, device, d_b, d_names,
+                                                 "layer0_down_aligned", req,
+                                                 next_tx_id);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+        break;
+      }
+      case SegmentWorkloadKind::kQwen3TiedVocabulary: {
+        // Tied output_head binds `embed_tokens` directly (zero copy when
+        // aligned; only transform if an untied or misaligned source requires
+        // it).
+        const std::array<std::uint32_t, 1> h_b = {
+            facts->output_head_binding_index};
+        const std::array<std::string_view, 1> h_names = {"output_head"};
+        if (auto ok = maybe_add_concat_transform(model, device, h_b, h_names,
+                                                 "output_head_aligned", req,
+                                                 next_tx_id);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+        break;
+      }
+      case SegmentWorkloadKind::kNone:
+      case SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm:
+        break;
     }
 
     req.state.reserve(model.state.size());
@@ -442,8 +688,6 @@ class MetalExecutionImplementation final
       req.state.push_back(sr);
     }
 
-    // Shape-dependent slot, pipeline, and capture costs are supplied by
-    // `shape_costs()` once the real `ShapeEnvelope` is known.
     req.host_overhead_bytes = 0;
     req.transient_preparation_bytes = 0;
     req.costs_complete = true;
@@ -512,8 +756,6 @@ class MetalExecutionImplementation final
     if (prefill_target != runtime::ExecutionTarget::kMetal) {
       return false;
     }
-    // Locate the persisted dispatch manifest from `asset_keys` WITHOUT
-    // re-running kernel selection.
     std::string manifest_key;
     for (const std::string& k : asset_keys) {
       if (k.ends_with("/program.json") && internal::is_safe_relative_path(k)) {
@@ -537,12 +779,8 @@ class MetalExecutionImplementation final
     if (!prog) {
       return false;
     }
-    // Validate the persisted manifest directly against the live model,
-    // installation, shape envelope, reconciled scratch layout, and options
-    // WITHOUT running kernel selection.
-    if (!detail::validate_persisted_dispatch_program(*prog, model, device,
-                                                     shape, scratch_layout,
-                                                     options_, segment_mode_)) {
+    if (!detail::validate_persisted_dispatch_program(
+            *prog, model, device, shape, scratch_layout, config_)) {
       return false;
     }
     const std::string expected_manifest_key =
@@ -620,9 +858,6 @@ class MetalExecutionImplementation final
       return internal::fail(Stage::kPlanning, ErrorCode::kUnsupported,
                             "Metal 4 implementation does not support ANE");
     }
-    // Reuse the single cached kernel selection for `(model, device, shape)` and
-    // finalize physical placements & inter-dispatch barriers strictly from the
-    // planner's reconciled `scratch_layout` (ZERO second kernel selection!).
     auto selected = select_once(model, device, shape);
     if (!selected) {
       return std::unexpected(selected.error());
@@ -633,8 +868,6 @@ class MetalExecutionImplementation final
       return std::unexpected(prog.error());
     }
 
-    // Invalidate any stale verified-asset cache entry before potentially
-    // updating archive/manifest files on disk.
     {
       const std::scoped_lock lock(cache_mutex_);
       verified_asset_key_.reset();
@@ -666,9 +899,6 @@ class MetalExecutionImplementation final
         derived_root / prog->archive_relpath;
     const std::filesystem::path archive_dir = archive_final.parent_path();
 
-    // 1. Reuse the compiled Metal 4 pipeline archive whenever identical
-    // specialized pipelines are already cached and healthy (even if epsilon,
-    // batch size, or bindings changed!).
     std::error_code ec;
     if (!archive_has_all_pipelines(archive_final, prog->pipelines, *mtl_device,
                                    library->get())) {
@@ -741,8 +971,6 @@ class MetalExecutionImplementation final
                               archive_dir.string());
       }
 
-      // Stage to a unique `.mtlarc` file and rename atomically into place so
-      // live open inodes remain valid and partial writes are never visible.
       const std::filesystem::path archive_tmp =
           archive_dir /
           ("tmp." + std::to_string(static_cast<std::uint64_t>(::getpid())) +
@@ -777,8 +1005,6 @@ class MetalExecutionImplementation final
       }
     }
 
-    // 2. Publish the model- and layout-specific dispatch manifest atomically
-    // if missing or outdated.
     if (!manifest_matches_program(manifest_path, *prog)) {
       std::filesystem::create_directories(program_dir, ec);
       if (ec) {
@@ -840,9 +1066,6 @@ class MetalExecutionImplementation final
         asset_key.ends_with("/program.json") ? asset_path
                                              : (asset_path / "program.json");
 
-    // Fast path: reuse verified `PreparedMetalProgramAsset` created during
-    // `verify_program_assets()` when the exact manifest/archive files, model,
-    // and live device match (zero duplicate archive opens or PSO builds).
     const auto manifest_stat = stat_regular_file(manifest_path);
     if (manifest_stat.has_value()) {
       const auto pool = own_mtl(NS::AutoreleasePool::alloc()->init());
@@ -891,11 +1114,11 @@ class MetalExecutionImplementation final
           manifest_path.string());
     }
 
-    // Re-validate every model-specific fact against the live `ResolvedModel`
-    // so an incompatible manifest can never silently run with stale epsilon or
-    // binding indices.
-    auto model_facts = detail::validate_qwen3_segment_model(model, nullptr,
-                                                            prog->segment_mode);
+    SegmentConfigOptions verify_cfg = config_;
+    verify_cfg.segment_mode = prog->segment_mode;
+    verify_cfg.workload = prog->workload;
+    auto model_facts =
+        detail::validate_qwen3_segment_model(model, nullptr, verify_cfg);
     if (!model_facts) {
       return std::unexpected(
           internal::restage(model_facts.error(), Stage::kPreparation));
@@ -962,17 +1185,41 @@ class MetalExecutionImplementation final
   }
 
   Result<void> transform(const models::ResolvedModel& /*model*/,
-                         const runtime::TransformOutputSpec& /*output*/,
-                         std::span<const runtime::NamedInputView> /*inputs*/,
-                         std::span<std::byte> /*destination*/) const override {
-    return internal::fail(Stage::kPreparation, ErrorCode::kUnsupported,
-                          "Metal 4 BF16 path uses source bytes directly; no "
-                          "weight transform is required");
+                         const runtime::TransformOutputSpec& output,
+                         std::span<const runtime::NamedInputView> inputs,
+                         std::span<std::byte> destination) const override {
+    if (!output.parameters.starts_with("concat_bf16_rows:")) {
+      return internal::fail(
+          Stage::kPreparation, ErrorCode::kUnsupported,
+          "unsupported Metal 4 weight transform: " + output.parameters);
+    }
+    if (inputs.size() != output.inputs.size() ||
+        destination.size() != output.output_bytes) {
+      return internal::fail(
+          Stage::kPreparation, ErrorCode::kIntegrity,
+          "Metal 4 weight transform input/output length mismatch");
+    }
+    std::size_t offset = 0;
+    for (const runtime::NamedInputView& in : inputs) {
+      if (in.bytes.size() > destination.size() - offset) {
+        return internal::fail(Stage::kPreparation, ErrorCode::kIntegrity,
+                              "Metal 4 weight transform overflows destination");
+      }
+      if (!in.bytes.empty()) {
+        std::memcpy(destination.data() + offset, in.bytes.data(),
+                    in.bytes.size());
+        offset += in.bytes.size();
+      }
+    }
+    if (offset != destination.size()) {
+      return internal::fail(
+          Stage::kPreparation, ErrorCode::kIntegrity,
+          "Metal 4 weight transform input bytes do not match output_bytes");
+    }
+    return {};
   }
 
  private:
-  // Selects the MetalDispatchProgram ONCE per `(model, device, shape)`
-  // candidate and reuses it across `shape_costs()` and `scratch_schedule()`.
   Result<std::shared_ptr<const MetalDispatchProgram>> select_once(
       const models::ResolvedModel& model,
       const runtime::DeviceCapabilities& device,
@@ -994,8 +1241,8 @@ class MetalExecutionImplementation final
         return cached_program_;
       }
     }
-    auto selected = detail::select_metal_dispatch_program(
-        model, device, shape, options_, segment_mode_);
+    auto selected =
+        detail::select_metal_dispatch_program(model, device, shape, config_);
     if (!selected) {
       return std::unexpected(selected.error());
     }
@@ -1009,8 +1256,7 @@ class MetalExecutionImplementation final
     return ptr;
   }
 
-  MetalExecutionOptions options_;
-  SegmentExecutionMode segment_mode_ = SegmentExecutionMode::kProduction;
+  SegmentConfigOptions config_;
   std::string id_;
   mutable std::mutex cache_mutex_;
   mutable std::optional<SelectionCacheKey> cached_key_;
@@ -1019,26 +1265,108 @@ class MetalExecutionImplementation final
   mutable std::shared_ptr<const PreparedMetalProgramAsset> verified_asset_;
 };
 
+#ifdef METALLM_DIAGNOSTICS
+SegmentWorkloadKind map_diagnostic_segment(DiagnosticSegment seg) noexcept {
+  switch (seg) {
+    case DiagnosticSegment::kNone:
+      return SegmentWorkloadKind::kNone;
+    case DiagnosticSegment::kQwen3EmbeddingAndLayer0InputNorm:
+      return SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm;
+    case DiagnosticSegment::kQwen3EmbeddingToLayer0Qkv:
+      return SegmentWorkloadKind::kQwen3EmbeddingToLayer0Qkv;
+    case DiagnosticSegment::kQwen3Layer0Qkv:
+      return SegmentWorkloadKind::kQwen3Layer0Qkv;
+    case DiagnosticSegment::kQwen3Layer0AttentionOutput:
+      return SegmentWorkloadKind::kQwen3Layer0AttentionOutput;
+    case DiagnosticSegment::kQwen3Layer0GateUp:
+      return SegmentWorkloadKind::kQwen3Layer0GateUp;
+    case DiagnosticSegment::kQwen3Layer0GateUpSeparateSwiGlu:
+      return SegmentWorkloadKind::kQwen3Layer0GateUpSeparateSwiGlu;
+    case DiagnosticSegment::kQwen3Layer0GateUpFusedSwiGlu:
+      return SegmentWorkloadKind::kQwen3Layer0GateUpFusedSwiGlu;
+    case DiagnosticSegment::kQwen3Layer0FusedSwiGluToDown:
+      return SegmentWorkloadKind::kQwen3Layer0FusedSwiGluToDown;
+    case DiagnosticSegment::kQwen3Layer0Down:
+      return SegmentWorkloadKind::kQwen3Layer0Down;
+    case DiagnosticSegment::kQwen3TiedVocabulary:
+      return SegmentWorkloadKind::kQwen3TiedVocabulary;
+  }
+  return SegmentWorkloadKind::kNone;
+}
+#endif
+
+SegmentWorkloadKind map_benchmark_segment(
+    benchmark_internal::BenchmarkSegment seg) noexcept {
+  switch (seg) {
+    case benchmark_internal::BenchmarkSegment::
+        kQwen3EmbeddingAndLayer0InputNorm:
+      return SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm;
+    case benchmark_internal::BenchmarkSegment::kQwen3EmbeddingToLayer0Qkv:
+      return SegmentWorkloadKind::kQwen3EmbeddingToLayer0Qkv;
+    case benchmark_internal::BenchmarkSegment::kQwen3Layer0Qkv:
+      return SegmentWorkloadKind::kQwen3Layer0Qkv;
+    case benchmark_internal::BenchmarkSegment::kQwen3Layer0AttentionOutput:
+      return SegmentWorkloadKind::kQwen3Layer0AttentionOutput;
+    case benchmark_internal::BenchmarkSegment::kQwen3Layer0GateUp:
+      return SegmentWorkloadKind::kQwen3Layer0GateUp;
+    case benchmark_internal::BenchmarkSegment::kQwen3Layer0GateUpSeparateSwiGlu:
+      return SegmentWorkloadKind::kQwen3Layer0GateUpSeparateSwiGlu;
+    case benchmark_internal::BenchmarkSegment::kQwen3Layer0GateUpFusedSwiGlu:
+      return SegmentWorkloadKind::kQwen3Layer0GateUpFusedSwiGlu;
+    case benchmark_internal::BenchmarkSegment::kQwen3Layer0FusedSwiGluToDown:
+      return SegmentWorkloadKind::kQwen3Layer0FusedSwiGluToDown;
+    case benchmark_internal::BenchmarkSegment::kQwen3Layer0Down:
+      return SegmentWorkloadKind::kQwen3Layer0Down;
+    case benchmark_internal::BenchmarkSegment::kQwen3TiedVocabulary:
+      return SegmentWorkloadKind::kQwen3TiedVocabulary;
+  }
+  return SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm;
+}
+
 }  // namespace
 
 std::shared_ptr<const runtime::ExecutionImplementation> make_metal_execution(
     MetalExecutionOptions options) {
-  SegmentExecutionMode mode = SegmentExecutionMode::kProduction;
+  SegmentConfigOptions cfg;
+  cfg.base = options;
+  cfg.segment_mode = SegmentExecutionMode::kProduction;
+  cfg.workload = SegmentWorkloadKind::kNone;
 #ifdef METALLM_DIAGNOSTICS
-  if (options.diagnostic_segment ==
-      DiagnosticSegment::kQwen3EmbeddingAndLayer0InputNorm) {
-    mode = SegmentExecutionMode::kDiagnosticSegment;
+  const SegmentWorkloadKind diag_wl =
+      map_diagnostic_segment(options.diagnostic_segment);
+  if (diag_wl != SegmentWorkloadKind::kNone) {
+    cfg.segment_mode = SegmentExecutionMode::kDiagnosticSegment;
+    cfg.workload = diag_wl;
+    cfg.external_input_rows = options.external_input_rows;
+    cfg.use_row_indices = options.use_row_indices;
+    cfg.use_handoff_leases = options.use_handoff_leases;
+    cfg.minimal_legal_backing = options.minimal_legal_backing;
   }
 #endif
-  return std::make_shared<MetalExecutionImplementation>(options, mode);
+  return std::make_shared<MetalExecutionImplementation>(cfg);
 }
 
 namespace benchmark_internal {
 
 std::shared_ptr<const runtime::ExecutionImplementation>
 make_segment_benchmark_execution(MetalExecutionOptions options) {
-  return std::make_shared<MetalExecutionImplementation>(
-      options, SegmentExecutionMode::kBenchmarkSegment);
+  BenchmarkExecutionOptions bopt;
+  bopt.base = options;
+  bopt.segment = BenchmarkSegment::kQwen3EmbeddingAndLayer0InputNorm;
+  return make_segment_benchmark_execution(bopt);
+}
+
+std::shared_ptr<const runtime::ExecutionImplementation>
+make_segment_benchmark_execution(BenchmarkExecutionOptions options) {
+  SegmentConfigOptions cfg;
+  cfg.base = options.base;
+  cfg.segment_mode = SegmentExecutionMode::kBenchmarkSegment;
+  cfg.workload = map_benchmark_segment(options.segment);
+  cfg.linear_variant = options.linear_variant;
+  cfg.external_input_rows = options.external_input_rows;
+  cfg.use_row_indices = options.use_row_indices;
+  cfg.use_handoff_leases = options.use_handoff_leases;
+  return std::make_shared<MetalExecutionImplementation>(cfg);
 }
 
 }  // namespace benchmark_internal

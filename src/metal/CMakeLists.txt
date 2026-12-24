@@ -3,7 +3,10 @@ metallm_add_embedded_metal_library(
     metallm_kernels_embedded_cpp
     SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/embedding_rmsnorm.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear_bf16.metal"
     STD metal4.0
+    MIN_OS 26.1
+    FLAGS -O3 -fno-fast-math
 )
 
 target_sources(metallm PRIVATE

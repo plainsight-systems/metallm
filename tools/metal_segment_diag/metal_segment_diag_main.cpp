@@ -1,5 +1,5 @@
-// Local diagnostic runner for the Metal 4 Qwen3-0.6B embedding lookup and
-// layer 0 input RMSNorm segment. Built ONLY under METALLM_DIAGNOSTICS=ON.
+// Local diagnostic runner for Metal 4 Qwen3-0.6B embedding, normalization
+// and linear segments. Built only under METALLM_DIAGNOSTICS=ON.
 //
 // Exercises public caller (`InferenceEngine`, `Session`) and public
 // backend (`BatchExecutor`) contracts:
@@ -9,9 +9,7 @@
 //    reconfiguration).
 //  - Standalone and fused submissions, overlap, and budget admission.
 //    The optional --trace-leases diagnostic compares leases to Metal bindings.
-//  - Bounded BF16 tensor export (`residual.bin`, `normalized.bin`, `meta.json`)
-//    sized 1:1 with the reopened plan's `max_in_flight_submissions` and
-//    `max_batch_tokens` (zero numerical checks in C++).
+//  - Bounded activation and logit exports for external MLX-LM comparison.
 //  - Real caller `InferenceEngine` / `Session` lifetime, gated capture
 //    cancellation, overlap & backpressure protection, refusal with unconsumed
 //    `BatchCompletion` + same-completion retry, and immediate final-owner
@@ -34,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -48,6 +47,7 @@
 #include "core/alloc_diag.hpp"
 #include "core/checked.hpp"
 #include "core/errors.hpp"
+#include "inference/scheduler_internal.hpp"
 #include "metal/metal_internal.hpp"
 #include "metallm/inference/scheduler.hpp"
 #include "metallm/inference/session.hpp"
@@ -149,12 +149,21 @@ struct Options {
   fs::path model_dir;
   fs::path export_dir;
   fs::path wrong_archive_path;
+  fs::path x_file;
   std::string artifact_id;
+  std::string workload_name = "embed-norm0";
+  metal::DiagnosticSegment segment =
+      metal::DiagnosticSegment::kQwen3EmbeddingAndLayer0InputNorm;
   metal::KernelSelectionMode mode = metal::KernelSelectionMode::kFused;
   std::uint32_t max_batch = 64;
   std::uint32_t max_context = 256;
   std::uint32_t max_in_flight = 1;
   std::uint32_t command_slots = 0;
+  std::uint32_t ext_rows = 0;
+  std::uint32_t active_rows = 0;
+  bool use_row_indices = false;
+  bool use_handoff_leases = false;
+  bool minimal_backing = false;
   bool reopen = false;
   bool repair_archive = false;
   bool test_lifetime = false;
@@ -165,7 +174,61 @@ struct Options {
   bool engine_prompt_export = false;
   std::string prompt = "Hello";
   std::vector<std::uint32_t> ids;
+  std::vector<std::uint32_t> m_seq;
 };
+
+bool parse_workload(std::string_view name, metal::DiagnosticSegment& out) {
+  if (name == "embed-norm0") {
+    out = metal::DiagnosticSegment::kQwen3EmbeddingAndLayer0InputNorm;
+    return true;
+  }
+  if (name == "embed-qkv") {
+    out = metal::DiagnosticSegment::kQwen3EmbeddingToLayer0Qkv;
+    return true;
+  }
+  if (name == "qkv") {
+    out = metal::DiagnosticSegment::kQwen3Layer0Qkv;
+    return true;
+  }
+  if (name == "out") {
+    out = metal::DiagnosticSegment::kQwen3Layer0AttentionOutput;
+    return true;
+  }
+  if (name == "gu") {
+    out = metal::DiagnosticSegment::kQwen3Layer0GateUp;
+    return true;
+  }
+  if (name == "sw-sep") {
+    out = metal::DiagnosticSegment::kQwen3Layer0GateUpSeparateSwiGlu;
+    return true;
+  }
+  if (name == "sw-fused") {
+    out = metal::DiagnosticSegment::kQwen3Layer0GateUpFusedSwiGlu;
+    return true;
+  }
+  if (name == "sw-down") {
+    out = metal::DiagnosticSegment::kQwen3Layer0FusedSwiGluToDown;
+    return true;
+  }
+  if (name == "down") {
+    out = metal::DiagnosticSegment::kQwen3Layer0Down;
+    return true;
+  }
+  if (name == "vocab") {
+    out = metal::DiagnosticSegment::kQwen3TiedVocabulary;
+    return true;
+  }
+  if (name == "vocab-handoff") {
+    out = metal::DiagnosticSegment::kQwen3TiedVocabulary;
+    return true;
+  }
+  return false;
+}
+
+bool segment_uses_external_input(metal::DiagnosticSegment seg) noexcept {
+  return seg != metal::DiagnosticSegment::kQwen3EmbeddingAndLayer0InputNorm &&
+         seg != metal::DiagnosticSegment::kQwen3EmbeddingToLayer0Qkv;
+}
 
 std::vector<std::uint32_t> parse_csv_ids(std::string_view csv) {
   std::vector<std::uint32_t> out;
@@ -217,6 +280,35 @@ bool parse_args(int argc, char** argv, Options& opt) {
       auto v = next_val(arg);
       if (!v) return false;
       opt.artifact_id = std::string(*v);
+    } else if (arg == "--workload") {
+      auto v = next_val(arg);
+      if (!v) return false;
+      if (!parse_workload(*v, opt.segment)) {
+        std::cerr << "invalid --workload: " << *v << "\n";
+        return false;
+      }
+      opt.workload_name = std::string(*v);
+      opt.use_handoff_leases = (*v == "vocab-handoff");
+    } else if (arg == "--x-file") {
+      auto v = next_val(arg);
+      if (!v) return false;
+      opt.x_file = fs::path(*v);
+    } else if (arg == "--ext-rows") {
+      auto v = next_val(arg);
+      if (!v) return false;
+      opt.ext_rows = static_cast<std::uint32_t>(std::stoul(std::string(*v)));
+    } else if (arg == "--rows") {
+      auto v = next_val(arg);
+      if (!v) return false;
+      opt.active_rows = static_cast<std::uint32_t>(std::stoul(std::string(*v)));
+    } else if (arg == "--m-seq") {
+      auto v = next_val(arg);
+      if (!v) return false;
+      opt.m_seq = parse_csv_ids(*v);
+    } else if (arg == "--use-row-indices") {
+      opt.use_row_indices = true;
+    } else if (arg == "--minimal-backing") {
+      opt.minimal_backing = true;
     } else if (arg == "--variant") {
       auto v = next_val(arg);
       if (!v) return false;
@@ -283,18 +375,27 @@ bool parse_args(int argc, char** argv, Options& opt) {
   return true;
 }
 
-// Live capture slot sized 1:1 with the planned `max_in_flight_submissions`
-// (reconciled with `compute_shape_costs_from_program()`). Tool-only retained
-// exports for sequential MLX-LM file dumps are kept explicitly separate.
+// Tool-owned copy of a completed submission, retained across slot reuse.
 struct CaptureSlot {
   std::vector<std::byte> residual;
   std::vector<std::byte> normalized;
+  std::vector<std::byte> primary;
+  std::vector<std::byte> secondary;
+  std::vector<std::uint64_t> projected_turn_ids;
   std::uint64_t submission_id = 0;
   std::uint32_t token_count = 0;
   std::uint32_t hidden_size = 0;
+  std::uint32_t primary_cols = 0;
+  Encoding primary_encoding = Encoding::kBF16;
+  std::uint32_t secondary_cols = 0;
+  Encoding secondary_encoding = Encoding::kBF16;
   std::size_t captured_bytes = 0;
+  std::size_t primary_bytes = 0;
+  std::size_t secondary_bytes = 0;
+  std::size_t projected_turn_count = 0;
   metal::KernelSelectionMode resolved_mode =
       metal::KernelSelectionMode::kDefault;
+  bool dispatch_skipped = false;
   bool complete = false;
   bool overflow = false;
 };
@@ -317,6 +418,9 @@ struct CaptureState {
   struct InitSpec {
     std::size_t slot_count = 0;
     std::size_t max_bytes_per_tensor = 0;
+    std::size_t max_primary_bytes = 0;
+    std::size_t max_secondary_bytes = 0;
+    std::size_t max_projected_turns = 0;
   };
 
   void init(const InitSpec& spec) {
@@ -326,6 +430,9 @@ struct CaptureState {
     for (CaptureSlot& s : slots) {
       s.residual.resize(spec.max_bytes_per_tensor);
       s.normalized.resize(spec.max_bytes_per_tensor);
+      s.primary.resize(spec.max_primary_bytes);
+      s.secondary.resize(spec.max_secondary_bytes);
+      s.projected_turn_ids.resize(spec.max_projected_turns);
     }
     next_slot_cursor = 0;
     gate_enabled = false;
@@ -341,7 +448,13 @@ struct CaptureState {
       s.submission_id = 0;
       s.token_count = 0;
       s.hidden_size = 0;
+      s.primary_cols = 0;
+      s.secondary_cols = 0;
       s.captured_bytes = 0;
+      s.primary_bytes = 0;
+      s.secondary_bytes = 0;
+      s.projected_turn_count = 0;
+      s.dispatch_skipped = false;
       s.complete = false;
       s.overflow = false;
     }
@@ -433,42 +546,104 @@ struct CaptureState {
     // Read the live Metal output views AFTER any gate release so concurrent
     // overlap tests genuinely detect whether another submission clobbered live
     // GPU output buffers.
-    const auto elems =
-        internal::checked_mul(static_cast<std::uint64_t>(view.token_count),
-                              static_cast<std::uint64_t>(view.hidden_size));
-    const auto expected_u64 =
-        elems ? internal::checked_mul(*elems, 2ULL) : std::nullopt;
-
     const std::scoped_lock lock(self->mutex);
     target_slot->submission_id = view.submission_id;
     target_slot->token_count = view.token_count;
     target_slot->hidden_size = view.hidden_size;
+    target_slot->primary_cols = view.primary_cols;
+    target_slot->primary_encoding = view.primary_encoding;
+    target_slot->secondary_cols = view.secondary_cols;
+    target_slot->secondary_encoding = view.secondary_encoding;
     target_slot->resolved_mode = view.resolved_mode;
     target_slot->captured_bytes = 0;
+    target_slot->primary_bytes = 0;
+    target_slot->secondary_bytes = 0;
+    target_slot->projected_turn_count = 0;
+    target_slot->dispatch_skipped = view.dispatch_skipped;
     target_slot->complete = false;
     target_slot->overflow = false;
 
-    if (!expected_u64 || view.residual_bf16.size() != *expected_u64 ||
-        view.normalized_bf16.size() != *expected_u64) {
-      target_slot->overflow = true;
-      return;
+    if (!view.projected_turn_ids.empty()) {
+      if (view.projected_turn_ids.size() >
+          target_slot->projected_turn_ids.size()) {
+        target_slot->overflow = true;
+        return;
+      }
+      std::memcpy(target_slot->projected_turn_ids.data(),
+                  view.projected_turn_ids.data(),
+                  view.projected_turn_ids.size() * sizeof(std::uint64_t));
+      target_slot->projected_turn_count = view.projected_turn_ids.size();
     }
-    const auto expected_bytes = static_cast<std::size_t>(*expected_u64);
-    if (!do_record) {
+
+    if (!view.residual_bf16.empty() || !view.normalized_bf16.empty()) {
+      const auto elems =
+          internal::checked_mul(static_cast<std::uint64_t>(view.token_count),
+                                static_cast<std::uint64_t>(view.hidden_size));
+      const auto expected_u64 =
+          elems ? internal::checked_mul(*elems, 2ULL) : std::nullopt;
+      if (!expected_u64 || view.residual_bf16.size() != *expected_u64 ||
+          view.normalized_bf16.size() != *expected_u64) {
+        target_slot->overflow = true;
+        return;
+      }
+      const auto expected_bytes = static_cast<std::size_t>(*expected_u64);
       target_slot->captured_bytes = expected_bytes;
-      target_slot->complete = true;
-      return;
+      if (do_record) {
+        if (expected_bytes > target_slot->residual.size() ||
+            expected_bytes > target_slot->normalized.size()) {
+          target_slot->overflow = true;
+          return;
+        }
+        std::memcpy(target_slot->residual.data(), view.residual_bf16.data(),
+                    expected_bytes);
+        std::memcpy(target_slot->normalized.data(), view.normalized_bf16.data(),
+                    expected_bytes);
+      }
     }
-    if (expected_bytes > target_slot->residual.size() ||
-        expected_bytes > target_slot->normalized.size()) {
-      target_slot->overflow = true;
-      return;
+
+    if (view.primary_cols > 0) {
+      const std::uint64_t eb =
+          view.primary_encoding == Encoding::kF32 ? 4ULL : 2ULL;
+      const auto expected_p = internal::checked_mul(
+          static_cast<std::uint64_t>(view.token_count),
+          static_cast<std::uint64_t>(view.primary_cols) * eb);
+      if (!expected_p || view.primary_output.size() != *expected_p) {
+        target_slot->overflow = true;
+        return;
+      }
+      const auto p_bytes = static_cast<std::size_t>(*expected_p);
+      target_slot->primary_bytes = p_bytes;
+      if (do_record) {
+        if (p_bytes > target_slot->primary.size()) {
+          target_slot->overflow = true;
+          return;
+        }
+        std::memcpy(target_slot->primary.data(), view.primary_output.data(),
+                    p_bytes);
+      }
     }
-    std::memcpy(target_slot->residual.data(), view.residual_bf16.data(),
-                expected_bytes);
-    std::memcpy(target_slot->normalized.data(), view.normalized_bf16.data(),
-                expected_bytes);
-    target_slot->captured_bytes = expected_bytes;
+
+    if (view.secondary_cols > 0) {
+      const std::uint64_t eb =
+          view.secondary_encoding == Encoding::kF32 ? 4ULL : 2ULL;
+      const auto expected_s = internal::checked_mul(
+          static_cast<std::uint64_t>(view.token_count),
+          static_cast<std::uint64_t>(view.secondary_cols) * eb);
+      if (!expected_s || view.secondary_output.size() != *expected_s) {
+        target_slot->overflow = true;
+        return;
+      }
+      const auto s_bytes = static_cast<std::size_t>(*expected_s);
+      target_slot->secondary_bytes = s_bytes;
+      if (do_record) {
+        if (s_bytes > target_slot->secondary.size()) {
+          target_slot->overflow = true;
+          return;
+        }
+        std::memcpy(target_slot->secondary.data(), view.secondary_output.data(),
+                    s_bytes);
+      }
+    }
     target_slot->complete = true;
   }
 };
@@ -497,19 +672,28 @@ class SegmentObserverExecutor final : public inference::BatchExecutor {
     std::uint64_t submission_id = 0;
     std::uint32_t output_slot = UINT32_MAX;
     std::uint32_t staging_slot = UINT32_MAX;
-    std::array<std::uint32_t, 2> output_ids{UINT32_MAX, UINT32_MAX};
+    std::array<std::uint32_t, 4> output_ids{UINT32_MAX, UINT32_MAX, UINT32_MAX,
+                                            UINT32_MAX};
     std::uint32_t output_count = 0;
-    std::array<std::uint32_t, 2> staging_ids{UINT32_MAX, UINT32_MAX};
+    std::array<std::uint32_t, 4> staging_ids{UINT32_MAX, UINT32_MAX, UINT32_MAX,
+                                             UINT32_MAX};
     std::uint32_t staging_count = 0;
+  };
+
+  struct OverrideItem {
+    std::span<const std::uint32_t> ids;
+    std::uint32_t row_count = 0;
   };
 
   explicit SegmentObserverExecutor(
       std::shared_ptr<const inference::BatchExecutor> inner,
-      std::uint32_t vocab_size,
-      const runtime::PreparedModel* fallback_prepared = nullptr)
+      std::uint32_t invalid_id_value,
+      const runtime::PreparedModel* fallback_prepared = nullptr,
+      bool external_no_indices = false)
       : inner_(std::move(inner)),
-        bad_id_buf_{vocab_size},
-        fallback_prepared_(fallback_prepared) {
+        bad_id_buf_{invalid_id_value},
+        fallback_prepared_(fallback_prepared),
+        external_no_indices_(external_no_indices) {
     if (fallback_prepared_ != nullptr) {
       for (const runtime::ScratchPlacement& p :
            fallback_prepared_->plan().scratch_layout().placements) {
@@ -556,7 +740,18 @@ class SegmentObserverExecutor final : public inference::BatchExecutor {
   void push_override_ids(std::span<const std::uint32_t> ids) {
     const std::scoped_lock lock(mutex_);
     if (override_count_ < override_queue_.size()) {
-      override_queue_[override_tail_] = ids;
+      override_queue_[override_tail_] = OverrideItem{
+          .ids = ids, .row_count = static_cast<std::uint32_t>(ids.size())};
+      override_tail_ = (override_tail_ + 1U) % override_queue_.size();
+      ++override_count_;
+    }
+  }
+
+  void push_override_rows(std::uint32_t rows) {
+    const std::scoped_lock lock(mutex_);
+    if (override_count_ < override_queue_.size()) {
+      override_queue_[override_tail_] =
+          OverrideItem{.ids = {}, .row_count = rows};
       override_tail_ = (override_tail_ + 1U) % override_queue_.size();
       ++override_count_;
     }
@@ -610,13 +805,13 @@ class SegmentObserverExecutor final : public inference::BatchExecutor {
   Result<void> submit_batch(
       const inference::BatchSubmission& submission,
       inference::BatchCompletion&& completion) const noexcept override {
-    std::span<const std::uint32_t> override_ids;
+    OverrideItem override_item{};
     bool has_override = false;
     RefusalProbe probe = RefusalProbe::kNone;
     {
       const std::scoped_lock lock(mutex_);
       if (override_count_ > 0) {
-        override_ids = override_queue_[override_head_];
+        override_item = override_queue_[override_head_];
         override_head_ = (override_head_ + 1U) % override_queue_.size();
         --override_count_;
         has_override = true;
@@ -645,9 +840,8 @@ class SegmentObserverExecutor final : public inference::BatchExecutor {
     inference::BatchRow effective_row{};
     if (has_override && !submission.rows.empty()) {
       effective_row = submission.rows[0];
-      effective_row.input_tokens = override_ids;
-      effective_row.valid_tokens =
-          static_cast<std::uint32_t>(override_ids.size());
+      effective_row.input_tokens = override_item.ids;
+      effective_row.valid_tokens = override_item.row_count;
       effective_row.padded_tokens = effective_row.valid_tokens;
       effective_sub.rows =
           std::span<const inference::BatchRow>(&effective_row, 1U);
@@ -663,12 +857,21 @@ class SegmentObserverExecutor final : public inference::BatchExecutor {
       std::array<inference::BatchScratchLease, 4> dup_leases{};
       if (probe == RefusalProbe::kInvalidToken && !effective_sub.rows.empty()) {
         bad_row = effective_sub.rows[0];
-        bad_row.input_tokens = bad_id_buf_;
-        bad_row.valid_tokens = 1;
-        bad_row.padded_tokens = 1;
+        if (external_no_indices_) {
+          // Mismatched input_tokens length triggers kInvalidArgument.
+          bad_row.input_tokens = bad_id_buf_;
+          bad_row.valid_tokens = 2;
+          bad_row.padded_tokens = 2;
+          bad_sub.total_valid_tokens = 2;
+          bad_sub.total_padded_tokens = 2;
+        } else {
+          bad_row.input_tokens = bad_id_buf_;
+          bad_row.valid_tokens = 1;
+          bad_row.padded_tokens = 1;
+          bad_sub.total_valid_tokens = 1;
+          bad_sub.total_padded_tokens = 1;
+        }
         bad_sub.rows = std::span<const inference::BatchRow>(&bad_row, 1U);
-        bad_sub.total_valid_tokens = 1;
-        bad_sub.total_padded_tokens = 1;
       } else if (probe == RefusalProbe::kMissingLease) {
         bad_sub.scratch_leases = {};
       } else if (probe == RefusalProbe::kDuplicateLease &&
@@ -758,16 +961,17 @@ class SegmentObserverExecutor final : public inference::BatchExecutor {
   std::shared_ptr<const inference::BatchExecutor> inner_;
   std::array<std::uint32_t, 1> bad_id_buf_{0};
   const runtime::PreparedModel* fallback_prepared_ = nullptr;
-  std::array<inference::BatchScratchLease, 8> fallback_leases_{};
+  bool external_no_indices_ = false;
+  std::array<inference::BatchScratchLease, 16> fallback_leases_{};
   std::size_t fallback_lease_count_ = 0;
 
   mutable std::mutex mutex_;
   mutable std::condition_variable cv_;
-  mutable std::array<std::span<const std::uint32_t>, 4> override_queue_{};
+  mutable std::array<OverrideItem, 16> override_queue_{};
   mutable std::size_t override_head_ = 0;
   mutable std::size_t override_tail_ = 0;
   mutable std::size_t override_count_ = 0;
-  mutable std::array<std::uint64_t, 8> override_sub_ids_{};
+  mutable std::array<std::uint64_t, 16> override_sub_ids_{};
   mutable std::size_t override_sub_id_count_ = 0;
   mutable RefusalProbe refusal_probe_ = RefusalProbe::kNone;
   mutable bool refusal_probe_passed_ = false;
@@ -792,29 +996,18 @@ bool write_binary(const fs::path& path, std::span<const std::byte> data) {
 bool export_capture_slot(const fs::path& export_dir, const CaptureSlot& cap,
                          std::span<const std::uint32_t> ids,
                          std::string_view plan_id,
-                         const std::vector<std::string>& program_assets) {
+                         const std::vector<std::string>& program_assets,
+                         const Options& opt,
+                         std::uint32_t effective_ext_rows = 0) {
   if (!cap.complete || cap.overflow) {
     std::cerr << "refusing export: capture incomplete or overflowed "
                  "(complete="
               << cap.complete << " overflow=" << cap.overflow << ")\n";
     return false;
   }
-  if (cap.token_count != ids.size()) {
+  if (!ids.empty() && cap.token_count != ids.size()) {
     std::cerr << "refusing export: captured token_count (" << cap.token_count
               << ") != input ids count (" << ids.size() << ")\n";
-    return false;
-  }
-  const auto elems =
-      internal::checked_mul(static_cast<std::uint64_t>(cap.token_count),
-                            static_cast<std::uint64_t>(cap.hidden_size));
-  const auto expected_u64 =
-      elems ? internal::checked_mul(*elems, 2ULL) : std::nullopt;
-  if (!expected_u64 || cap.captured_bytes != *expected_u64 ||
-      cap.captured_bytes > cap.residual.size() ||
-      cap.captured_bytes > cap.normalized.size()) {
-    std::cerr << "refusing export: checked byte length mismatch ("
-              << cap.captured_bytes << " vs allocated " << cap.residual.size()
-              << ")\n";
     return false;
   }
 
@@ -824,22 +1017,71 @@ bool export_capture_slot(const fs::path& export_dir, const CaptureSlot& cap,
     std::cerr << "failed to create export dir: " << export_dir << "\n";
     return false;
   }
-  if (!write_binary(export_dir / "residual.bin",
-                    std::span<const std::byte>(cap.residual.data(),
-                                               cap.captured_bytes)) ||
-      !write_binary(export_dir / "normalized.bin",
-                    std::span<const std::byte>(cap.normalized.data(),
-                                               cap.captured_bytes))) {
-    std::cerr << "failed to write binary exports\n";
-    return false;
+  if (cap.captured_bytes > 0) {
+    if (cap.captured_bytes > cap.residual.size() ||
+        cap.captured_bytes > cap.normalized.size()) {
+      std::cerr << "refusing export: residual/norm byte length mismatch\n";
+      return false;
+    }
+    if (!write_binary(export_dir / "residual.bin",
+                      std::span<const std::byte>(cap.residual.data(),
+                                                 cap.captured_bytes)) ||
+        !write_binary(export_dir / "normalized.bin",
+                      std::span<const std::byte>(cap.normalized.data(),
+                                                 cap.captured_bytes))) {
+      std::cerr << "failed to write residual/normalized binary exports\n";
+      return false;
+    }
   }
+  if (cap.primary_bytes > 0) {
+    if (cap.primary_bytes > cap.primary.size() ||
+        !write_binary(export_dir / "primary.bin",
+                      std::span<const std::byte>(cap.primary.data(),
+                                                 cap.primary_bytes))) {
+      std::cerr << "failed to write primary binary export\n";
+      return false;
+    }
+  }
+  if (cap.secondary_bytes > 0) {
+    if (cap.secondary_bytes > cap.secondary.size() ||
+        !write_binary(export_dir / "secondary.bin",
+                      std::span<const std::byte>(cap.secondary.data(),
+                                                 cap.secondary_bytes))) {
+      std::cerr << "failed to write secondary binary export\n";
+      return false;
+    }
+  }
+  auto enc_str = [](Encoding e) -> const char* {
+    return e == Encoding::kF32 ? "f32" : "bf16";
+  };
   std::ofstream meta(export_dir / "meta.json", std::ios::trunc);
   if (!meta) {
     return false;
   }
   meta << "{\n";
+  meta << "  \"workload\": \"" << opt.workload_name << "\",\n";
   meta << "  \"token_count\": " << cap.token_count << ",\n";
   meta << "  \"hidden_size\": " << cap.hidden_size << ",\n";
+  meta << "  \"primary_cols\": " << cap.primary_cols << ",\n";
+  meta << "  \"primary_encoding\": \"" << enc_str(cap.primary_encoding)
+       << "\",\n";
+  meta << "  \"secondary_cols\": " << cap.secondary_cols << ",\n";
+  meta << "  \"secondary_encoding\": \"" << enc_str(cap.secondary_encoding)
+       << "\",\n";
+  meta << "  \"use_row_indices\": " << (opt.use_row_indices ? "true" : "false")
+       << ",\n";
+  meta << "  \"use_handoff_leases\": "
+       << (opt.use_handoff_leases ? "true" : "false") << ",\n";
+  meta << "  \"dispatch_skipped\": "
+       << (cap.dispatch_skipped ? "true" : "false") << ",\n";
+  meta << "  \"projected_turn_ids\": [";
+  for (std::size_t i = 0; i < cap.projected_turn_count; ++i) {
+    if (i > 0) meta << ", ";
+    meta << cap.projected_turn_ids[i];
+  }
+  meta << "],\n";
+  meta << "  \"external_input_rows\": " << effective_ext_rows << ",\n";
+  meta << "  \"x_file\": \"" << opt.x_file.string() << "\",\n";
   meta << "  \"resolved_mode\": \""
        << metal::kernel_selection_mode_name(cap.resolved_mode) << "\",\n";
   meta << "  \"plan_id\": \"" << plan_id << "\",\n";
@@ -1063,10 +1305,16 @@ bool verify_lease_trace_matches(const SegmentObserverExecutor& observer,
                                                   l.output_count);
     const std::span<const std::uint32_t> stg_span(l.staging_ids.data(),
                                                   l.staging_count);
-    const bool match = contains(out_span, b.residual_buffer_id) &&
-                       contains(out_span, b.norm_out_buffer_id) &&
-                       contains(stg_span, b.params_buffer_id) &&
-                       contains(stg_span, b.token_ids_buffer_id);
+    const bool match =
+        (b.residual_buffer_id == 0 ||
+         contains(out_span, b.residual_buffer_id)) &&
+        (b.norm_out_buffer_id == 0 ||
+         contains(out_span, b.norm_out_buffer_id)) &&
+        (b.primary_buffer_id == 0 || contains(out_span, b.primary_buffer_id)) &&
+        (b.secondary_buffer_id == 0 ||
+         contains(out_span, b.secondary_buffer_id)) &&
+        contains(stg_span, b.params_buffer_id) &&
+        contains(stg_span, b.token_ids_buffer_id);
     std::cout << "lease_trace[" << i << "]: sub=" << b.submission_id
               << " cmd_slot=" << b.command_slot
               << " leased_out(slot=" << l.output_slot
@@ -1097,27 +1345,10 @@ struct AllocProbeContext {
   const std::shared_ptr<inference::InferenceEngine>& engine;
   CaptureState& capture;
   std::uint32_t plan_max_batch = 64;
+  std::uint32_t effective_ext_rows = 0;
 };
 
-int run_alloc_probe(const AllocProbeContext& ctx) {
-  const Options& opt = ctx.opt;
-  const models::ResolvedModel& resolved = ctx.resolved;
-  const auto& prepared_tok = ctx.prepared_tok;
-  const auto& prepared = ctx.prepared;
-  const auto& batch_exec = ctx.batch_exec;
-  const auto& observer_a = ctx.observer_a;
-  const auto& engine = ctx.engine;
-  CaptureState& capture = ctx.capture;
-  const std::uint32_t plan_max_batch = ctx.plan_max_batch;
-  inference::GenerationOptions default_gen_opts;
-  default_gen_opts.max_output_tokens = 16;
-
-  auto* mtl_dev = MTL::CreateSystemDefaultDevice();
-  if (mtl_dev == nullptr) {
-    std::cerr << "alloc_probe: no Metal device\n";
-    return 1;
-  }
-
+bool run_alloc_positive_controls(MTL::Device* mtl_dev) {
   // Positive control 1: C `malloc` + `realloc` via interposer (exit 2 if
   // `DYLD_INSERT_LIBRARIES` was omitted).
   {
@@ -1143,13 +1374,12 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
     const std::uint64_t c_bytes =
         g_c_interpose_bytes.load(std::memory_order_relaxed);
     if (c_calls < 2 || c_bytes < 256) {
-      mtl_dev->release();
       std::cerr << "alloc_probe: C INTERPOSER POSITIVE CONTROL FAILED "
                    "(c_calls="
                 << c_calls << ", c_bytes=" << c_bytes
                 << "; run with DYLD_INSERT_LIBRARIES="
                    "libmetallm_alloc_interpose.dylib)\n";
-      return 2;
+      return false;
     }
     std::cout << "alloc_probe: control_c_interpose calls=" << c_calls
               << " bytes=" << c_bytes << " PASS\n";
@@ -1173,9 +1403,8 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
     const std::uint64_t n_bytes =
         g_cpp_new_bytes.load(std::memory_order_relaxed);
     if (n_calls < 1 || n_bytes < 128) {
-      mtl_dev->release();
       std::cerr << "alloc_probe: C++ NEW POSITIVE CONTROL FAILED\n";
-      return 2;
+      return false;
     }
     std::cout << "alloc_probe: control_cpp_new calls=" << n_calls
               << " bytes=" << n_bytes << " PASS\n";
@@ -1191,9 +1420,8 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
           *mtl_dev, 4096ULL, MTL::ResourceStorageModeShared);
       if (!tmp_buf) {
         diag::end_window();
-        mtl_dev->release();
         std::cerr << "alloc_probe: device control buffer alloc failed\n";
-        return 2;
+        return false;
       }
       tmp_buf.reset();
     }
@@ -1204,9 +1432,8 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
                                             [static_cast<std::size_t>(
                                                 diag::AllocPhase::kControl)];
     if (ctrl_b.device_alloc_calls < 1 || ctrl_b.device_alloc_bytes < 4096ULL) {
-      mtl_dev->release();
       std::cerr << "alloc_probe: DEVICE BACKING POSITIVE CONTROL FAILED\n";
-      return 2;
+      return false;
     }
     std::cout << "alloc_probe: control_device_backing calls="
               << ctrl_b.device_alloc_calls
@@ -1219,9 +1446,8 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
     auto raw_alloc = metal::detail::own_mtl(mtl_dev->newCommandAllocator());
     auto raw_cb = metal::detail::own_mtl(mtl_dev->newCommandBuffer());
     if (!raw_alloc || !raw_cb) {
-      mtl_dev->release();
       std::cerr << "alloc_probe: command-heap control creation failed\n";
-      return 2;
+      return false;
     }
     const std::uint64_t before_sz =
         static_cast<std::uint64_t>(raw_alloc->allocatedSize());
@@ -1235,15 +1461,983 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
     const std::uint64_t after_sz =
         static_cast<std::uint64_t>(raw_alloc->allocatedSize());
     if (after_sz <= before_sz) {
-      mtl_dev->release();
       std::cerr << "alloc_probe: COMMAND-HEAP POSITIVE CONTROL FAILED "
                    "(before="
                 << before_sz << ", after=" << after_sz << ")\n";
-      return 2;
+      return false;
     }
     std::cout << "alloc_probe: control_command_heap before=" << before_sz
               << "B after=" << after_sz << "B delta=" << (after_sz - before_sz)
               << "B PASS\n";
+  }
+  return true;
+}
+
+struct HandoffCompletionLatch {
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::uint64_t completed_id = 0;
+  std::uint64_t completion_count = 0;
+  inference::BatchCompletionStatus status{};
+  std::array<inference::BatchRowOutcome, 16> outcomes{};
+
+  void reset() {
+    const std::scoped_lock lock(mutex);
+    completed_id = 0;
+    completion_count = 0;
+    status = inference::BatchCompletionStatus{};
+    for (auto& o : outcomes) {
+      o = inference::BatchRowOutcome{};
+    }
+  }
+
+  static void on_complete(
+      void* ctx, inference::BatchSubmissionKey key,
+      const inference::BatchCompletionStatus& completion) noexcept {
+    auto* self = static_cast<HandoffCompletionLatch*>(ctx);
+    const std::scoped_lock lock(self->mutex);
+    self->status = completion;
+    self->completed_id = key.id;
+    ++self->completion_count;
+    self->cv.notify_all();
+  }
+
+  bool wait_for_id(std::uint64_t target_id) {
+    std::unique_lock lock(mutex);
+    return cv.wait_for(lock, kBoundedWaitTimeout,
+                       [&]() noexcept { return completed_id == target_id; });
+  }
+};
+
+// Stand-in prefill producer for exercising the real `InferenceEngine` and
+// `HostScheduler` end-to-end with the real `MetalBatchExecutor` on
+// `kProjectAndSample` without modifying scheduler semantics:
+//  - On `kPrefill`: writes each turn's assigned MLX-LM final hidden row into
+//    the scheduler's actual leased `BatchRow::handoff_lease` and completes
+//    prefill without manufacturing any token.
+//  - On `kProjectAndSample`: verifies zero consumed tokens and forwards the
+//    unmodified `BatchSubmission` straight to `MetalBatchExecutor`.
+class HandoffStandInExecutor final : public inference::BatchExecutor {
+ public:
+  HandoffStandInExecutor(std::shared_ptr<const inference::BatchExecutor> inner,
+                         std::shared_ptr<const runtime::PreparedModel> prepared,
+                         std::span<const std::byte> source_rows_bf16,
+                         std::uint32_t row_bytes,
+                         std::span<const std::uint32_t> turn_source_rows)
+      : inner_(std::move(inner)),
+        prepared_(std::move(prepared)),
+        source_rows_bf16_(source_rows_bf16),
+        row_bytes_(row_bytes),
+        turn_source_rows_(turn_source_rows.begin(), turn_source_rows.end()) {}
+
+  inference::BatchCapabilities capabilities() const override {
+    return inner_->capabilities();
+  }
+
+  struct ObservedProjection {
+    std::uint64_t submission_id = 0;
+    std::vector<std::uint64_t> turn_ids;
+    std::vector<std::uint32_t> source_rows;
+  };
+
+  std::vector<ObservedProjection> observed_projections() const {
+    const std::scoped_lock lock(mutex_);
+    return projections_;
+  }
+
+  bool saw_protocol_error() const {
+    const std::scoped_lock lock(mutex_);
+    return protocol_error_;
+  }
+
+  Result<void> submit_batch(
+      const inference::BatchSubmission& submission,
+      inference::BatchCompletion&& completion) const override {
+    if (submission.phase == runtime::ExecutionPhase::kPrefill) {
+      std::span<inference::BatchRowOutcome> outcomes = completion.outcomes();
+      if (outcomes.size() < submission.rows.size()) {
+        const std::scoped_lock lock(mutex_);
+        protocol_error_ = true;
+        return internal::fail_static(Stage::kInference,
+                                     ErrorCode::kInconsistent,
+                                     "prefill outcomes span too small");
+      }
+      for (std::size_t i = 0; i < submission.rows.size(); ++i) {
+        const inference::BatchRow& row = submission.rows[i];
+        std::uint32_t src_row = 0;
+        {
+          const std::scoped_lock lock(mutex_);
+          auto it = turn_to_row_.find(row.turn_id);
+          if (it == turn_to_row_.end()) {
+            const std::size_t idx =
+                next_turn_ordinal_++ % turn_source_rows_.size();
+            src_row = turn_source_rows_[idx];
+            turn_to_row_.emplace(row.turn_id, src_row);
+          } else {
+            src_row = it->second;
+          }
+        }
+        if (row.is_final_chunk) {
+          if (!row.handoff_lease.has_value()) {
+            const std::scoped_lock lock(mutex_);
+            protocol_error_ = true;
+            return internal::fail_static(
+                Stage::kInference, ErrorCode::kInconsistent,
+                "final prefill chunk missing scheduler handoff_lease");
+          }
+          const std::size_t byte_off =
+              static_cast<std::size_t>(src_row) * row_bytes_;
+          if (byte_off + row_bytes_ > source_rows_bf16_.size()) {
+            return internal::fail_static(Stage::kInference,
+                                         ErrorCode::kInvalidArgument,
+                                         "source row index out of range");
+          }
+          auto w = metal::write_diagnostic_handoff_row(
+              *prepared_, *row.handoff_lease,
+              source_rows_bf16_.subspan(byte_off, row_bytes_));
+          if (!w) {
+            const std::scoped_lock lock(mutex_);
+            protocol_error_ = true;
+            return w;
+          }
+        }
+        outcomes[i].turn_id = row.turn_id;
+        outcomes[i].slot_index = row.slot_index;
+        outcomes[i].processed_position = row.start_position + row.valid_tokens;
+        outcomes[i].produced_token = false;
+        outcomes[i].has_next_token_logits = false;
+        outcomes[i].storage_generation = row.private_state.storage_generation;
+        for (inference::BatchStateOwnerOutcome& so : outcomes[i].state_owners) {
+          so.processed_position = outcomes[i].processed_position;
+          so.earliest_retained_position = 0;
+          so.checkpoint_count = 0;
+          so.populated = true;
+        }
+      }
+      inference::BatchCompletionStatus ok_status;
+      ok_status.ok = true;
+      completion.complete(ok_status);
+      return {};
+    }
+
+    if (submission.phase == runtime::ExecutionPhase::kProjectAndSample) {
+      ObservedProjection obs;
+      obs.submission_id = submission.submission_id;
+      if (submission.total_valid_tokens != 0 ||
+          submission.total_padded_tokens != 0) {
+        const std::scoped_lock lock(mutex_);
+        protocol_error_ = true;
+      }
+      for (const inference::BatchRow& row : submission.rows) {
+        if (row.phase != inference::BatchRowPhase::kProjectAndSample ||
+            !row.input_tokens.empty() || row.valid_tokens != 0 ||
+            row.padded_tokens != 0) {
+          const std::scoped_lock lock(mutex_);
+          protocol_error_ = true;
+        }
+        if (!row.uses_retained_logits) {
+          obs.turn_ids.push_back(row.turn_id);
+          const std::scoped_lock lock(mutex_);
+          const auto it = turn_to_row_.find(row.turn_id);
+          obs.source_rows.push_back(it != turn_to_row_.end() ? it->second : 0U);
+        }
+      }
+      {
+        const std::scoped_lock lock(mutex_);
+        projections_.push_back(std::move(obs));
+      }
+      auto result = inner_->submit_batch(submission, std::move(completion));
+      if (!result) {
+        const std::scoped_lock lock(mutex_);
+        protocol_error_ = true;
+      }
+      return result;
+    }
+
+    return inner_->submit_batch(submission, std::move(completion));
+  }
+
+ private:
+  std::shared_ptr<const inference::BatchExecutor> inner_;
+  std::shared_ptr<const runtime::PreparedModel> prepared_;
+  std::span<const std::byte> source_rows_bf16_;
+  std::uint32_t row_bytes_ = 0;
+  std::vector<std::uint32_t> turn_source_rows_;
+
+  mutable std::mutex mutex_;
+  mutable std::size_t next_turn_ordinal_ = 0;
+  mutable std::map<std::uint64_t, std::uint32_t> turn_to_row_;
+  mutable std::vector<ObservedProjection> projections_;
+  mutable bool protocol_error_ = false;
+};
+
+struct HandoffSuiteContext {
+  const Options& opt;
+  const models::ResolvedModel& resolved;
+  const std::shared_ptr<const tokenizer::PreparedTokenizer>& prepared_tok;
+  const std::shared_ptr<const runtime::PreparedModel>& prepared;
+  const std::shared_ptr<const inference::BatchExecutor>& batch_exec;
+  const runtime::ExecutionPlan& exec_plan;
+  CaptureState& capture;
+  std::span<const std::byte> source_rows_bf16;
+  std::uint32_t source_row_count = 0;
+  std::uint32_t plan_max_batch = 16;
+};
+
+int run_projection_handoff_suite(const HandoffSuiteContext& ctx) {
+  const Options& opt = ctx.opt;
+  const std::uint32_t hidden =
+      static_cast<std::uint32_t>(ctx.resolved.hidden_size);
+  const std::uint32_t row_bytes = hidden * 2U;
+  if (ctx.source_rows_bf16.size() < static_cast<std::size_t>(row_bytes) * 60U) {
+    std::cerr << "vocab-handoff requires --x-file with at least 60 BF16 rows\n";
+    return 1;
+  }
+
+  // Collect planned projection workspace + staging leases (slot 0) and planned
+  // per-turn `kHandoff` leases from the immutable assessed `LoadPlan`.
+  std::vector<inference::BatchScratchLease> base_proj_leases;
+  std::vector<inference::BatchScratchLease> handoff_leases;
+  for (const runtime::ScratchPlacement& p :
+       ctx.prepared->plan().scratch_layout().placements) {
+    if (p.target != runtime::ExecutionTarget::kMetal) {
+      continue;
+    }
+    inference::BatchScratchLease lease{
+        .buffer_id = p.buffer_id,
+        .arena_id = p.arena_id,
+        .offset = p.offset,
+        .size_bytes = p.size_bytes,
+        .phase = p.phase,
+        .target = p.target,
+        .role = p.role,
+        .slot_index = p.slot_index,
+    };
+    if (p.phase == runtime::ExecutionPhase::kProjectAndSample &&
+        p.slot_index == 0U &&
+        (p.role == runtime::ScratchBufferRole::kOutputHandoff ||
+         p.role == runtime::ScratchBufferRole::kStaging)) {
+      base_proj_leases.push_back(lease);
+    } else if (p.phase == runtime::ExecutionPhase::kHandoff &&
+               p.role == runtime::ScratchBufferRole::kOutputHandoff) {
+      handoff_leases.push_back(lease);
+    }
+  }
+  std::sort(
+      handoff_leases.begin(), handoff_leases.end(),
+      [](const auto& a, const auto& b) { return a.slot_index < b.slot_index; });
+  if (handoff_leases.size() < 4U) {
+    std::cerr << "vocab-handoff requires at least 4 planned handoff slots (got "
+              << handoff_leases.size() << ")\n";
+    return 1;
+  }
+
+  auto stage_row = [&](std::size_t handoff_slot,
+                       std::uint32_t src_row_idx) -> bool {
+    const std::size_t off = static_cast<std::size_t>(src_row_idx) * row_bytes;
+    auto ok = metal::write_diagnostic_handoff_row(
+        *ctx.prepared, handoff_leases[handoff_slot],
+        ctx.source_rows_bf16.subspan(off, row_bytes));
+    if (!ok) {
+      std::cerr << "write_diagnostic_handoff_row failed: "
+                << ok.error().detail.view() << "\n";
+      return false;
+    }
+    return true;
+  };
+
+  HandoffCompletionLatch latch;
+  std::uint64_t next_sub_id = 1000;
+  // Probe cold and steady-state execution before either correctness scenario.
+  if (opt.alloc_probe) {
+    // Initialize inputs without submitting work on the executor being measured.
+    constexpr std::array<std::uint32_t, 5> input_rows = {3, 17, 29, 41, 53};
+    for (std::size_t i = 0;
+         i < std::min(input_rows.size(), handoff_leases.size()); ++i) {
+      if (!stage_row(i, input_rows[i])) {
+        return 1;
+      }
+    }
+    auto* mtl_dev = MTL::CreateSystemDefaultDevice();
+    if (mtl_dev == nullptr) {
+      std::cerr << "alloc_probe: no Metal device\n";
+      return 1;
+    }
+    if (!run_alloc_positive_controls(mtl_dev)) {
+      mtl_dev->release();
+      return 2;
+    }
+
+    const auto primed_sizes =
+        metal::detail::query_metal_executor_allocator_sizes(*ctx.batch_exec);
+    std::cout << "alloc_probe: primed_command_heaps slots="
+              << primed_sizes.size() << " total=" << sum_u64(primed_sizes)
+              << "B\n";
+
+    // Pre-build reusable steady-state submissions outside measurement windows.
+    std::vector<inference::BatchScratchLease> leases_m1 = base_proj_leases;
+    leases_m1.push_back(handoff_leases[0]);
+    std::vector<inference::BatchScratchLease> leases_m2 = base_proj_leases;
+    leases_m2.push_back(handoff_leases[0]);
+    leases_m2.push_back(handoff_leases[1]);
+    std::vector<inference::BatchScratchLease> leases_m5 = base_proj_leases;
+    for (std::size_t h = 0; h < 5U && h < handoff_leases.size(); ++h) {
+      leases_m5.push_back(handoff_leases[h]);
+    }
+
+    std::array<inference::BatchRow, 5> rows_buf{};
+    for (std::size_t h = 0; h < 5U && h < handoff_leases.size(); ++h) {
+      rows_buf[h].turn_id = 1000ULL + h;
+      rows_buf[h].slot_index = static_cast<std::uint32_t>(h);
+      rows_buf[h].phase = inference::BatchRowPhase::kProjectAndSample;
+      rows_buf[h].sample_next_token = true;
+      rows_buf[h].handoff_lease = handoff_leases[h];
+    }
+    std::array<inference::BatchRow, 2> retained_rows{};
+    retained_rows[0].turn_id = 2001ULL;
+    retained_rows[0].phase = inference::BatchRowPhase::kProjectAndSample;
+    retained_rows[0].uses_retained_logits = true;
+    retained_rows[1].turn_id = 2002ULL;
+    retained_rows[1].phase = inference::BatchRowPhase::kProjectAndSample;
+    retained_rows[1].uses_retained_logits = true;
+
+    inference::BatchRow missing_row{};
+    missing_row.turn_id = 3001ULL;
+    missing_row.phase = inference::BatchRowPhase::kProjectAndSample;
+    missing_row.uses_retained_logits = false;
+    missing_row.handoff_lease = std::nullopt;
+
+    ctx.capture.record_bytes = false;
+
+    auto run_one =
+        [&](std::span<const inference::BatchRow> rspan,
+            std::span<const inference::BatchScratchLease> lspan) -> bool {
+      const std::uint64_t sid = next_sub_id++;
+      latch.reset();
+      inference::BatchSubmission sub{};
+      sub.submission_id = sid;
+      sub.model = &ctx.resolved;
+      sub.prepared_model = ctx.prepared.get();
+      sub.target = runtime::ExecutionTarget::kMetal;
+      sub.phase = runtime::ExecutionPhase::kProjectAndSample;
+      sub.rows = rspan;
+      sub.scratch_leases = lspan;
+      auto comp = inference::scheduler_internal::BatchCompletionFactory::make(
+          &latch, &HandoffCompletionLatch::on_complete,
+          inference::BatchSubmissionKey{.slot = 0, .id = sid},
+          std::span<inference::BatchRowOutcome>(latch.outcomes.data(),
+                                                rspan.size()));
+      auto res = ctx.batch_exec->submit_batch(sub, std::move(comp));
+      return res && latch.wait_for_id(sid) && latch.completion_count == 1U &&
+             !latch.status.ok &&
+             latch.status.error_code == ErrorCode::kUnsupported;
+    };
+
+    auto measure_window = [&](std::string_view label, auto&& fn) -> bool {
+      const std::uint64_t dev_before = mtl_dev->currentAllocatedSize();
+      const std::uint64_t heap_before = sum_u64(
+          metal::detail::query_metal_executor_allocator_sizes(*ctx.batch_exec));
+      diag::reset_stats();
+      g_c_interpose_calls.store(0, std::memory_order_relaxed);
+      g_c_interpose_bytes.store(0, std::memory_order_relaxed);
+      g_cpp_new_calls.store(0, std::memory_order_relaxed);
+      g_cpp_new_bytes.store(0, std::memory_order_relaxed);
+      diag::begin_window();
+      const bool fn_ok = fn();
+      diag::end_window();
+      const diag::AllocSnapshot snap = diag::snapshot_stats();
+      const std::uint64_t dev_after = mtl_dev->currentAllocatedSize();
+      const std::uint64_t heap_after = sum_u64(
+          metal::detail::query_metal_executor_allocator_sizes(*ctx.batch_exec));
+      const std::int64_t dev_delta = static_cast<std::int64_t>(dev_after) -
+                                     static_cast<std::int64_t>(dev_before);
+      const std::int64_t heap_delta = static_cast<std::int64_t>(heap_after) -
+                                      static_cast<std::int64_t>(heap_before);
+      const std::uint64_t new_calls =
+          g_cpp_new_calls.load(std::memory_order_relaxed);
+      const std::uint64_t new_bytes =
+          g_cpp_new_bytes.load(std::memory_order_relaxed);
+
+      std::uint64_t m_calls = 0;
+      std::uint64_t m_bytes = 0;
+      std::uint64_t bg_calls = 0;
+      std::uint64_t bg_bytes = 0;
+      std::uint64_t m_dev_calls = 0;
+      std::uint64_t m_dev_bytes = 0;
+      std::uint64_t fw_calls = 0;
+      std::uint64_t fw_bytes = 0;
+      diag::FirstSiteSnapshot first_m{};
+      diag::FirstSiteSnapshot first_bg{};
+      for (std::size_t ph = 0; ph < diag::kPhaseCount; ++ph) {
+        const auto& m = snap.by_owner_phase[static_cast<std::size_t>(
+            diag::AllocOwner::kMetallm)][ph];
+        const auto& f = snap.by_owner_phase[static_cast<std::size_t>(
+            diag::AllocOwner::kFramework)][ph];
+        if (ph == static_cast<std::size_t>(diag::AllocPhase::kUnattributed)) {
+          bg_calls += m.alloc_calls;
+          bg_bytes += m.alloc_bytes;
+          if (!first_bg.captured && m.first_site.captured) {
+            first_bg = m.first_site;
+          }
+        } else {
+          m_calls += m.alloc_calls;
+          m_bytes += m.alloc_bytes;
+          if (!first_m.captured && m.first_site.captured) {
+            first_m = m.first_site;
+          }
+        }
+        m_dev_calls += m.device_alloc_calls;
+        m_dev_bytes += m.device_alloc_bytes;
+        fw_calls += f.alloc_calls;
+        fw_bytes += f.alloc_bytes;
+      }
+      const bool pass = fn_ok && new_calls == 0 && m_calls == 0 &&
+                        m_bytes == 0 && m_dev_calls == 0 && m_dev_bytes == 0 &&
+                        dev_delta == 0 && heap_delta == 0;
+      std::cout << "alloc_probe [" << label << "]: cpp_new=" << new_calls << "/"
+                << new_bytes << "B, metallm_phases=" << m_calls << "/"
+                << m_bytes << "B, framework=" << fw_calls << "/" << fw_bytes
+                << "B, unattributed_bg=" << bg_calls << "/" << bg_bytes
+                << "B, device_hooks=" << m_dev_calls << "/" << m_dev_bytes
+                << "B, mtl_allocated_delta=" << dev_delta
+                << "B, cmd_heap_delta=" << heap_delta << "B "
+                << (pass ? "PASS" : "FAIL") << "\n";
+      if (m_calls > 0 && first_m.captured) {
+        std::cout << "  first metallm alloc site (" << first_m.bytes
+                  << " B): " << diag::symbolize_site(first_m) << "\n";
+      }
+      if (bg_calls > 0 && first_bg.captured) {
+        std::cout << "  unattributed_bg site (" << first_bg.bytes
+                  << " B): " << diag::symbolize_site(first_bg) << "\n";
+      }
+      return pass;
+    };
+
+    bool all_ok = true;
+    // This is the first submission after command allocator priming.
+    all_ok &= measure_window("metal4_handoff_first_use_m2", [&]() {
+      return run_one(std::span<const inference::BatchRow>(rows_buf.data(), 2U),
+                     leases_m2);
+    });
+    all_ok &= measure_window("metal4_handoff_m1", [&]() {
+      for (int i = 0; i < 6; ++i) {
+        if (!run_one(std::span<const inference::BatchRow>(rows_buf.data(), 1U),
+                     leases_m1)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    all_ok &= measure_window("metal4_handoff_m2_gather", [&]() {
+      for (int i = 0; i < 6; ++i) {
+        if (!run_one(std::span<const inference::BatchRow>(rows_buf.data(), 2U),
+                     leases_m2)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    if (handoff_leases.size() >= 5U && ctx.plan_max_batch >= 5U) {
+      all_ok &= measure_window("metal4_handoff_m5_gather", [&]() {
+        for (int i = 0; i < 6; ++i) {
+          if (!run_one(
+                  std::span<const inference::BatchRow>(rows_buf.data(), 5U),
+                  leases_m5)) {
+            return false;
+          }
+        }
+        return true;
+      });
+    }
+    all_ok &= measure_window("metal4_handoff_all_retained_skip", [&]() {
+      for (int i = 0; i < 6; ++i) {
+        if (!run_one(retained_rows, base_proj_leases)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    all_ok &= measure_window("metal4_handoff_missing_refusal_retry", [&]() {
+      const std::uint64_t sid = next_sub_id++;
+      latch.reset();
+      inference::BatchSubmission bad_sub{};
+      bad_sub.submission_id = sid;
+      bad_sub.model = &ctx.resolved;
+      bad_sub.prepared_model = ctx.prepared.get();
+      bad_sub.target = runtime::ExecutionTarget::kMetal;
+      bad_sub.phase = runtime::ExecutionPhase::kProjectAndSample;
+      bad_sub.rows = std::span<const inference::BatchRow>(&missing_row, 1U);
+      bad_sub.scratch_leases = base_proj_leases;
+      auto comp = inference::scheduler_internal::BatchCompletionFactory::make(
+          &latch, &HandoffCompletionLatch::on_complete,
+          inference::BatchSubmissionKey{.slot = 0, .id = sid},
+          std::span<inference::BatchRowOutcome>(latch.outcomes.data(), 1U));
+      auto bad_r = ctx.batch_exec->submit_batch(bad_sub, std::move(comp));
+      // NOLINTNEXTLINE(bugprone-use-after-move)
+      if (bad_r || !static_cast<bool>(comp)) {
+        return false;
+      }
+      inference::BatchSubmission ok_sub = bad_sub;
+      ok_sub.rows = std::span<const inference::BatchRow>(rows_buf.data(), 1U);
+      ok_sub.scratch_leases = leases_m1;
+      // NOLINTNEXTLINE(bugprone-use-after-move)
+      auto ok_r = ctx.batch_exec->submit_batch(ok_sub, std::move(comp));
+      return ok_r && latch.wait_for_id(sid) && latch.completion_count == 1U &&
+             !latch.status.ok &&
+             latch.status.error_code == ErrorCode::kUnsupported;
+    });
+
+    ctx.capture.record_bytes = true;
+    mtl_dev->release();
+    if (!all_ok) {
+      return 1;
+    }
+  }
+
+  // Real InferenceEngine / HostScheduler end-to-end zero-token
+  // `kProjectAndSample` handoff verification with two concurrent turns.
+  {
+    const std::array<std::uint32_t, 2> sched_src_rows = {5U, 19U};
+    auto stand_in = std::make_shared<HandoffStandInExecutor>(
+        ctx.batch_exec, ctx.prepared, ctx.source_rows_bf16, row_bytes,
+        sched_src_rows);
+    inference::EngineConfig ecfg;
+    ecfg.model = ctx.resolved;
+    ecfg.tokenizer = ctx.prepared_tok;
+    ecfg.prepared_model = ctx.prepared;
+    ecfg.batch_executor = stand_in;
+    auto engine = inference::InferenceEngine::create(std::move(ecfg));
+    if (!engine) {
+      std::cerr << "vocab-handoff engine create failed: "
+                << engine.error().detail.view() << "\n";
+      return 1;
+    }
+
+    ctx.capture.reset_captures();
+    tokenizer::PromptMessage m1;
+    m1.role = tokenizer::MessageRole::kUser;
+    m1.content = "Turn alpha";
+    tokenizer::PromptMessage m2;
+    m2.role = tokenizer::MessageRole::kUser;
+    m2.content = "Turn beta";
+    const tokenizer::PromptMessage msgs1[1] = {m1};
+    const tokenizer::PromptMessage msgs2[1] = {m2};
+    inference::GenerationOptions gopt;
+    gopt.max_output_tokens = 8;
+
+    auto req1 = (*engine)->generate(msgs1, tokenizer::PromptOptions{}, gopt);
+    auto req2 = (*engine)->generate(msgs2, tokenizer::PromptOptions{}, gopt);
+    if (!req1 || !req2) {
+      std::cerr << "vocab-handoff scheduler generate failed\n";
+      return 1;
+    }
+    const inference::GenerationResult& r1 = req1->wait();
+    const inference::GenerationResult& r2 = req2->wait();
+    if (stand_in->saw_protocol_error() ||
+        r1.finish_reason != inference::FinishReason::kError ||
+        r1.error_code != ErrorCode::kUnsupported ||
+        !r1.generated_token_ids.empty() ||
+        r2.finish_reason != inference::FinishReason::kError ||
+        r2.error_code != ErrorCode::kUnsupported ||
+        !r2.generated_token_ids.empty()) {
+      std::cerr << "vocab-handoff scheduler e2e contract violation "
+                   "(r1_code="
+                << static_cast<int>(r1.error_code)
+                << " r2_code=" << static_cast<int>(r2.error_code)
+                << " proto_err=" << stand_in->saw_protocol_error() << ")\n";
+      return 1;
+    }
+    const auto observed = stand_in->observed_projections();
+    // A refusal and the diagnostic stop after logits can both report
+    // kUnsupported. Require a completed GPU capture for each submission.
+    // The scheduler may batch both turns or issue two single-row projections.
+    CaptureSlot combined;
+    std::vector<std::uint32_t> sources;
+    for (const auto& op : observed) {
+      const CaptureSlot* cap =
+          ctx.capture.find_by_submission_id(op.submission_id);
+      if (cap == nullptr || cap->overflow || cap->dispatch_skipped ||
+          cap->primary_encoding != Encoding::kF32 ||
+          cap->primary_cols != ctx.resolved.vocabulary_size ||
+          cap->token_count != op.turn_ids.size() ||
+          cap->projected_turn_count != op.turn_ids.size() ||
+          !std::equal(op.turn_ids.begin(), op.turn_ids.end(),
+                      cap->projected_turn_ids.begin())) {
+        std::cerr << "missing or mismatched scheduler logits for submission "
+                  << op.submission_id << "\n";
+        return 1;
+      }
+      sources.insert(sources.end(), op.source_rows.begin(),
+                     op.source_rows.end());
+      combined.projected_turn_ids.insert(combined.projected_turn_ids.end(),
+                                         op.turn_ids.begin(),
+                                         op.turn_ids.end());
+      if (!opt.export_dir.empty()) {
+        combined.primary.insert(combined.primary.end(), cap->primary.data(),
+                                cap->primary.data() + cap->primary_bytes);
+        combined.primary_cols = cap->primary_cols;
+        combined.primary_encoding = cap->primary_encoding;
+        combined.hidden_size = cap->hidden_size;
+        combined.resolved_mode = cap->resolved_mode;
+      }
+    }
+    if (combined.projected_turn_ids.size() != sched_src_rows.size() ||
+        !std::is_permutation(sources.begin(), sources.end(),
+                             sched_src_rows.begin(), sched_src_rows.end()) ||
+        combined.projected_turn_ids[0] == combined.projected_turn_ids[1]) {
+      std::cerr << "expected two distinct scheduler turns and source rows\n";
+      return 1;
+    }
+    if (!opt.export_dir.empty()) {
+      combined.token_count = static_cast<std::uint32_t>(sources.size());
+      combined.projected_turn_count = sources.size();
+      combined.primary_bytes = combined.primary.size();
+      combined.complete = true;
+      if (!export_capture_slot(opt.export_dir / "scheduler", combined, sources,
+                               ctx.exec_plan.plan_id(),
+                               ctx.exec_plan.program_assets(), opt,
+                               ctx.source_row_count)) {
+        return 1;
+      }
+    }
+    std::cout << "vocab_handoff_scheduler_e2e: PASS (submissions="
+              << observed.size() << ", turns_projected=" << sources.size()
+              << ", zero_consumed_tokens=true, sampled_tokens=0)\n";
+  }
+
+  // Deterministic multi-turn matrix directly on the real
+  // `MetalBatchExecutor` covering distinct handoffs, reversed turn order,
+  // changing membership + retained logits, all-retained skip, missing handoff
+  // refusal + same-completion retry, slot reuse, and TensorOps cutoffs.
+
+  struct HandoffTurnSpec {
+    std::uint64_t turn_id = 0;
+    bool retained_logits = false;
+    bool omit_handoff = false;
+    std::size_t handoff_slot = 0;
+    std::uint32_t src_row = 0;
+  };
+
+  auto submit_handoff_case = [&](std::string_view name,
+                                 std::span<const HandoffTurnSpec> turns,
+                                 bool expect_dispatch_skipped,
+                                 const fs::path& export_sub_dir) -> bool {
+    std::vector<inference::BatchRow> rows;
+    rows.reserve(turns.size());
+    std::vector<inference::BatchScratchLease> leases = base_proj_leases;
+    std::vector<std::uint64_t> expected_turn_ids;
+    std::vector<std::uint32_t> expected_src_rows;
+
+    for (std::size_t i = 0; i < turns.size(); ++i) {
+      const HandoffTurnSpec& t = turns[i];
+      inference::BatchRow row{};
+      row.turn_id = t.turn_id;
+      row.slot_index = static_cast<std::uint32_t>(i);
+      row.phase = inference::BatchRowPhase::kProjectAndSample;
+      row.valid_tokens = 0;
+      row.padded_tokens = 0;
+      row.sample_next_token = true;
+      row.uses_retained_logits = t.retained_logits;
+      if (!t.retained_logits && !t.omit_handoff) {
+        row.handoff_lease = handoff_leases[t.handoff_slot];
+        leases.push_back(handoff_leases[t.handoff_slot]);
+        expected_turn_ids.push_back(t.turn_id);
+        expected_src_rows.push_back(t.src_row);
+      }
+      rows.push_back(row);
+    }
+
+    ctx.capture.reset_captures();
+    latch.reset();
+    const std::uint64_t sub_id = next_sub_id++;
+    inference::BatchSubmission sub{};
+    sub.submission_id = sub_id;
+    sub.submission_slot = 0;
+    sub.model = &ctx.resolved;
+    sub.prepared_model = ctx.prepared.get();
+    sub.target = runtime::ExecutionTarget::kMetal;
+    sub.phase = runtime::ExecutionPhase::kProjectAndSample;
+    sub.total_valid_tokens = 0;
+    sub.total_padded_tokens = 0;
+    sub.rows = rows;
+    sub.scratch_leases = leases;
+
+    auto completion =
+        inference::scheduler_internal::BatchCompletionFactory::make(
+            &latch, &HandoffCompletionLatch::on_complete,
+            inference::BatchSubmissionKey{.slot = 0, .id = sub_id},
+            std::span<inference::BatchRowOutcome>(latch.outcomes.data(),
+                                                  rows.size()));
+    auto res = ctx.batch_exec->submit_batch(sub, std::move(completion));
+    if (!res) {
+      std::cerr << "handoff case '" << name
+                << "' submit failed: " << res.error().detail.view() << "\n";
+      return false;
+    }
+    if (!latch.wait_for_id(sub_id) || latch.completion_count != 1U ||
+        latch.status.ok || latch.status.error_code != ErrorCode::kUnsupported) {
+      std::cerr << "handoff case '" << name
+                << "' unexpected completion state (count="
+                << latch.completion_count << " ok=" << latch.status.ok << ")\n";
+      return false;
+    }
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      if (latch.outcomes[i].produced_token) {
+        std::cerr << "handoff case '" << name
+                  << "' unexpectedly manufactured a sampled token!\n";
+        return false;
+      }
+    }
+
+    const CaptureSlot* cap = ctx.capture.find_by_submission_id(sub_id);
+    if (cap == nullptr || !cap->complete || cap->overflow) {
+      std::cerr << "handoff case '" << name << "' capture missing/overflow\n";
+      return false;
+    }
+    if (cap->dispatch_skipped != expect_dispatch_skipped ||
+        cap->token_count != expected_turn_ids.size() ||
+        cap->projected_turn_count != expected_turn_ids.size()) {
+      std::cerr << "handoff case '" << name
+                << "' capture metadata mismatch (skipped="
+                << cap->dispatch_skipped << " M=" << cap->token_count
+                << " turns=" << cap->projected_turn_count << ")\n";
+      return false;
+    }
+    for (std::size_t i = 0; i < expected_turn_ids.size(); ++i) {
+      if (cap->projected_turn_ids[i] != expected_turn_ids[i]) {
+        std::cerr << "handoff case '" << name << "' turn_id mismatch at row "
+                  << i << ": got " << cap->projected_turn_ids[i]
+                  << ", expected " << expected_turn_ids[i] << "\n";
+        return false;
+      }
+    }
+
+    if (!export_sub_dir.empty() && !expect_dispatch_skipped) {
+      if (!export_capture_slot(
+              export_sub_dir, *cap, expected_src_rows, ctx.exec_plan.plan_id(),
+              ctx.exec_plan.program_assets(), opt, ctx.source_row_count)) {
+        return false;
+      }
+    }
+    std::cout << "vocab_handoff[" << name << "]: PASS (M=" << cap->token_count
+              << ", dispatch_skipped="
+              << (cap->dispatch_skipped ? "true" : "false") << ")\n";
+    return true;
+  };
+
+  // Stage distinct real MLX-LM rows into separate leased handoff slots.
+  if (!stage_row(0, 3U) || !stage_row(1, 17U) || !stage_row(2, 29U) ||
+      !stage_row(3, 41U)) {
+    return 1;
+  }
+
+  // 1. Two distinct leased activations [turn 101 -> row 3, turn 202 -> row 17].
+  {
+    const std::array<HandoffTurnSpec, 2> turns = {{
+        {.turn_id = 101, .handoff_slot = 0, .src_row = 3U},
+        {.turn_id = 202, .handoff_slot = 1, .src_row = 17U},
+    }};
+    if (!submit_handoff_case("pair_ab", turns, false,
+                             opt.export_dir.empty()
+                                 ? fs::path{}
+                                 : (opt.export_dir / "pair_ab"))) {
+      return 1;
+    }
+  }
+
+  // 2. Reversed turn order [turn 202 -> row 17, turn 101 -> row 3].
+  {
+    const std::array<HandoffTurnSpec, 2> turns = {{
+        {.turn_id = 202, .handoff_slot = 1, .src_row = 17U},
+        {.turn_id = 101, .handoff_slot = 0, .src_row = 3U},
+    }};
+    if (!submit_handoff_case("pair_ba_reversed", turns, false,
+                             opt.export_dir.empty()
+                                 ? fs::path{}
+                                 : (opt.export_dir / "pair_ba_reversed"))) {
+      return 1;
+    }
+  }
+
+  // 3. Changing membership + retained logits in middle [303, 404(ret), 101].
+  {
+    const std::array<HandoffTurnSpec, 3> turns = {{
+        {.turn_id = 303, .handoff_slot = 2, .src_row = 29U},
+        {.turn_id = 404, .retained_logits = true},
+        {.turn_id = 101, .handoff_slot = 0, .src_row = 3U},
+    }};
+    if (!submit_handoff_case(
+            "membership_retained_mid", turns, false,
+            opt.export_dir.empty()
+                ? fs::path{}
+                : (opt.export_dir / "membership_retained_mid"))) {
+      return 1;
+    }
+  }
+
+  // 4. All turns reuse retained logits -> skip GPU dispatch, 1 completion.
+  {
+    const std::array<HandoffTurnSpec, 2> turns = {{
+        {.turn_id = 404, .retained_logits = true},
+        {.turn_id = 505, .retained_logits = true},
+    }};
+    if (!submit_handoff_case("all_retained_skip", turns, true, fs::path{})) {
+      return 1;
+    }
+  }
+
+  // 5. Missing required handoff -> refused with unconsumed BatchCompletion,
+  // followed by valid retry using the EXACT SAME BatchCompletion.
+  {
+    ctx.capture.reset_captures();
+    latch.reset();
+    const std::uint64_t sub_id = next_sub_id++;
+    inference::BatchRow bad_row{};
+    bad_row.turn_id = 606;
+    bad_row.slot_index = 0;
+    bad_row.phase = inference::BatchRowPhase::kProjectAndSample;
+    bad_row.valid_tokens = 0;
+    bad_row.padded_tokens = 0;
+    bad_row.sample_next_token = true;
+    bad_row.uses_retained_logits = false;
+    bad_row.handoff_lease = std::nullopt;
+
+    inference::BatchSubmission bad_sub{};
+    bad_sub.submission_id = sub_id;
+    bad_sub.submission_slot = 0;
+    bad_sub.model = &ctx.resolved;
+    bad_sub.prepared_model = ctx.prepared.get();
+    bad_sub.target = runtime::ExecutionTarget::kMetal;
+    bad_sub.phase = runtime::ExecutionPhase::kProjectAndSample;
+    bad_sub.rows = std::span<const inference::BatchRow>(&bad_row, 1U);
+    bad_sub.scratch_leases = base_proj_leases;
+
+    auto completion =
+        inference::scheduler_internal::BatchCompletionFactory::make(
+            &latch, &HandoffCompletionLatch::on_complete,
+            inference::BatchSubmissionKey{.slot = 0, .id = sub_id},
+            std::span<inference::BatchRowOutcome>(latch.outcomes.data(), 1U));
+    auto bad_res = ctx.batch_exec->submit_batch(bad_sub, std::move(completion));
+    // NOLINTNEXTLINE(bugprone-use-after-move)
+    const bool completion_preserved = static_cast<bool>(completion);
+    if (bad_res || bad_res.error().code != ErrorCode::kInvalidArgument ||
+        !completion_preserved || latch.completion_count != 0U) {
+      std::cerr << "vocab_handoff[missing_handoff_retry]: refusal contract "
+                   "failed!\n";
+      return 1;
+    }
+
+    // Retry with the EXACT SAME unconsumed `completion` and slot 3 (row 41).
+    inference::BatchRow good_row = bad_row;
+    good_row.handoff_lease = handoff_leases[3];
+    std::vector<inference::BatchScratchLease> good_leases = base_proj_leases;
+    good_leases.push_back(handoff_leases[3]);
+    inference::BatchSubmission good_sub = bad_sub;
+    good_sub.rows = std::span<const inference::BatchRow>(&good_row, 1U);
+    good_sub.scratch_leases = good_leases;
+
+    // NOLINTNEXTLINE(bugprone-use-after-move)
+    auto ok_res = ctx.batch_exec->submit_batch(good_sub, std::move(completion));
+    if (!ok_res || !latch.wait_for_id(sub_id) || latch.completion_count != 1U ||
+        latch.status.ok || latch.status.error_code != ErrorCode::kUnsupported ||
+        latch.outcomes[0].produced_token) {
+      std::cerr << "vocab_handoff[missing_handoff_retry]: valid retry failed\n";
+      return 1;
+    }
+    const CaptureSlot* cap = ctx.capture.find_by_submission_id(sub_id);
+    if (cap == nullptr || !cap->complete || cap->overflow ||
+        cap->token_count != 1U || cap->projected_turn_count != 1U ||
+        cap->projected_turn_ids[0] != 606ULL) {
+      std::cerr << "vocab_handoff[missing_handoff_retry]: capture invalid\n";
+      return 1;
+    }
+    if (!opt.export_dir.empty()) {
+      const std::array<std::uint32_t, 1> src = {41U};
+      if (!export_capture_slot(opt.export_dir / "missing_handoff_retry", *cap,
+                               src, ctx.exec_plan.plan_id(),
+                               ctx.exec_plan.program_assets(), opt,
+                               ctx.source_row_count)) {
+        return 1;
+      }
+    }
+    std::cout << "vocab_handoff[missing_handoff_retry]: PASS (refused "
+                 "kInvalidArgument with unconsumed completion + retry M=1)\n";
+  }
+
+  // 6. Reuse handoff slot 0 with updated activation row 53.
+  if (!stage_row(0, 53U)) {
+    return 1;
+  }
+  {
+    const std::array<HandoffTurnSpec, 1> turns = {{
+        {.turn_id = 707, .handoff_slot = 0, .src_row = 53U},
+    }};
+    if (!submit_handoff_case("slot_reuse_updated", turns, false,
+                             opt.export_dir.empty()
+                                 ? fs::path{}
+                                 : (opt.export_dir / "slot_reuse_updated"))) {
+      return 1;
+    }
+  }
+
+  // 7. Multi-turn TensorOps-range handoffs (`M=5` and `M=9`) when planned.
+  if (handoff_leases.size() >= 9U && ctx.plan_max_batch >= 9U) {
+    const std::array<std::uint32_t, 9> rows9 = {2U,  5U,  11U, 17U, 23U,
+                                                31U, 37U, 43U, 47U};
+    for (std::size_t h = 0; h < 9U; ++h) {
+      if (!stage_row(h, rows9[h])) {
+        return 1;
+      }
+    }
+    std::array<HandoffTurnSpec, 5> turns5{};
+    for (std::size_t h = 0; h < 5U; ++h) {
+      turns5[h] = HandoffTurnSpec{
+          .turn_id = 801ULL + h, .handoff_slot = h, .src_row = rows9[h]};
+    }
+    if (!submit_handoff_case("handoff_m5", turns5, false,
+                             opt.export_dir.empty()
+                                 ? fs::path{}
+                                 : (opt.export_dir / "handoff_m5"))) {
+      return 1;
+    }
+    std::array<HandoffTurnSpec, 9> turns9{};
+    for (std::size_t h = 0; h < 9U; ++h) {
+      turns9[h] = HandoffTurnSpec{
+          .turn_id = 901ULL + h, .handoff_slot = h, .src_row = rows9[h]};
+    }
+    if (!submit_handoff_case("handoff_m9", turns9, false,
+                             opt.export_dir.empty()
+                                 ? fs::path{}
+                                 : (opt.export_dir / "handoff_m9"))) {
+      return 1;
+    }
+  }
+
+  return 0;
+}
+
+int run_alloc_probe(const AllocProbeContext& ctx) {
+  const Options& opt = ctx.opt;
+  const models::ResolvedModel& resolved = ctx.resolved;
+  const auto& prepared_tok = ctx.prepared_tok;
+  const auto& prepared = ctx.prepared;
+  const auto& batch_exec = ctx.batch_exec;
+  const auto& observer_a = ctx.observer_a;
+  const auto& engine = ctx.engine;
+  CaptureState& capture = ctx.capture;
+  const std::uint32_t plan_max_batch = ctx.plan_max_batch;
+  inference::GenerationOptions default_gen_opts;
+  default_gen_opts.max_output_tokens = 16;
+
+  auto* mtl_dev = MTL::CreateSystemDefaultDevice();
+  if (mtl_dev == nullptr) {
+    std::cerr << "alloc_probe: no Metal device\n";
+    return 1;
+  }
+
+  if (!run_alloc_positive_controls(mtl_dev)) {
+    mtl_dev->release();
+    return 2;
   }
 
   const auto primed_sizes =
@@ -1256,9 +2450,16 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
   }
   std::cout << "]B total=" << sum_u64(primed_sizes) << "B\n";
 
+  const bool uses_external_x = segment_uses_external_input(opt.segment);
+  const std::uint32_t ext_limit =
+      ctx.effective_ext_rows > 0 ? ctx.effective_ext_rows : plan_max_batch;
+  const std::uint32_t invalid_id_sentinel =
+      (uses_external_x && opt.use_row_indices)
+          ? ext_limit
+          : static_cast<std::uint32_t>(resolved.vocabulary_size);
   auto observer_b = std::make_shared<SegmentObserverExecutor>(
-      batch_exec, static_cast<std::uint32_t>(resolved.vocabulary_size),
-      prepared.get());
+      batch_exec, invalid_id_sentinel, prepared.get(),
+      uses_external_x && !opt.use_row_indices);
   inference::EngineConfig ecfg_b;
   ecfg_b.model = resolved;
   ecfg_b.tokenizer = prepared_tok;
@@ -1274,10 +2475,20 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
   }
 
   std::vector<std::uint32_t> max_batch_ids(plan_max_batch);
+  const std::uint32_t id_mod =
+      (uses_external_x && opt.use_row_indices)
+          ? ext_limit
+          : static_cast<std::uint32_t>(resolved.vocabulary_size);
   for (std::uint32_t i = 0; i < plan_max_batch; ++i) {
-    max_batch_ids[i] =
-        (i * 131U + 42U) % static_cast<std::uint32_t>(resolved.vocabulary_size);
+    max_batch_ids[i] = (i * 131U + 42U) % id_mod;
   }
+  const std::array<std::uint32_t, 4> small_row_ids = {
+      0U % ext_limit, 1U % ext_limit, 2U % ext_limit, 3U % ext_limit};
+  auto prep_valid_override = [&](SegmentObserverExecutor& obs) {
+    if (uses_external_x && opt.use_row_indices) {
+      obs.push_override_ids(small_row_ids);
+    }
+  };
 
   capture.record_bytes = false;
   const std::uint64_t dev_bytes_before = mtl_dev->currentAllocatedSize();
@@ -1381,6 +2592,7 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
   // Window 1: invalid token refusal + same-completion retry.
   {
     observer_a->clear_state();
+    prep_valid_override(*observer_a);
     observer_a->arm_refusal_probe(
         SegmentObserverExecutor::RefusalProbe::kInvalidToken);
     const ProbeMark m = begin_probe();
@@ -1406,6 +2618,7 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
   // Window 2: missing scratch-lease refusal + same-completion retry.
   {
     observer_a->clear_state();
+    prep_valid_override(*observer_a);
     observer_a->arm_refusal_probe(
         SegmentObserverExecutor::RefusalProbe::kMissingLease);
     const ProbeMark m = begin_probe();
@@ -1433,6 +2646,8 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
     capture.reset_captures();
     observer_a->clear_state();
     observer_b->clear_state();
+    prep_valid_override(*observer_a);
+    prep_valid_override(*observer_b);
     capture.arm_gate(0);
     GateReleaseGuard guard{capture};
     const ProbeMark m = begin_probe();
@@ -1469,6 +2684,7 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
       mtl_dev->release();
       return 1;
     }
+    prep_valid_override(*observer_a);
     auto req_retry = engine->generate(engine_msgs, tokenizer::PromptOptions{},
                                       default_gen_opts);
     if (!req_retry) {
@@ -1490,6 +2706,7 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
   auto run_engine_window = [&](std::string_view label, int iters) {
     const ProbeMark m = begin_probe();
     for (int i = 0; i < iters; ++i) {
+      prep_valid_override(*observer_a);
       auto req = engine->generate(engine_msgs, tokenizer::PromptOptions{},
                                   default_gen_opts);
       if (!req) {
@@ -1510,7 +2727,11 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
   // Window 5: full `max_batch_tokens` submission.
   {
     observer_a->clear_state();
-    observer_a->push_override_ids(max_batch_ids);
+    if (uses_external_x && !opt.use_row_indices) {
+      observer_a->push_override_rows(plan_max_batch);
+    } else {
+      observer_a->push_override_ids(max_batch_ids);
+    }
     const ProbeMark m = begin_probe();
     auto req = engine->generate(engine_msgs, tokenizer::PromptOptions{},
                                 default_gen_opts);
@@ -1534,6 +2755,8 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
   // Window 7: gated cancellation + follow-up retry.
   {
     capture.reset_captures();
+    observer_a->clear_state();
+    prep_valid_override(*observer_a);
     capture.arm_gate(0);
     GateReleaseGuard guard{capture};
     const ProbeMark m = begin_probe();
@@ -1552,6 +2775,7 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
       mtl_dev->release();
       return 1;
     }
+    prep_valid_override(*observer_a);
     auto req2 = engine->generate(engine_msgs, tokenizer::PromptOptions{},
                                  default_gen_opts);
     if (!req2) {
@@ -1639,18 +2863,76 @@ int run_main(int argc, char** argv) {
     return 1;
   }
 
+  // Read optional external BF16 activations once during startup.
+  std::vector<std::byte> ext_input_bytes;
+  std::uint32_t effective_ext_rows = opt.ext_rows;
+  const bool uses_external_x = segment_uses_external_input(opt.segment);
+  if (uses_external_x) {
+    std::uint32_t k_dim = static_cast<std::uint32_t>(resolved->hidden_size);
+    if (opt.segment == metal::DiagnosticSegment::kQwen3Layer0AttentionOutput) {
+      k_dim = 2048U;
+    } else if (opt.segment == metal::DiagnosticSegment::kQwen3Layer0Down) {
+      k_dim = 3072U;
+    }
+    if (!opt.x_file.empty()) {
+      std::ifstream in(opt.x_file, std::ios::binary | std::ios::ate);
+      if (!in) {
+        std::cerr << "failed to open --x-file: " << opt.x_file << "\n";
+        return 1;
+      }
+      const auto sz = in.tellg();
+      if (sz <= 0) {
+        std::cerr << "--x-file is empty: " << opt.x_file << "\n";
+        return 1;
+      }
+      in.seekg(0, std::ios::beg);
+      ext_input_bytes.resize(static_cast<std::size_t>(sz));
+      in.read(reinterpret_cast<char*>(ext_input_bytes.data()), sz);
+      if (!in) {
+        std::cerr << "failed to read --x-file: " << opt.x_file << "\n";
+        return 1;
+      }
+      const std::uint64_t row_bytes = static_cast<std::uint64_t>(k_dim) * 2ULL;
+      if (ext_input_bytes.size() % row_bytes != 0ULL) {
+        std::cerr << "--x-file byte size " << ext_input_bytes.size()
+                  << " is not divisible by K*2 (" << row_bytes << ")\n";
+        return 1;
+      }
+      const auto file_rows =
+          static_cast<std::uint32_t>(ext_input_bytes.size() / row_bytes);
+      if (effective_ext_rows == 0U) {
+        effective_ext_rows = file_rows;
+      } else if (effective_ext_rows <= file_rows) {
+        ext_input_bytes.resize(static_cast<std::size_t>(effective_ext_rows) *
+                               row_bytes);
+      } else {
+        std::cerr << "--ext-rows (" << effective_ext_rows
+                  << ") exceeds rows in --x-file (" << file_rows << ")\n";
+        return 1;
+      }
+    } else if (effective_ext_rows == 0U) {
+      effective_ext_rows = opt.max_batch;
+    }
+  }
+
   metal::MetalExecutionOptions exec_opts;
   exec_opts.selection_mode = opt.mode;
   exec_opts.max_in_flight_submissions = opt.max_in_flight;
   exec_opts.command_slots = opt.command_slots;
-  exec_opts.diagnostic_segment =
-      metal::DiagnosticSegment::kQwen3EmbeddingAndLayer0InputNorm;
+  exec_opts.diagnostic_segment = opt.segment;
+  exec_opts.external_input_rows =
+      opt.use_handoff_leases ? 0U : effective_ext_rows;
+  exec_opts.use_row_indices = opt.use_row_indices;
+  exec_opts.use_handoff_leases = opt.use_handoff_leases;
+  exec_opts.minimal_legal_backing = opt.minimal_backing;
   auto metal_impl = metal::make_metal_execution(exec_opts);
   runtime::ExecutionRegistry registry;
   registry.add(metal_impl);
 
   runtime::WorkloadSettings settings;
-  settings.worker_limit = std::max<std::uint32_t>(1U, opt.max_in_flight);
+  settings.worker_limit = opt.use_handoff_leases
+                              ? std::max<std::uint32_t>(2U, opt.max_in_flight)
+                              : std::max<std::uint32_t>(1U, opt.max_in_flight);
   settings.reserved_sessions = std::max<std::uint32_t>(2U, opt.max_in_flight);
   settings.max_batch_tokens = opt.max_batch;
   settings.max_context_tokens = opt.max_context;
@@ -1830,25 +3112,66 @@ int run_main(int argc, char** argv) {
   }
 
   // Size live capture storage 1:1 with the reopened/assessed plan's
-  // `max_batch_tokens` and `max_in_flight_submissions` (reconciled with
-  // `compute_shape_costs_from_program()`).
+  // `max_batch_tokens` and `max_in_flight_submissions`.
   const std::uint32_t plan_max_batch =
       assessment.plan->settings().max_batch_tokens;
-  const auto max_elems = internal::checked_mul(
-      static_cast<std::uint64_t>(plan_max_batch), resolved->hidden_size);
-  const auto max_out_bytes =
-      max_elems ? internal::checked_mul(*max_elems, 2ULL) : std::nullopt;
-  if (!max_out_bytes) {
-    std::cerr << "capture buffer sizing overflow\n";
-    return 1;
+  const std::uint64_t h_dim = resolved->hidden_size;
+  const std::uint64_t max_h_bytes =
+      static_cast<std::uint64_t>(plan_max_batch) * h_dim * 2ULL;
+  std::uint64_t max_pri_bytes = 0;
+  std::uint64_t max_sec_bytes = 0;
+  switch (opt.segment) {
+    case metal::DiagnosticSegment::kQwen3EmbeddingAndLayer0InputNorm:
+    case metal::DiagnosticSegment::kNone:
+      break;
+    case metal::DiagnosticSegment::kQwen3EmbeddingToLayer0Qkv:
+    case metal::DiagnosticSegment::kQwen3Layer0Qkv:
+      max_pri_bytes =
+          static_cast<std::uint64_t>(plan_max_batch) * 4096ULL * 2ULL;
+      break;
+    case metal::DiagnosticSegment::kQwen3Layer0AttentionOutput:
+    case metal::DiagnosticSegment::kQwen3Layer0Down:
+      max_pri_bytes = static_cast<std::uint64_t>(plan_max_batch) * h_dim * 2ULL;
+      break;
+    case metal::DiagnosticSegment::kQwen3Layer0GateUp:
+      max_pri_bytes =
+          static_cast<std::uint64_t>(plan_max_batch) * 6144ULL * 2ULL;
+      break;
+    case metal::DiagnosticSegment::kQwen3Layer0GateUpSeparateSwiGlu:
+      max_sec_bytes =
+          static_cast<std::uint64_t>(plan_max_batch) * 6144ULL * 2ULL;
+      max_pri_bytes =
+          static_cast<std::uint64_t>(plan_max_batch) * 3072ULL * 2ULL;
+      break;
+    case metal::DiagnosticSegment::kQwen3Layer0GateUpFusedSwiGlu:
+      max_pri_bytes =
+          static_cast<std::uint64_t>(plan_max_batch) * 3072ULL * 2ULL;
+      break;
+    case metal::DiagnosticSegment::kQwen3Layer0FusedSwiGluToDown:
+      max_sec_bytes =
+          static_cast<std::uint64_t>(plan_max_batch) * 3072ULL * 2ULL;
+      max_pri_bytes = static_cast<std::uint64_t>(plan_max_batch) * h_dim * 2ULL;
+      break;
+    case metal::DiagnosticSegment::kQwen3TiedVocabulary:
+      max_pri_bytes = static_cast<std::uint64_t>(plan_max_batch) *
+                      resolved->vocabulary_size * 4ULL;
+      break;
   }
 
   // Declare `capture` BEFORE `batch_exec` and `engine` so callback storage
   // always outlives executor teardown on every normal and error exit path.
   CaptureState capture;
   capture.init(CaptureState::InitSpec{
-      .slot_count = opt.max_in_flight,
-      .max_bytes_per_tensor = static_cast<std::size_t>(*max_out_bytes),
+      // Retain both scheduler turns until the engine requests have completed.
+      .slot_count = opt.use_handoff_leases ? std::max(2U, opt.max_in_flight)
+                                           : opt.max_in_flight,
+      .max_bytes_per_tensor =
+          uses_external_x ? 0U : static_cast<std::size_t>(max_h_bytes),
+      .max_primary_bytes = static_cast<std::size_t>(max_pri_bytes),
+      .max_secondary_bytes = static_cast<std::size_t>(max_sec_bytes),
+      .max_projected_turns = opt.use_handoff_leases
+                                 ? static_cast<std::size_t>(plan_max_batch)
+                                 : 0U,
   });
 
   metal::MetalExecutorOptions exec_create_opts;
@@ -1856,6 +3179,9 @@ int run_main(int argc, char** argv) {
       .ctx = &capture,
       .on_capture = &CaptureState::on_capture,
   };
+  if (!opt.use_handoff_leases) {
+    exec_create_opts.external_input_bf16 = ext_input_bytes;
+  }
   auto batch_exec =
       metal::create_metal_batch_executor(*prepared, exec_create_opts);
   if (!batch_exec) {
@@ -1864,8 +3190,28 @@ int run_main(int argc, char** argv) {
     return 1;
   }
 
+  if (opt.use_handoff_leases) {
+    return run_projection_handoff_suite(HandoffSuiteContext{
+        .opt = opt,
+        .resolved = *resolved,
+        .prepared_tok = *prepared_tok,
+        .prepared = *prepared,
+        .batch_exec = *batch_exec,
+        .exec_plan = *exec_plan,
+        .capture = capture,
+        .source_rows_bf16 = ext_input_bytes,
+        .source_row_count = effective_ext_rows,
+        .plan_max_batch = plan_max_batch,
+    });
+  }
+
+  const std::uint32_t invalid_id_sentinel =
+      (uses_external_x && opt.use_row_indices)
+          ? effective_ext_rows
+          : static_cast<std::uint32_t>(resolved->vocabulary_size);
+  const bool ext_no_indices = (uses_external_x && !opt.use_row_indices);
   auto observer_a = std::make_shared<SegmentObserverExecutor>(
-      *batch_exec, static_cast<std::uint32_t>(resolved->vocabulary_size));
+      *batch_exec, invalid_id_sentinel, nullptr, ext_no_indices);
   inference::EngineConfig ecfg;
   ecfg.model = *resolved;
   ecfg.tokenizer = *prepared_tok;
@@ -1885,12 +3231,77 @@ int run_main(int argc, char** argv) {
   inference::GenerationOptions default_gen_opts;
   default_gen_opts.max_output_tokens = 16;
 
-  // 1. Exact token-ID export mode through public `InferenceEngine` +
-  // `SegmentObserverExecutor` (genuine coordinator leases & BatchCompletion).
-  if (!opt.ids.empty()) {
+  // 1a. Multi-M sequence export mode (verifies changing active batch size M
+  // across submissions on the SAME prepared/reopened executor!).
+  if (!opt.m_seq.empty()) {
+    for (std::size_t idx = 0; idx < opt.m_seq.size(); ++idx) {
+      const std::uint32_t m_val = opt.m_seq[idx];
+      std::vector<std::uint32_t> seq_ids;
+      capture.reset_captures();
+      observer_a->clear_state();
+      if (!uses_external_x) {
+        seq_ids.resize(m_val);
+        for (std::uint32_t k = 0; k < m_val; ++k) {
+          seq_ids[k] = static_cast<std::uint32_t>((k * 997U + 13U) %
+                                                  resolved->vocabulary_size);
+        }
+        observer_a->push_override_ids(seq_ids);
+      } else if (opt.use_row_indices) {
+        seq_ids.resize(m_val);
+        for (std::uint32_t k = 0; k < m_val; ++k) {
+          seq_ids[k] = (k * 7U + 3U) % effective_ext_rows;
+        }
+        observer_a->push_override_ids(seq_ids);
+      } else {
+        observer_a->push_override_rows(m_val);
+      }
+      auto req = (*engine)->generate(trigger_msgs, tokenizer::PromptOptions{},
+                                     default_gen_opts);
+      if (!req) {
+        std::cerr << "m_seq[" << idx << "] M=" << m_val
+                  << " generate failed: " << req.error().detail.view() << "\n";
+        return 1;
+      }
+      const inference::GenerationResult& res = req->wait();
+      if (res.finish_reason != inference::FinishReason::kError ||
+          !res.has_error || res.error_code != ErrorCode::kUnsupported ||
+          res.error_retryability != Retryability::kPermanent) {
+        std::cerr << "m_seq[" << idx << "] M=" << m_val
+                  << " unexpected status\n";
+        return 1;
+      }
+      const std::uint64_t sub_id = observer_a->override_submission_id(0);
+      const CaptureSlot* cap_slot = capture.find_by_submission_id(sub_id);
+      if (cap_slot == nullptr || !cap_slot->complete || cap_slot->overflow ||
+          cap_slot->token_count != m_val) {
+        std::cerr << "m_seq[" << idx << "] M=" << m_val << " capture failed\n";
+        return 1;
+      }
+      if (!opt.export_dir.empty()) {
+        const fs::path sub_dir =
+            opt.export_dir / ("m_" + std::to_string(m_val));
+        if (!export_capture_slot(
+                sub_dir, *cap_slot, seq_ids, exec_plan->plan_id(),
+                exec_plan->program_assets(), opt, effective_ext_rows)) {
+          return 1;
+        }
+      }
+      std::cout << "m_seq: workload=" << opt.workload_name << " M=" << m_val
+                << " primary_cols=" << cap_slot->primary_cols
+                << " secondary_cols=" << cap_slot->secondary_cols << " OK\n";
+    }
+  }
+
+  // 1b. Exact token-ID / row-count export mode through public `InferenceEngine`
+  // + `SegmentObserverExecutor` (genuine coordinator leases & BatchCompletion).
+  if (!opt.ids.empty() || opt.active_rows > 0) {
     capture.reset_captures();
     observer_a->clear_state();
-    observer_a->push_override_ids(opt.ids);
+    if (!opt.ids.empty()) {
+      observer_a->push_override_ids(opt.ids);
+    } else {
+      observer_a->push_override_rows(opt.active_rows);
+    }
 
     auto req = (*engine)->generate(trigger_msgs, tokenizer::PromptOptions{},
                                    default_gen_opts);
@@ -1922,14 +3333,15 @@ int run_main(int argc, char** argv) {
       return 1;
     }
     if (!opt.export_dir.empty()) {
-      if (!export_capture_slot(opt.export_dir, *cap_slot, opt.ids,
-                               exec_plan->plan_id(),
-                               exec_plan->program_assets())) {
+      if (!export_capture_slot(
+              opt.export_dir, *cap_slot, opt.ids, exec_plan->plan_id(),
+              exec_plan->program_assets(), opt, effective_ext_rows)) {
         return 1;
       }
       std::cout << "exported: dir=" << opt.export_dir
+                << " workload=" << opt.workload_name
                 << " tokens=" << cap_slot->token_count
-                << " hidden=" << cap_slot->hidden_size << " mode="
+                << " primary_cols=" << cap_slot->primary_cols << " mode="
                 << metal::kernel_selection_mode_name(cap_slot->resolved_mode)
                 << "\n";
     }
@@ -2119,10 +3531,12 @@ int run_main(int argc, char** argv) {
       if (!opt.export_dir.empty()) {
         if (!export_capture_slot(
                 opt.export_dir / "first_42", tool_retained_first, id_first,
-                exec_plan->plan_id(), exec_plan->program_assets()) ||
+                exec_plan->plan_id(), exec_plan->program_assets(), opt,
+                effective_ext_rows) ||
             !export_capture_slot(opt.export_dir / "second_317", *s2, id_second,
                                  exec_plan->plan_id(),
-                                 exec_plan->program_assets())) {
+                                 exec_plan->program_assets(), opt,
+                                 effective_ext_rows)) {
           return 1;
         }
       }
@@ -2187,10 +3601,12 @@ int run_main(int argc, char** argv) {
       if (!opt.export_dir.empty()) {
         if (!export_capture_slot(opt.export_dir / "first_42", *s1, id_first,
                                  exec_plan->plan_id(),
-                                 exec_plan->program_assets()) ||
+                                 exec_plan->program_assets(), opt,
+                                 effective_ext_rows) ||
             !export_capture_slot(opt.export_dir / "second_317", *s2, id_second,
                                  exec_plan->plan_id(),
-                                 exec_plan->program_assets())) {
+                                 exec_plan->program_assets(), opt,
+                                 effective_ext_rows)) {
           return 1;
         }
       }
@@ -2249,9 +3665,9 @@ int run_main(int argc, char** argv) {
       return 1;
     }
     if (!opt.export_dir.empty()) {
-      if (!export_capture_slot(opt.export_dir, *cap_slot, prompt_ids,
-                               exec_plan->plan_id(),
-                               exec_plan->program_assets())) {
+      if (!export_capture_slot(
+              opt.export_dir, *cap_slot, prompt_ids, exec_plan->plan_id(),
+              exec_plan->program_assets(), opt, effective_ext_rows)) {
         return 1;
       }
       std::cout << "engine_exported: dir=" << opt.export_dir
@@ -2364,13 +3780,17 @@ int run_main(int argc, char** argv) {
       CaptureState local_cap;
       local_cap.init(CaptureState::InitSpec{
           .slot_count = opt.max_in_flight,
-          .max_bytes_per_tensor = static_cast<std::size_t>(*max_out_bytes),
+          .max_bytes_per_tensor =
+              uses_external_x ? 0U : static_cast<std::size_t>(max_h_bytes),
+          .max_primary_bytes = static_cast<std::size_t>(max_pri_bytes),
+          .max_secondary_bytes = static_cast<std::size_t>(max_sec_bytes),
       });
       metal::MetalExecutorOptions local_opts;
       local_opts.capture_sink = metal::SegmentCaptureSink{
           .ctx = &local_cap,
           .on_capture = &CaptureState::on_capture,
       };
+      local_opts.external_input_bf16 = ext_input_bytes;
       auto local_exec =
           metal::create_metal_batch_executor(*prepared, local_opts);
       if (!local_exec) {
@@ -2453,6 +3873,7 @@ int run_main(int argc, char** argv) {
         .engine = *engine,
         .capture = capture,
         .plan_max_batch = plan_max_batch,
+        .effective_ext_rows = effective_ext_rows,
     });
   }
 

@@ -3726,5 +3726,193 @@ TEST_F(PlannerTest, Metal4ProductionExecutionWithholdsIncompletePlan) {
   EXPECT_EQ(readiness->status, ConfigurationReadiness::Status::kMissing);
 }
 
+#ifdef METALLM_DIAGNOSTICS
+// Contract:
+//  1. Tied vocabulary weights lower observable resident weight cost and allow
+//     admission under a tight budget that rejects an untied model of the same
+//     dimensions.
+//  2. Fused SwiGLU reduces public scratch cost relative to separate gate/up
+//     plus SwiGLU when both assessments succeed with real plans.
+//  3. Scheduler-shaped vocabulary projection handoffs plan disjoint per-turn
+//     `kHandoff` slots alongside `kProjectAndSample` projection storage and
+//     refuse invalid option combinations.
+TEST_F(PlannerTest, Metal4LinearSegmentPublicCostAndHandoffContracts) {
+  DeviceCapabilities m4_dev = device_;
+  m4_dev.os_major_version = 26;
+  m4_dev.os_minor_version = 1;
+  m4_dev.supports_metal4 = true;
+  m4_dev.apple_families = {9};
+  m4_dev.max_threadgroup_memory_length = 32768;
+  m4_dev.max_threads_per_threadgroup_x = 1024;
+  m4_dev.max_threads_per_threadgroup_y = 1024;
+  m4_dev.max_threads_per_threadgroup_z = 1024;
+
+  auto publish_qwen3 = [&](bool tied) -> models::ResolvedModel {
+    testing::Qwen3Shape s;
+    s.layers = 1;
+    s.hidden = 128;
+    s.query_heads = 2;
+    s.key_value_heads = 2;
+    s.head_dimension = 64;
+    s.feed_forward = 256;
+    s.vocabulary = 256;
+    s.tied = tied;
+    s.dtype = "BF16";
+    const auto files = testing::qwen3_safetensors(s);
+    const models::ArtifactId id =
+        testing::publish_files(store_, files).manifest().id;
+    auto indexed = models::describe(store_, id, models::ParseLimits{});
+    EXPECT_TRUE(indexed && indexed->inspection);
+    auto model = models::AdapterRegistry::default_adapters().resolve(
+        *indexed->inspection);
+    EXPECT_TRUE(model) << model.error().detail;
+    return std::move(*model);
+  };
+
+  const models::ResolvedModel tied_model = publish_qwen3(/*tied=*/true);
+  const models::ResolvedModel untied_model = publish_qwen3(/*tied=*/false);
+
+  // 1. Tied vocabulary head lowers observable resident weight cost and fits
+  // under a tight memory budget that rejects the untied equivalent.
+  {
+    metal::MetalExecutionOptions eo;
+    eo.diagnostic_segment = metal::DiagnosticSegment::kQwen3TiedVocabulary;
+    eo.external_input_rows = 32;
+    eo.use_row_indices = true;
+    ExecutionRegistry reg;
+    reg.add(metal::make_metal_execution(eo));
+    WorkloadSettings ws = settings(64ULL << 20U, 1, 64);
+    ws.max_batch_tokens = 32;
+    ws.ane_prefill = AnePrefillPolicy::kDisabled;
+    ws.diagnostic_mode = true;
+
+    const ReservationLedger generous(8 * kGiB, 8 * kGiB);
+    const Assessment a_tied = assess(tied_model, m4_dev, reg, ws, generous);
+    const Assessment a_untied = assess(untied_model, m4_dev, reg, ws, generous);
+    ASSERT_EQ(a_tied.status, Assessment::Status::kEligible)
+        << (a_tied.reasons.empty() ? "" : a_tied.reasons.front().message);
+    ASSERT_TRUE(a_tied.plan.has_value());
+    ASSERT_EQ(a_untied.status, Assessment::Status::kEligible)
+        << (a_untied.reasons.empty() ? "" : a_untied.reasons.front().message);
+    ASSERT_TRUE(a_untied.plan.has_value());
+    if (!a_tied.plan.has_value() || !a_untied.plan.has_value()) {
+      return;
+    }
+
+    const LoadPlan& tied_plan = *a_tied.plan;
+    const LoadPlan& untied_plan = *a_untied.plan;
+    const std::uint64_t tied_weights =
+        tied_plan.estimate().source_weight_bytes +
+        tied_plan.estimate().derived_weight_bytes;
+    const std::uint64_t untied_weights =
+        untied_plan.estimate().source_weight_bytes +
+        untied_plan.estimate().derived_weight_bytes;
+    EXPECT_LT(tied_weights, untied_weights);
+
+    const std::uint64_t tight_unified = tied_plan.estimate().peak_bytes();
+    const std::uint64_t tight_metal = tied_plan.estimate().metal_peak_bytes;
+    const ReservationLedger tight(tight_unified, tight_metal);
+    const Assessment a_tied_tight = assess(tied_model, m4_dev, reg, ws, tight);
+    const Assessment a_untied_tight =
+        assess(untied_model, m4_dev, reg, ws, tight);
+    EXPECT_EQ(a_tied_tight.status, Assessment::Status::kEligible);
+    EXPECT_EQ(a_untied_tight.status, Assessment::Status::kIneligible);
+    EXPECT_FALSE(a_untied_tight.plan.has_value());
+  }
+
+  // 2. Fused SwiGLU reduces public scratch cost relative to separate
+  // gate/up + SwiGLU after requiring successful plans for both paths.
+  {
+    const ReservationLedger ledger(8 * kGiB, 8 * kGiB);
+    auto assess_segment = [&](metal::DiagnosticSegment seg) -> Assessment {
+      metal::MetalExecutionOptions eo;
+      eo.diagnostic_segment = seg;
+      ExecutionRegistry reg;
+      reg.add(metal::make_metal_execution(eo));
+      WorkloadSettings ws = settings(64ULL << 20U, 1, 64);
+      ws.max_batch_tokens = 64;
+      ws.ane_prefill = AnePrefillPolicy::kDisabled;
+      ws.diagnostic_mode = true;
+      return assess(tied_model, m4_dev, reg, ws, ledger);
+    };
+    const Assessment a_sep = assess_segment(
+        metal::DiagnosticSegment::kQwen3Layer0GateUpSeparateSwiGlu);
+    const Assessment a_fused =
+        assess_segment(metal::DiagnosticSegment::kQwen3Layer0GateUpFusedSwiGlu);
+    ASSERT_EQ(a_sep.status, Assessment::Status::kEligible)
+        << (a_sep.reasons.empty() ? "" : a_sep.reasons.front().message);
+    ASSERT_TRUE(a_sep.plan.has_value());
+    ASSERT_EQ(a_fused.status, Assessment::Status::kEligible)
+        << (a_fused.reasons.empty() ? "" : a_fused.reasons.front().message);
+    ASSERT_TRUE(a_fused.plan.has_value());
+    if (!a_sep.plan.has_value() || !a_fused.plan.has_value()) {
+      return;
+    }
+    EXPECT_GT(a_sep.plan->estimate().scratch_bytes,
+              a_fused.plan->estimate().scratch_bytes);
+  }
+
+  // 3. Scheduler-shaped vocabulary handoff planning reserves disjoint per-turn
+  // `kHandoff` slots and `kProjectAndSample` workspace, and rejects invalid
+  // option combinations.
+  {
+    const ReservationLedger ledger(8 * kGiB, 8 * kGiB);
+    metal::MetalExecutionOptions eo;
+    eo.diagnostic_segment = metal::DiagnosticSegment::kQwen3TiedVocabulary;
+    eo.use_handoff_leases = true;
+    ExecutionRegistry reg;
+    reg.add(metal::make_metal_execution(eo));
+    WorkloadSettings ws = settings(64ULL << 20U, 2, 64);
+    ws.max_batch_tokens = 8;
+    ws.ane_prefill = AnePrefillPolicy::kDisabled;
+    ws.diagnostic_mode = true;
+
+    const Assessment a = assess(tied_model, m4_dev, reg, ws, ledger);
+    ASSERT_EQ(a.status, Assessment::Status::kEligible)
+        << (a.reasons.empty() ? "" : a.reasons.front().message);
+    ASSERT_TRUE(a.plan.has_value());
+    if (!a.plan.has_value()) {
+      return;
+    }
+
+    std::vector<ScratchPlacement> handoffs;
+    std::vector<ScratchPlacement> proj_outputs;
+    for (const ScratchPlacement& p : a.plan->scratch_layout().placements) {
+      if (p.target != ExecutionTarget::kMetal) {
+        continue;
+      }
+      if (p.phase == ExecutionPhase::kHandoff &&
+          p.role == ScratchBufferRole::kOutputHandoff) {
+        handoffs.push_back(p);
+      } else if (p.phase == ExecutionPhase::kProjectAndSample &&
+                 p.role == ScratchBufferRole::kOutputHandoff) {
+        proj_outputs.push_back(p);
+      }
+    }
+    EXPECT_GE(handoffs.size(), 8U);
+    EXPECT_GE(proj_outputs.size(), 1U);
+    for (const ScratchPlacement& h : handoffs) {
+      for (const ScratchPlacement& o : proj_outputs) {
+        if (h.arena_id == o.arena_id) {
+          const bool disjoint = (h.offset + h.size_bytes <= o.offset) ||
+                                (o.offset + o.size_bytes <= h.offset);
+          EXPECT_TRUE(disjoint)
+              << "handoff slot must remain disjoint from projection output";
+        }
+      }
+    }
+
+    // Mutually exclusive `use_handoff_leases` + `use_row_indices` is refused.
+    metal::MetalExecutionOptions bad_eo = eo;
+    bad_eo.use_row_indices = true;
+    ExecutionRegistry bad_reg;
+    bad_reg.add(metal::make_metal_execution(bad_eo));
+    const Assessment bad_a = assess(tied_model, m4_dev, bad_reg, ws, ledger);
+    EXPECT_EQ(bad_a.status, Assessment::Status::kIneligible);
+    EXPECT_FALSE(bad_a.plan.has_value());
+  }
+}
+#endif  // METALLM_DIAGNOSTICS
+
 }  // namespace
 }  // namespace metallm::runtime

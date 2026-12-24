@@ -1,22 +1,87 @@
 #ifndef METALLM_SRC_METAL_SEGMENT_BENCHMARK_HPP_
 #define METALLM_SRC_METAL_SEGMENT_BENCHMARK_HPP_
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <span>
 
+#include "metallm/core/error.hpp"
+#include "metallm/inference/scheduler.hpp"
 #include "metallm/metal/runtime.hpp"
 #include "metallm/runtime/execution.hpp"
+#include "metallm/runtime/preparation.hpp"
 
 namespace metallm::metal::benchmark_internal {
 
-// Explicitly scoped local benchmark entry point for Qwen3 BF16 token embedding
-// lookup + layer 0 input RMSNorm on uninstrumented Release builds. Isolated
-// from production model admission (`ExecutionRegistry::production()` stays
-// empty and `make_metal_execution()` rejects incomplete models).
-// Produces private on-device BF16 residual and normalized outputs with zero
-// readback, capture, logging, or validation overhead, and propagates real GPU
-// completion status.
+// Explicitly scoped local benchmark workloads on uninstrumented Release builds.
+// Isolated from production model admission (`ExecutionRegistry::production()`
+// stays empty and `make_metal_execution()` rejects incomplete models).
+// Produces private on-device outputs with zero readback, capture, logging,
+// counter heaps, or validation overhead, and propagates real GPU completion.
+enum class BenchmarkSegment : std::uint8_t {
+  kQwen3EmbeddingAndLayer0InputNorm = 0,
+  kQwen3EmbeddingToLayer0Qkv = 1,
+  kQwen3Layer0Qkv = 2,
+  kQwen3Layer0AttentionOutput = 3,
+  kQwen3Layer0GateUp = 4,
+  kQwen3Layer0GateUpSeparateSwiGlu = 5,
+  kQwen3Layer0GateUpFusedSwiGlu = 6,
+  kQwen3Layer0FusedSwiGluToDown = 7,
+  kQwen3Layer0Down = 8,
+  kQwen3TiedVocabulary = 9,
+};
+
+// Optional kernel family override for comparing vector vs TensorOps around
+// measured crossovers in local benchmarks (default `kPolicy` uses the
+// configuration-time selection policy).
+enum class BenchmarkLinearVariant : std::uint8_t {
+  kPolicy = 0,
+  kForceVector = 1,
+  kForceTensorOps = 2,
+};
+
+struct BenchmarkExecutionOptions {
+  MetalExecutionOptions base{};
+  BenchmarkSegment segment =
+      BenchmarkSegment::kQwen3EmbeddingAndLayer0InputNorm;
+  BenchmarkLinearVariant linear_variant = BenchmarkLinearVariant::kPolicy;
+  std::uint32_t external_input_rows = 0;
+  bool use_row_indices = false;
+  bool use_handoff_leases = false;
+};
+
+struct BenchmarkExecutorOptions {
+  std::uint32_t max_in_flight_submissions = 0;
+  std::uint32_t slot_count = 0;
+  // Initial BF16 activations copied once into the plan's budgeted
+  // `external_input_x` buffer during executor creation (outside timed loops).
+  std::span<const std::byte> external_input_bf16;
+  // Optional destination written with `(GPUEndTime - GPUStartTime) * 1e6` from
+  // `MTL4::CommitFeedback` on each completed commit so benchmarks report
+  // clean GPU interval separately from host submission-through-completion time.
+  // Production `create_metal_batch_executor()` never instantiates this path.
+  std::atomic<double>* last_gpu_us = nullptr;
+};
+
 std::shared_ptr<const runtime::ExecutionImplementation>
 make_segment_benchmark_execution(MetalExecutionOptions options = {});
+
+std::shared_ptr<const runtime::ExecutionImplementation>
+make_segment_benchmark_execution(BenchmarkExecutionOptions options);
+
+Result<std::shared_ptr<const inference::BatchExecutor>>
+create_segment_benchmark_executor(
+    std::shared_ptr<const runtime::PreparedModel> prepared_model,
+    BenchmarkExecutorOptions options = {});
+
+// Stages one BF16 final hidden row (`hidden_size * 2` bytes) into a planned
+// CPU-visible Metal `kHandoff` lease outside timed loops.
+Result<void> write_benchmark_handoff_row(
+    const runtime::PreparedModel& prepared_model,
+    const inference::BatchScratchLease& lease,
+    std::span<const std::byte> row_bf16) noexcept;
 
 }  // namespace metallm::metal::benchmark_internal
 

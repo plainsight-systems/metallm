@@ -26,7 +26,7 @@ function(metallm_add_metal_library target)
     endif()
     set(options)
     set(oneValueArgs STD MIN_OS)
-    set(multiValueArgs SOURCES)
+    set(multiValueArgs SOURCES FLAGS)
     cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
     set(all_sources ${ARG_SOURCES} ${ARG_UNPARSED_ARGUMENTS})
@@ -49,6 +49,7 @@ function(metallm_add_metal_library target)
             COMMAND "${METALLM_XCRUN}" --sdk macosx metal
                 "-std=${ARG_STD}"
                 "-mmacosx-version-min=${ARG_MIN_OS}"
+                ${ARG_FLAGS}
                 -c "${source}" -o "${air}"
             DEPENDS "${source}" VERBATIM)
         list(APPEND airs "${air}")
@@ -70,7 +71,7 @@ endfunction()
 function(metallm_add_embedded_metal_library target out_cpp_var)
     set(options)
     set(oneValueArgs STD MIN_OS)
-    set(multiValueArgs SOURCES)
+    set(multiValueArgs SOURCES FLAGS)
     cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
     set(gen_cpp "${CMAKE_CURRENT_BINARY_DIR}/${target}_embedded.cpp")
@@ -80,7 +81,8 @@ function(metallm_add_embedded_metal_library target out_cpp_var)
         metallm_add_metal_library(${target}_lib
             SOURCES ${ARG_SOURCES}
             STD "${ARG_STD}"
-            MIN_OS "${ARG_MIN_OS}")
+            MIN_OS "${ARG_MIN_OS}"
+            FLAGS ${ARG_FLAGS})
         set(lib_path "${${target}_lib_PATH}")
         add_custom_command(OUTPUT "${gen_cpp}"
             COMMAND "${CMAKE_COMMAND}"

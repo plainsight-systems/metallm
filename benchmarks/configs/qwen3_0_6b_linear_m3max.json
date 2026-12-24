@@ -1,0 +1,193 @@
+{
+  "name": "qwen3_0_6b_linear_m3max",
+  "model_family": "qwen3",
+  "segment": "linear_suite",
+  "seed": 20261221,
+  "warmup_submissions": 20,
+  "blocks": 5,
+  "submissions_per_block": 40,
+  "alternate_variant_order_by_block": true,
+  "max_in_flight": 1,
+  "command_slots": 2,
+  "cases": [
+    {
+      "name": "embed_qkv",
+      "workload": "embed-qkv",
+      "selection_mode": "fused",
+      "linear_variant": "policy",
+      "row_counts": [1, 4, 5, 8, 9, 12, 13, 64, 128]
+    },
+    {
+      "name": "qkv",
+      "workload": "qkv",
+      "linear_variant": "policy",
+      "x_file": "qkv.x",
+      "row_counts": [1, 4, 5, 8, 12, 13, 64, 128, 512]
+    },
+    {
+      "name": "attn_out",
+      "workload": "out",
+      "linear_variant": "policy",
+      "x_file": "out.x",
+      "row_counts": [1, 8, 12, 15, 16, 17, 24, 32, 33, 64, 128, 512]
+    },
+    {
+      "name": "gate_up",
+      "workload": "gu",
+      "linear_variant": "policy",
+      "x_file": "gu.x",
+      "row_counts": [1, 4, 5, 8, 12, 13, 64, 128, 512]
+    },
+    {
+      "name": "swiglu_down",
+      "workload": "sw-down",
+      "linear_variant": "policy",
+      "x_file": "gu.x",
+      "row_counts": [1, 8, 10, 11, 16, 17, 21, 22, 24, 32, 33, 64, 128, 512]
+    },
+    {
+      "name": "down",
+      "workload": "down",
+      "linear_variant": "policy",
+      "x_file": "down.x",
+      "row_counts": [1, 8, 12, 16, 17, 21, 22, 24, 32, 33, 64, 128, 512]
+    },
+    {
+      "name": "vocab",
+      "workload": "vocab",
+      "linear_variant": "policy",
+      "x_file": "vocab.x",
+      "row_counts": [1, 4, 5, 8, 9, 16, 32, 64, 128]
+    },
+    {
+      "name": "vocab_subset_from_128",
+      "workload": "vocab",
+      "linear_variant": "policy",
+      "x_file": "vocab.x",
+      "ext_rows": 128,
+      "use_row_indices": true,
+      "row_counts": [1, 4, 5, 8, 9]
+    },
+    {
+      "name": "vocab_handoff",
+      "workload": "vocab-handoff",
+      "linear_variant": "policy",
+      "x_file": "vocab.x",
+      "row_counts": [1, 2, 4, 5, 8, 9, 16, 32, 64, 128]
+    }
+  ],
+  "comparisons": [
+    {
+      "name": "swiglu_separate_vs_fused",
+      "a": {
+        "name": "sw_sep",
+        "workload": "sw-sep",
+        "linear_variant": "policy",
+        "x_file": "gu.x"
+      },
+      "b": {
+        "name": "sw_fused",
+        "workload": "sw-fused",
+        "linear_variant": "policy",
+        "x_file": "gu.x"
+      },
+      "row_counts": [1, 8, 9, 10, 11, 12, 13, 16, 17, 32, 64, 128, 512]
+    },
+    {
+      "name": "sw_fused_crossover_vec_vs_to",
+      "a": {
+        "name": "sw_fused_vec",
+        "workload": "sw-fused",
+        "linear_variant": "vector",
+        "x_file": "gu.x"
+      },
+      "b": {
+        "name": "sw_fused_to",
+        "workload": "sw-fused",
+        "linear_variant": "tensor_ops",
+        "x_file": "gu.x"
+      },
+      "row_counts": [1, 8, 9, 10, 11, 12, 13, 16, 17]
+    },
+    {
+      "name": "qkv_crossover_vec_vs_to",
+      "a": {
+        "name": "qkv_vec",
+        "workload": "qkv",
+        "linear_variant": "vector",
+        "x_file": "qkv.x"
+      },
+      "b": {
+        "name": "qkv_to",
+        "workload": "qkv",
+        "linear_variant": "tensor_ops",
+        "x_file": "qkv.x"
+      },
+      "row_counts": [4, 5, 8, 9, 12, 13]
+    },
+    {
+      "name": "gu_crossover_vec_vs_to",
+      "a": {
+        "name": "gu_vec",
+        "workload": "gu",
+        "linear_variant": "vector",
+        "x_file": "gu.x"
+      },
+      "b": {
+        "name": "gu_to",
+        "workload": "gu",
+        "linear_variant": "tensor_ops",
+        "x_file": "gu.x"
+      },
+      "row_counts": [4, 5, 8, 9, 12, 13]
+    },
+    {
+      "name": "attn_out_crossover_vec_vs_to",
+      "a": {
+        "name": "out_vec",
+        "workload": "out",
+        "linear_variant": "vector",
+        "x_file": "out.x"
+      },
+      "b": {
+        "name": "out_to",
+        "workload": "out",
+        "linear_variant": "tensor_ops",
+        "x_file": "out.x"
+      },
+      "row_counts": [12, 15, 16, 17, 24, 32, 33]
+    },
+    {
+      "name": "down_crossover_vec_vs_to",
+      "a": {
+        "name": "down_vec",
+        "workload": "down",
+        "linear_variant": "vector",
+        "x_file": "down.x"
+      },
+      "b": {
+        "name": "down_to",
+        "workload": "down",
+        "linear_variant": "tensor_ops",
+        "x_file": "down.x"
+      },
+      "row_counts": [12, 16, 17, 21, 22, 24, 32, 33]
+    },
+    {
+      "name": "vocab_crossover_vec_vs_to",
+      "a": {
+        "name": "vocab_vec",
+        "workload": "vocab",
+        "linear_variant": "vector",
+        "x_file": "vocab.x"
+      },
+      "b": {
+        "name": "vocab_to",
+        "workload": "vocab",
+        "linear_variant": "tensor_ops",
+        "x_file": "vocab.x"
+      },
+      "row_counts": [1, 4, 5, 8, 9, 16]
+    }
+  ]
+}
