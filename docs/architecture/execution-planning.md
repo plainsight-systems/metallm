@@ -46,6 +46,13 @@ capacity available for a reservation. The execution schedule stays valid.
 | Runtime | `LoadPlan` and its reservation → `PreparedModel` | Map prepared assets, allocate pools, instantiate pipelines and bind live resources. |
 | Scheduler | Ready requests and available slots → submissions | Choose the prefill route at admission, bind compatible variants and retain their resources through completion. |
 
+During configuration the planner resolves distinct state owners, collapses
+aliases onto their bindings and records how each representation advances
+and restores. The plan groups owners that advance with the row and identifies
+independent checkpoint and window updates. Load binds the
+[sequence cache](sequence-cache.md#preparing-and-publishing-state) to this
+layout and the prepared execution identity.
+
 The logical graph preserves the [model's semantics](model-semantics-and-resources.md#semantic-interfaces).
 For example, Qwen3's embedding lookup and output projection can read the
 same weight allocation. Their operations and intermediate results remain
@@ -178,8 +185,8 @@ compatible decode batch as soon as its first token is ready.
 
 ### Fresh prompts and resumed turns
 
-[Session resume](sessions.md#finding-the-resume-position) selects the latest
-usable checkpoint within the exact matching prefix. The scheduler chooses
+The [pinned resume plan](sequence-cache.md#admission-and-replay) supplies
+the starting position and any retained logits. The scheduler chooses
 among variants compiled at configuration time. Export to Metal and import
 from Metal are separate capabilities.
 
@@ -260,8 +267,9 @@ The diagnostic build uses production optimizations and adds selected tensor
 captures, oracle comparison hooks, GPU counters and per-operation timing.
 Its plans have a separate identity to account for capture storage and
 extended lifetimes. The host and Metal compilers exclude all diagnostic
-code, flags, bindings, buffers and synchronization from Release. Normal
-error reporting remains active.
+code, flags, bindings, buffers and synchronization from Release and
+performance builds. This includes audits of owner coverage, restore
+positions and per-row progress. Normal error reporting remains active.
 
 An external driver times the Release library. Establish decode latency in
 isolation, then replay the same prompt arrivals with chunked Metal prefill
@@ -280,7 +288,9 @@ The diagnostic harness checks the [steady-state allocation contract](memory-mana
 on the first and subsequent turns after the model becomes ready. It records
 configuration, load and initialization separately. Measurement starts at
 turn submission and covers formatting, encoding, cache lookup, scheduling,
-prefill, decode, text streaming and session commit or cancellation. It ends
+prefill, decode, text streaming and session commit or cancellation. Exercise
+shared publication, branch splits, eviction, pinned readers and queued
+retries under cache pressure. The interval ends
 after the final callback and release of the turn's output storage.
 
 | What the harness counts | How to interpret it |

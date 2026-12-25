@@ -102,10 +102,13 @@ These records belong to the session. The prepared tokenizer stays immutable.
    recomputed IDs against the prior continuation up to the first difference.
    This preserves an exact token match even when formatting had to restart
    earlier. The normal append path visits only the affected spans.
-4. **Hand off to inference.** The scheduler receives the full token count and
-   ordered ID ranges. Its [resume position](sessions.md#finding-the-resume-position)
-   can precede the token match. On cache eviction it can replay the IDs
-   directly. Each turn starts a fresh decoder with the resulting prompt context.
+4. **Hand off to inference.** Supply the full token count, ordered ID ranges
+   and exact matching length against the committed history. The
+   [sequence cache](sequence-cache.md#admission-and-replay) uses that length
+   directly for the corresponding private handle. Shared history follows
+   its own token path. The resume position can precede the token match.
+   Eviction still permits replay from IDs. Each turn starts a fresh decoder
+   with the resulting prompt context.
 
 ## Request and streaming workflow
 

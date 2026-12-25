@@ -107,6 +107,9 @@ shared weights alone do not imply shared runtime state.
 A layer can own several state objects. Each has a stable identity, logical
 geometry, retention rule and reset/update semantics. Execution supplies its
 encoding, alignment, allocation granularity and metadata cost.
+The planner uses those rules to bind each distinct owner once. The
+[sequence cache](sequence-cache.md#preparing-and-publishing-state) combines
+their retained ranges and checkpoints into a snapshot's restore positions.
 
 | Retention | Capacity rule per sequence |
 | --- | --- |

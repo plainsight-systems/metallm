@@ -25,7 +25,8 @@ flowchart TB
                 planner["Execution and resource planning<br/>Phase schedules, capacity, admission"]
                 text["Prompt formatting, tokenization,<br/>incremental text decoding"]
                 inference["Request state and scheduler<br/>Prefill / decode orchestration"]
-                runtime["Execution and resource runtime<br/>Sequence cache, submissions, completion"]
+                cache["Sequence cache<br/>Private handles and shared prefix index"]
+                runtime["Execution and resource runtime<br/>State storage, submissions, completion"]
                 metal["Metal adapter"]
                 anehost["Optional ANE integration"]
             end
@@ -53,6 +54,8 @@ flowchart TB
     files --> models
     models -->|"Resolved model and artifact lease"| runtime
     models -->|"Tokenizer assets"| text
+    inference <-->|"Prompt / pinned resume plan"| cache
+    cache <-->|"State bindings and leases"| runtime
     inference <-->|"Work and completion"| runtime
     runtime <--> metal
     runtime <-.-> anehost
@@ -79,8 +82,8 @@ and resources. The web UI uses the server. The public site explains the project.
 | Resource planner (`src/runtime/`) | CPU | Combine user settings, execution requirements and device capacity into load eligibility, reservation plans and admission limits. The same decisions serve every app. |
 | Sessions (native library) | CPU | Bind a conversation to a loaded model, retain committed messages and token segments, and coordinate turns and their cache references. |
 | Text processing (`src/tokenizer/`) | CPU | Compile tokenizer assets during acquisition, bind shared tables at load and handle prompt formatting, encoding, incremental decoding and text stops for all apps. |
-| Inference control (`src/inference/`) | CPU | Admit turns and stateless requests, select a resume position, schedule prefill and decode, apply sampling policy and handle cancellation. Own active sequence mappings. |
-| Sequence cache (`src/runtime/`) | CPU control, accelerator state | Retain compatible KV and recurrent state, share immutable prefixes within an authorized scope and reclaim idle state under pressure. |
+| Inference control (`src/inference/`) | CPU | Admit turns and stateless requests, schedule prefill and decode, apply sampling policy and handle cancellation. Own active sequence mappings. |
+| [Sequence cache](sequence-cache.md) (`src/inference/`) | CPU | Select and pin reusable state, publish private and authorized shared prefixes and evict idle snapshots. The runtime owns accelerator storage. |
 | Execution and memory (`src/runtime/`) | CPU control and accelerator work | Prepare weights and programs during configuration. Allocate pools and bind resources on load. Submit work and retire storage after completion. |
 | Metal adapter (`src/metal/`) | CPU | Select and specialize kernels during configuration. Own Metal devices, queues, pipelines and resource bindings. Report completion or execution errors. |
 | Kernel operations (`src/metal/`) | GPU | Execute the model's numerical operations, state updates, logit processing, and token selection. |
@@ -189,10 +192,11 @@ scratch reservations, or leaves it in a bounded queue.
 Requests that cannot fit the configured limits are rejected with a reason.
 The [scheduler](scheduling-and-execution.md) interleaves prefill and decode
 across active requests and groups compatible work within the resource plan.
-Each request keeps independent sequence and sampling state. Prefill resumes
-at the latest matching position with all required state available. Eviction
-can require replay from retained IDs. Prefill produces the first prediction.
-Decode then consumes generated tokens and advances that state.
+The [sequence cache](sequence-cache.md#admission-and-replay) follows a
+private handle and searches authorized shared prefixes. The winning lease
+determines where prefill starts. An exact hit with retained logits goes
+directly to token selection. Each request owns its writes and sampling state.
+Decode consumes selected tokens and advances that state.
 The CPU supplies sampling settings; logit processing, filtering, and token
 selection run on the GPU. Logits stay on the GPU through token selection.
 Selected IDs and requested output metadata become

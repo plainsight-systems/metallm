@@ -12,7 +12,10 @@ See [tokenization](tokenization.md) for ahead-of-time compilation, shared
 read-only tables, prompt encoding and streaming text output.
 
 See [sessions](sessions.md) for the conversation interface, turn lifecycle,
-token reuse, sequence checkpoints and cache eviction.
+token reuse and committed history.
+
+See [sequence-cache](sequence-cache.md) for private handles, shared prefix
+lookup, restore positions, publication and eviction.
 
 See [model-semantics-and-resources](model-semantics-and-resources.md) for
 heterogeneous layers, component selection, tensor bindings and state capacity

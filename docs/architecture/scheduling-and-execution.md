@@ -16,7 +16,7 @@ submit through the same library interfaces.
 | Boundary | Responsibility |
 | --- | --- |
 | `Session::submit` and `InferenceEngine::generate` | Validate the request, claim a bounded request slot and return a `GenerationRequest` lease. |
-| Admission, CPU | Assign an active worker, pin the resume position and reserve private sequence growth for the turn. |
+| Admission, CPU | Acquire the [resume plan and lease](sequence-cache.md#admission-and-replay), worker and private sequence growth together. |
 | `TurnExecutor::run_turn`, CPU worker | Register the turn with the coordinator. Consume completed results, call `TurnExecutionSink` and report whether the turn can continue. |
 | Scheduler, CPU coordinator | Select the prefill route at admission, choose ready rows, enforce plan limits, acquire submission resources and route each completion to its turn. |
 | Execution runtime, CPU | Bind the selected schedule to live ranges, encode dependencies and submit through the Metal or ANE adapter. |
@@ -38,11 +38,10 @@ flowchart TD
     fits -->|Yes| slot{"Request slot available?"}
     slot -->|No| busy["Return busy"]
     slot -->|Yes| wait["Queue turn with staged input"]
-    wait --> admit{"Worker and sequence capacity available?"}
-    admit -->|No| retry["Wait for capacity change"]
+    wait --> admit{"Can the worker, resume plan and<br/>private growth be acquired together?"}
+    admit -->|No| retry["Release provisional leases<br/>Wait for capacity change"]
     retry --> admit
-    admit -->|Yes| resume["Pin compatible prefix and reserve private growth"]
-    resume --> hit{"Complete hit with usable logits?"}
+    admit -->|Yes| hit{"Complete hit with usable logits?"}
     hit -->|Yes| select["Metal token selection"]
     hit -->|No| route["Select prefill route from policy, prefix,<br/>active GPU decodes and available slots"]
     route --> prefill["Process the next chunk on the selected device"]
@@ -55,19 +54,28 @@ flowchart TD
     sink -->|Stop| finish["Finalize turn and release active capacity"]
 ```
 
-Admit the oldest turn that fits. Recheck [resume state](sessions.md#finding-the-resume-position)
-when capacity changes. A waiting turn holds its request storage and session
-claim. Acquire the active worker and sequence capacity together. Reclaim
-idle prefixes before delaying admission. When a smaller turn bypasses the
+Admit the oldest turn that fits. The coordinator owns cache mutation.
+Use the position returned with the winning lease throughout admission and
+route selection. Reclaim idle prefixes and try earlier feasible positions
+before delaying admission. A waiting turn holds its request storage and
+session claim. On a capacity change, reuse saved positions for live
+generations and refresh expired matches. When a smaller turn bypasses the
 oldest waiting turn, give that oldest turn first claim on returning capacity.
 Only admit more work that leaves its required capacity available.
 
 Track the processed position, outstanding input range and last selected ID
-separately. A successful completion advances the position by valid inputs
-only. Sampling leaves the selected ID pending until its decode step consumes
+separately. Sampling leaves the selected ID pending until decode consumes
 it. An exact prefix hit without usable logits replays enough input to produce
 the next prediction. Intermediate prefill chunks advance state without
 sampling.
+
+Bind state owners at load. On successful completion, advance the row once
+by the consumed input count. Owners sharing that progress inherit the row
+position. Record independent changes only when they occur. This replaces
+per-token owner initialization, completeness checks and copying with a
+single progress update. The [cache](sequence-cache.md#hot-path) summarizes
+joint restore positions at publication. Device errors and cancellation
+prevent affected writes from becoming reusable.
 
 ### Prefill placement
 
@@ -194,7 +202,7 @@ on the GPU. Workers call the sink outside scheduler locks.
 | Event | Action |
 | --- | --- |
 | Output ring fills | The stream worker waits for space. Its turn becomes ready again only after the sink accepts continuation. Other rows keep running. |
-| A row stops | Remove it from future batches. Commit a successful turn with its actual processed position and retained IDs. |
+| A row stops | Remove it from future batches. Commit the successful exchange and retain eligible private state. Publish shared state only by explicit request. |
 | Queued cancellation | Remove the turn and roll back staged input immediately. |
 | In-flight cancellation | Suppress further work and output for that row. Preserve the submitted row map, drain its device uses and discard provisional writes. Other successful rows continue. |
 | Submission failure | Invalidate affected writes, release their leases after final use and report failure to affected turns. A prepared fallback can resume from a compatible intact checkpoint. |

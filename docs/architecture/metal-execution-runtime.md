@@ -166,8 +166,11 @@ sequenceDiagram
 The scheduler leases ranges for a compatible phase and batch shape.
 The executor looks up the corresponding prepared program, fills the row
 records and encodes one command buffer per submission.
-It binds the pinned prefix for reading and each turn's private ranges for
-writing. All pipelines and storage are ready before the first request.
+The [sequence cache](sequence-cache.md#execution-and-retirement) supplies
+the starting position and pinned reads. Metal uses the bound block table,
+fixed-state slots and private write ranges directly. The row map keeps
+these bindings stable through completion. All pipelines and storage are
+ready before the first request.
 Through completion, metallm [borrows reserved storage](memory-management.md#steady-state-storage)
 with zero general-purpose heap allocations or new device backing.
 When a slot is busy the coordinator can advance independent work.
@@ -178,9 +181,9 @@ When a slot is busy the coordinator can advance independent work.
 | Project and sample | Project the final row from Metal or [ANE prefill](execution-planning.md#state-handoff), or reuse retained logits on an exact hit. Select the first ID. |
 | Decode step | Consume one pending ID, update state, project and sample the next ID in the same submission. |
 
-Logits stay on the GPU. Shared results carry selected IDs, status and
-confirmed state metadata. Each turn's identity and random state follow
-the turn across changes in batch order.
+Logits stay on the GPU. Shared results carry selected IDs, status,
+one progress update per row and any independent state changes. Identity
+and random state follow each turn across changes in batch order.
 
 ## Synchronization and completion
 
@@ -217,6 +220,7 @@ The [diagnostic harness](execution-planning.md#diagnostics-and-measurement)
 maps dispatches to logical operations, compares selected outputs and logits
 with an external engine and counts allocations through completion.
 Diagnostic plans account for capture buffers and extended lifetimes.
-Release compiles out host and shader instrumentation. Compare fused and
+Release and performance builds compile out host and shader instrumentation,
+including progress audits and hot-path logging. Compare fused and
 standalone programs on identical workloads using external Release timings
 for prefill, inter-token latency and throughput.

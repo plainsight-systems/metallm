@@ -32,13 +32,13 @@ sequenceDiagram
     participant S as Session
     participant T as CPU tokenizer
     participant R as Scheduler and cache
-    participant G as Metal GPU
+    participant G as Execution runtime
     App->>S: Submit new messages
     S->>T: Borrow encoding scratch for the proposed turn
     T-->>S: Reused IDs and newly encoded suffix
-    S->>R: Full logical prompt and generation limits
-    R->>R: Pin state and reserve growth
-    R->>G: Prefill from resume position
+    S->>R: Prompt, private match, scope and limits
+    R->>R: Acquire resume plan, pin and private growth
+    R->>G: Prefill the suffix or use retained logits
     loop Generation
         G-->>R: Completed work and selected ID
         R-->>S: Processed position and sampled ID
@@ -71,10 +71,10 @@ keeps its resources alive through completion.
 | Owner | Retained data | Lifetime |
 | --- | --- | --- |
 | Session, CPU | Ordered messages, roles, tool exchanges and formatting options. These define the next prompt. | Conversation |
-| Session, CPU | Token IDs, segment boundaries, formatting dependencies and the processed position for retained state. | Reusable across turns, including after cache eviction |
+| Session, CPU | Token IDs, segment boundaries and formatting dependencies. | Reusable across turns, including after cache eviction |
 | [Tokenizer](tokenization.md#multi-turn-encoding), CPU | Shared immutable tables, borrowed encoding scratch and a private decoder per request. | Model, encode operation and request respectively |
 | Scheduler, CPU | Admission, request-to-state mappings, sampling state, progress and cancellation. | Outstanding turn |
-| Sequence cache, runtime | KV pages, sliding windows, recurrent checkpoints, indexer and auxiliary state. | Active use or budgeted idle retention |
+| [Sequence cache](sequence-cache.md) and memory runtime | Snapshot generations, processed positions, KV pages, windows, recurrent checkpoints, indexer and auxiliary state. | Active use or budgeted idle retention |
 
 Model configuration sizes the [host pools](memory-management.md#steady-state-storage)
 for the installed Mac. Turn submission borrows a move-only `GenerationRequest`
@@ -96,55 +96,27 @@ inputs. Reuse also requires the new prompt to contain those exact IDs.
 
 ## Finding the resume position
 
-```mermaid
-flowchart TD
-    turn["Committed history and new messages"] --> format["Find the last stable formatting boundary"]
-    format --> encode["Reuse stable token segments<br/>Encode the affected suffix"]
-    encode --> match["Find the exact common token prefix<br/>with compatible execution inputs"]
-    match --> state{"State available for all<br/>required layers?"}
-    state -->|At the matching boundary| resume["Resume there"]
-    state -->|At an earlier boundary| restore["Restore the earlier checkpoint"]
-    state -->|Evicted or no match| replay["Start at position zero"]
-    resume --> run["Process the remaining prompt IDs"]
-    restore --> run
-    replay --> run
-    run --> next["Sample the next token"]
-```
-
-The tokenizer identifies unchanged segments and compares newly encoded IDs
-where the template changed. A session can follow its retained prefix directly
-without hashing the conversation each turn. The cache chooses the latest
-position within that exact prefix where **every required state object** can
-resume. The model, weights, execution layout, positions, masks and other inputs
-must agree through that position. A complete prompt hit still needs a next-token
-prediction. If the cache holds only sequence state, resume early enough to
-process the final prompt token and produce logits.
+The [tokenizer](tokenization.md#multi-turn-encoding) gives the scheduler the
+exact match against the committed ID history. The private handle names the
+snapshot for that history. The [sequence cache](sequence-cache.md#admission-and-replay)
+bounds reuse by the state actually processed and the positions from which
+all required layers can resume. A complete token match still needs a next-token
+prediction. Without retained logits the runtime replays at least the final
+prompt token.
 
 For example, a Qwen3 template can omit the previous assistant's thinking block
 when a new user message arrives. The next prompt diverges immediately after
 the assistant header. The runtime can reuse the prefix through that header
 and replay the visible answer followed by the new user turn.
 
-| Model | What makes a position usable |
-| --- | --- |
-| Qwen3 | Full-history KV covers the prefix. A shorter match can use the corresponding logical range. |
-| Gemma 4 | Global KV and each layer's required window are present at that position. Shared KV owners count once. |
-| Qwen4 MoE | Attention and indexer history, recurrent state, convolution history and n-gram state agree at the same position. Restore an earlier checkpoint and replay if necessary. |
-
 ## Sharing and eviction
 
 Reuse defaults to the session. A caller can authorize a shared scope for
 sessions using a common prefix, such as several agents working with the same
-repository context. The cache shares completed, immutable prefix state.
-Each continuation owns its writes, copying a shared partial page or mutable
-checkpoint before modifying it.
+repository context. Reading from that scope and publishing to it are separate
+operations. Normal commit updates the session's private handle. Explicit
+publication makes a completed immutable prefix available to that scope.
 
-The [planner](model-semantics-and-resources.md#persistent-state-and-capacity)
-budgets session messages and token history as host memory. The sequence-cache
-budget covers active state, retained prefixes and checkpoints, charging shared
-allocations once. Admission checks the full context and output allowance even
-on a cache hit. It pins the chosen state and reserves space for growth before
-submission. A queued turn rechecks available state at admission. Under
-pressure, active work takes priority over idle prefixes.
-An allocation becomes reusable after its final owner and in-flight submission
-release it.
+The session retains a handle without pinning idle storage. Eviction makes
+the handle a miss. The next turn can reuse a shared prefix or replay the
+committed IDs within its [memory budget](memory-management.md#turn-admission-and-reuse).

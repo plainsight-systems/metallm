@@ -82,7 +82,7 @@ plan while its users finish.
 | Derived weights | Bind each distinct representation prepared during configuration. Charge compiled ANE and Metal representations separately unless they share verified backing. |
 | Sequence state | Reserve the effective worker count times the per-sequence cost. Active state, retained prefixes and checkpoints draw from this pool. |
 | Scratch | Preallocate aligned activation storage, staging and handoff slots for the permitted concurrent submissions. |
-| Host overhead | Budget tokenizer tables and scratch, bounded session history, request and decoder state, submission records and stream queues. |
+| Host overhead | Budget tokenizer tables and scratch, bounded session history, sequence indexes, request and decoder state, submission records and stream queues. |
 | Preparation peak | Add temporary staging, device initialization and framework workspace live only during load. |
 
 **Steady bytes** sum the first five categories. **Load peak** adds temporary
@@ -130,10 +130,17 @@ cursors and borrows only the slots it needs.
 | Work | Reusable storage |
 | --- | --- |
 | Prompt formatting and encoding | A bounded arena per concurrent encode. Transfer retained IDs and boundaries to turn storage before resetting the arena. |
-| Admission and session resume | Request records, block tables, checkpoint search scratch and private write slots. |
+| [Sequence cache](sequence-cache.md) | Snapshot slots, token runs, scoped radix nodes, restore ranges, checkpoints and eviction metadata. Reserve space for branch splits and publication. |
+| Admission and session resume | Request records, bounded candidate storage, block tables and private write slots. |
 | Generation | Fixed-capacity token ID and response buffers, decoder state and stop matching workspace per active request. |
 | Prefill and decode | Submission records, bindings, scratch slots and handoff buffers sized by concurrent work. |
 | Streaming and commit | A bounded byte ring per stream and reserved session history. Preserve unread bytes until consumed and transfer committed data before releasing turn storage. |
+
+Size the index from the configured entry, context and checkpoint limits.
+Charge physical blocks once across all references. Retained logits count
+against the cache budget and occupy stable storage independent of reusable
+projection scratch. When retention space runs out, evict idle entries or
+skip retention. A successful turn can still commit its history.
 
 The [diagnostic harness](execution-planning.md#allocation-counting) counts
 allocations across these stages, including asynchronous completion. A pool
@@ -147,8 +154,9 @@ sequenceDiagram
     participant C as Sequence cache
     participant P as Submission pools
     participant D as Metal or ANE
-    S->>C: Pin the resume position and reserve growth
-    C-->>S: Retained ranges and private write capacity
+    S->>C: Select and pin the best usable prefix
+    C-->>S: Resume plan and lease
+    S->>S: Reserve private growth with the worker
     S->>S: Select a prepared route using active decodes and free slots
     loop Each ready prefill chunk or decode batch
         S->>P: Borrow slots for the prepared variant
@@ -168,16 +176,17 @@ sequenceDiagram
 Admission checks the full prompt and output allowance. Block tables map
 token positions to pool blocks for full-history and sliding-window state.
 Fixed-size recurrent state uses dedicated slots. A prefix hit pins the
-matching blocks. The cache reserves space for new blocks and any private
-copies needed to modify a shared partial page or checkpoint. Each
-continuation owns its writes. Idle, unpinned prefixes yield space first.
-Eviction returns blocks to the model's pool. The model keeps its steady
-reservation.
+matching blocks. The scheduler reserves new blocks and private copies for
+shared partial pages or mutable checkpoints. Each continuation owns its
+writes. Idle, unpinned prefixes yield space first. Eviction returns a block
+to the pool only after its last snapshot, active turn and submitted reader
+release it. The model keeps its steady reservation.
 
 A request outside the configured limits is rejected. A temporary shortage
 of workers or state places the request in the bounded queue without holding
-a partial reservation. Admission rechecks the [resume position](sessions.md#finding-the-resume-position)
-when it retries. If a submission slot is busy, the scheduler can advance
+a partial reservation. On retry, the scheduler can reuse a saved
+[resume position](sequence-cache.md#admission-and-replay) when it pins the
+same live generation. If a submission slot is busy, the scheduler can advance
 other ready work. Pool exhaustion never triggers heap growth.
 
 ### Scratch and accelerator handoffs
