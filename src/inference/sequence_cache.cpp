@@ -1,6 +1,10 @@
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -8,12 +12,13 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "core/alloc_diag.hpp"
 #include "core/errors.hpp"
+#include "inference/cache_resource_internal.hpp"
 #include "metallm/inference/session.hpp"
+#include "metallm/runtime/execution_plan.hpp"
 
 namespace metallm::inference {
 
@@ -21,55 +26,124 @@ namespace {
 
 constexpr Stage kStage = Stage::kInference;
 constexpr std::size_t kSharingScopeCap = 128;
+constexpr std::uint32_t kSlotIndexBits = 20U;
+constexpr std::uint64_t kSlotIndexMask = (1ULL << kSlotIndexBits) - 1ULL;
+constexpr std::uint64_t kManagedBackingBit = 1ULL << 63U;
+constexpr std::uint32_t kInvalidSlot =
+    std::numeric_limits<std::uint32_t>::max();
+constexpr std::uint32_t kInvalidNode =
+    std::numeric_limits<std::uint32_t>::max();
+constexpr std::uint32_t kInvalidCp = std::numeric_limits<std::uint32_t>::max();
+constexpr std::uint32_t kInvalidPartition =
+    std::numeric_limits<std::uint32_t>::max();
+constexpr std::uint32_t kInvalidResource =
+    std::numeric_limits<std::uint32_t>::max();
 
-bool has_checkpoint(const StateOwnerCheckpoint& owner,
-                    std::uint64_t pos) noexcept {
-  return std::find(owner.checkpoint_positions.begin(),
-                   owner.checkpoint_positions.end(),
-                   pos) != owner.checkpoint_positions.end();
+std::uint64_t make_handle_id(std::uint64_t generation,
+                             std::size_t slot_index) noexcept {
+  return (generation << kSlotIndexBits) |
+         static_cast<std::uint64_t>(slot_index + 1U);
 }
 
-bool owner_supports_position(const models::StateSpec& spec,
-                             const StateOwnerCheckpoint& owner,
-                             std::uint64_t pos) noexcept {
-  if (pos == 0) {
-    return true;
+std::uint64_t make_managed_backing_id(std::uint64_t generation,
+                                      std::size_t slice_index) noexcept {
+  return kManagedBackingBit |
+         ((generation & ((1ULL << 43U) - 1ULL)) << kSlotIndexBits) |
+         static_cast<std::uint64_t>(slice_index + 1U);
+}
+
+struct ManagedSliceDecodeRequest {
+  std::uint64_t backing_id = 0;
+  std::size_t slice_count = 0;
+};
+
+std::optional<std::uint32_t> decode_managed_slice(
+    ManagedSliceDecodeRequest req) noexcept {
+  if ((req.backing_id & kManagedBackingBit) == 0ULL) {
+    return std::nullopt;
   }
-  if (pos > owner.processed_position) {
-    return false;
+  const std::size_t encoded =
+      static_cast<std::size_t>(req.backing_id & kSlotIndexMask);
+  if (encoded == 0 || (encoded - 1U) >= req.slice_count) {
+    return std::nullopt;
   }
-  if (std::holds_alternative<models::FullHistoryKvState>(spec.geometry) ||
-      std::holds_alternative<models::CompressedHistoryState>(spec.geometry)) {
-    return true;
+  return static_cast<std::uint32_t>(encoded - 1U);
+}
+
+struct HandleDecodeRequest {
+  std::uint64_t handle_id = 0;
+  std::size_t slot_count = 0;
+};
+
+std::optional<std::size_t> decode_slot_index(HandleDecodeRequest req) noexcept {
+  const std::size_t encoded =
+      static_cast<std::size_t>(req.handle_id & kSlotIndexMask);
+  if (encoded == 0 || (encoded - 1U) >= req.slot_count) {
+    return std::nullopt;
   }
-  if (const auto* win =
-          std::get_if<models::SlidingWindowKvState>(&spec.geometry)) {
-    if (pos == owner.processed_position || has_checkpoint(owner, pos)) {
+  return encoded - 1U;
+}
+
+// Fast chunked longest common prefix over contiguous token ID spans.
+std::size_t lcp_tokens(std::span<const std::uint32_t> a,
+                       std::span<const std::uint32_t> b,
+                       std::size_t pos = 0) noexcept {
+  const std::size_t end = std::min(a.size(), b.size());
+  while (pos + 16U <= end &&
+         std::memcmp(a.data() + pos, b.data() + pos, 64U) == 0) {
+    pos += 16U;
+  }
+  while (pos < end && a[pos] == b[pos]) {
+    ++pos;
+  }
+  return pos;
+}
+
+std::uint64_t fnv1a_mix(std::uint64_t h, const void* data,
+                        std::size_t len) noexcept {
+  const auto* p = static_cast<const unsigned char*>(data);
+  for (std::size_t i = 0; i < len; ++i) {
+    h ^= static_cast<std::uint64_t>(p[i]);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+std::uint64_t hash_partition_key(std::string_view scope,
+                                 const SequenceExecutionIdentity& id) noexcept {
+  std::uint64_t h = 14695981039346656037ULL;
+  h = fnv1a_mix(h, scope.data(), scope.size());
+  const std::uint8_t sep = 0xFFU;
+  h = fnv1a_mix(h, &sep, 1);
+  h = fnv1a_mix(h, id.artifact_id.hex.data(), id.artifact_id.hex.size());
+  h = fnv1a_mix(h, &sep, 1);
+  h = fnv1a_mix(h, id.family.data(), id.family.size());
+  h = fnv1a_mix(h, &sep, 1);
+  h = fnv1a_mix(h, id.tokenizer_derived_id.data(),
+                id.tokenizer_derived_id.size());
+  h = fnv1a_mix(h, &sep, 1);
+  h = fnv1a_mix(h, id.implementation_id.data(), id.implementation_id.size());
+  h = fnv1a_mix(h, &id.implementation_version,
+                sizeof(id.implementation_version));
+  h = fnv1a_mix(h, &id.device_registry_id, sizeof(id.device_registry_id));
+  h = fnv1a_mix(h, &id.state_layout_digest, sizeof(id.state_layout_digest));
+  const auto ep = static_cast<std::uint64_t>(id.selection.entry_point);
+  h = fnv1a_mix(h, &ep, sizeof(ep));
+  for (const auto comp : id.selection.extra_components) {
+    const auto c = static_cast<std::uint64_t>(comp);
+    h = fnv1a_mix(h, &c, sizeof(c));
+  }
+  return h;
+}
+
+bool has_checkpoint_value(std::span<const std::uint64_t> cps,
+                          std::uint64_t pos) noexcept {
+  for (const std::uint64_t cp : cps) {
+    if (cp == pos) {
       return true;
     }
-    const std::uint64_t required_start =
-        pos > win->window_tokens ? pos - win->window_tokens : 0;
-    return owner.earliest_retained_position <= required_start;
-  }
-  if (std::holds_alternative<models::FixedTensorState>(spec.geometry)) {
-    // Fixed-size recurrent, convolutional and PLE n-gram states cannot be
-    // arbitrarily truncated; they may resume only at explicit checkpoints.
-    return has_checkpoint(owner, pos);
   }
   return false;
-}
-
-const StateOwnerCheckpoint* find_owner_sorted(
-    const std::vector<std::pair<std::uint32_t, const StateOwnerCheckpoint*>>&
-        index,
-    std::uint32_t state_id) noexcept {
-  const auto it = std::lower_bound(
-      index.begin(), index.end(), state_id,
-      [](const auto& entry, std::uint32_t id) { return entry.first < id; });
-  if (it == index.end() || it->first != state_id) {
-    return nullptr;
-  }
-  return it->second;
 }
 
 void reserve_identity_strings(SequenceExecutionIdentity& id) {
@@ -92,6 +166,7 @@ bool assign_identity_in_place(SequenceExecutionIdentity& dst,
   }
   dst.artifact_id.hex.assign(src.artifact_id.hex.data(),
                              src.artifact_id.hex.size());
+  dst.selection.entry_point = src.selection.entry_point;
   dst.selection.extra_components.assign(src.selection.extra_components.begin(),
                                         src.selection.extra_components.end());
   dst.family.assign(src.family.data(), src.family.size());
@@ -101,19 +176,38 @@ bool assign_identity_in_place(SequenceExecutionIdentity& dst,
                                src.implementation_id.size());
   dst.implementation_version = src.implementation_version;
   dst.device_registry_id = src.device_registry_id;
+  dst.state_layout_digest = src.state_layout_digest;
   return true;
 }
 
-}  // namespace
-
-void ResumeWorkspace::reserve(std::size_t max_state_owners,
-                              std::size_t max_checkpoints_per_owner) {
-  required_specs.reserve(max_state_owners);
-  owner_index.reserve(max_state_owners);
-  candidates.reserve(std::max<std::size_t>(
-      16,
-      max_state_owners * std::max<std::size_t>(1, max_checkpoints_per_owner)));
+bool is_handle_excluded(std::span<const std::uint64_t> excluded,
+                        std::uint64_t handle_id) noexcept {
+  for (const std::uint64_t ex : excluded) {
+    if (ex == handle_id) {
+      return true;
+    }
+  }
+  return false;
 }
+
+bool identities_compatible(const SequenceExecutionIdentity* stored,
+                           const SequenceExecutionIdentity* expected) noexcept {
+  if (expected == nullptr) {
+    return true;
+  }
+  if (stored == nullptr) {
+    return false;
+  }
+  return *stored == *expected;
+}
+
+std::uint64_t saturating_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
+  return a > std::numeric_limits<std::uint64_t>::max() - b
+             ? std::numeric_limits<std::uint64_t>::max()
+             : (a + b);
+}
+
+}  // namespace
 
 SequenceExecutionIdentity make_execution_identity(
     const models::ResolvedModel& model,
@@ -128,207 +222,212 @@ SequenceExecutionIdentity make_execution_identity(
                                   : std::string{},
       .implementation_id = {},
       .implementation_version = 0,
-      .device_registry_id = 0};
+      .device_registry_id = 0,
+      .state_layout_digest = 0};
   if (prepared_model != nullptr) {
     const auto& plan = prepared_model->plan();
-    id.implementation_id = plan.implementation_id();
+    id.implementation_id = std::string(plan.implementation_id());
     id.implementation_version = plan.implementation_version();
     id.device_registry_id = plan.device_registry_id();
+    id.state_layout_digest = plan.state_layout().layout_digest;
+  } else {
+    id.state_layout_digest =
+        runtime::compile_prepared_state_layout(model).layout_digest;
   }
   return id;
 }
 
-ResumePlan select_resume_position(const models::ResolvedModel& model,
-                                  std::span<const std::uint32_t> prompt_tokens,
-                                  const SequenceCacheHandle* cache,
-                                  ResumeWorkspace& workspace) {
-  METALLM_DIAG_PHASE(kCacheLookup);
-  ResumePlan plan;
-  plan.replay_tokens = prompt_tokens.size();
-  plan.full_recompute = true;
-
-  if (cache == nullptr || cache->evicted || cache->processed_tokens == 0 ||
-      cache->cached_tokens.empty() || prompt_tokens.empty()) {
-    return plan;
-  }
-
-  // Reject handles explicitly bound to an incompatible model artifact,
-  // selection or family.
-  if (cache->execution_identity != nullptr &&
-      !cache->execution_identity->artifact_id.hex.empty()) {
-    const auto& id = *cache->execution_identity;
-    if (!(id.artifact_id == model.artifact.manifest.id) ||
-        !(id.selection == model.selection) || id.family != model.family) {
-      return plan;
-    }
-  }
-
-  // Strictly bound matching prefix to processed_tokens (never treat an
-  // unprocessed last-sampled token ID as cached state).
-  const std::size_t usable_cached =
-      static_cast<std::size_t>(std::min<std::uint64_t>(
-          cache->processed_tokens, cache->cached_tokens.size()));
-  const std::size_t max_cmp = std::min(prompt_tokens.size(), usable_cached);
-  std::size_t common = 0;
-  while (common < max_cmp &&
-         prompt_tokens[common] == cache->cached_tokens[common]) {
-    ++common;
-  }
-  plan.common_prefix_tokens = common;
-  if (common == 0) {
-    return plan;
-  }
-
-  // Retained next-token logits belong strictly to `cache->processed_tokens`.
-  std::size_t upper = common;
-  const bool logits_at_prompt_end =
-      cache->has_next_token_logits &&
-      static_cast<std::uint64_t>(prompt_tokens.size()) ==
-          cache->processed_tokens;
-  if (upper == prompt_tokens.size() && !logits_at_prompt_end) {
-    upper = prompt_tokens.size() - 1;
-  }
-  if (upper == 0) {
-    return plan;
-  }
-
-  // Collect all required non-alias state owners from the resolved model into
-  // the reusable flat workspace (zero map/set/vector allocations when
-  // reserved).
-  auto& required_specs = workspace.required_specs;
-  auto& owner_index = workspace.owner_index;
-  auto& candidates = workspace.candidates;
-  required_specs.clear();
-  owner_index.clear();
-  candidates.clear();
-
-  for (const auto& st : model.state) {
-    if (!st.alias_of_state.has_value()) {
-      required_specs.push_back(&st);
-    }
-  }
-
-  std::size_t chosen = 0;
-  if (required_specs.empty()) {
-    chosen = upper;
-  } else {
-    for (const auto& owner : cache->state_owners) {
-      owner_index.emplace_back(owner.state_id, &owner);
-    }
-    std::sort(owner_index.begin(), owner_index.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
-
-    // Verify every required non-alias state owner is present.
-    std::uint64_t min_processed = upper;
-    const StateOwnerCheckpoint* first_fixed = nullptr;
-    for (const auto* spec : required_specs) {
-      const StateOwnerCheckpoint* owner =
-          find_owner_sorted(owner_index, spec->id);
-      if (owner == nullptr) {
-        return plan;  // Missing state owner -> full recompute.
-      }
-      min_processed = std::min(min_processed, owner->processed_position);
-      if (first_fixed == nullptr &&
-          std::holds_alternative<models::FixedTensorState>(spec->geometry)) {
-        first_fixed = owner;
-      }
-    }
-
-    auto all_support = [&](std::uint64_t pos) {
-      for (const auto* spec : required_specs) {
-        const StateOwnerCheckpoint* owner =
-            find_owner_sorted(owner_index, spec->id);
-        if (owner == nullptr || !owner_supports_position(*spec, *owner, pos)) {
-          return false;
-        }
-      }
-      return true;
-    };
-
-    if (first_fixed != nullptr) {
-      candidates.assign(first_fixed->checkpoint_positions.begin(),
-                        first_fixed->checkpoint_positions.end());
-      std::sort(candidates.begin(), candidates.end(),
-                std::greater<std::uint64_t>{});
-      candidates.erase(std::unique(candidates.begin(), candidates.end()),
-                       candidates.end());
-      for (const std::uint64_t pos : candidates) {
-        if (pos > 0 && pos <= min_processed && all_support(pos)) {
-          chosen = static_cast<std::size_t>(pos);
-          break;
-        }
-      }
-    } else if (min_processed > 0) {
-      if (all_support(min_processed)) {
-        chosen = static_cast<std::size_t>(min_processed);
-      } else {
-        for (const auto* spec : required_specs) {
-          const StateOwnerCheckpoint* owner =
-              find_owner_sorted(owner_index, spec->id);
-          if (owner == nullptr) continue;
-          for (const std::uint64_t cp : owner->checkpoint_positions) {
-            if (cp > 0 && cp <= min_processed) {
-              candidates.push_back(cp);
-            }
-          }
-        }
-        std::sort(candidates.begin(), candidates.end(),
-                  std::greater<std::uint64_t>{});
-        candidates.erase(std::unique(candidates.begin(), candidates.end()),
-                         candidates.end());
-        for (const std::uint64_t pos : candidates) {
-          if (all_support(pos)) {
-            chosen = static_cast<std::size_t>(pos);
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  plan.resume_position = chosen;
-  plan.replay_tokens = prompt_tokens.size() - chosen;
-  plan.full_recompute = (chosen == 0);
-  plan.shared_prefix_hit = (chosen > 0 && cache->immutable_shared);
-  plan.source_handle_id = chosen > 0 ? cache->handle_id : 0;
-  return plan;
-}
-
-// --- SequenceCachePool -----------------------------------------------------
+// --- SequenceCachePool::Lease::State ---------------------------------------
 
 struct SequenceCachePool::Lease::State {
+  struct RadixNode {
+    std::uint32_t parent = kInvalidNode;
+    std::uint32_t first_child = kInvalidNode;
+    std::uint32_t next_sibling = kInvalidNode;
+    std::uint32_t depth = 0;
+    std::uint32_t edge_slot = kInvalidSlot;
+    std::uint32_t endpoint_head = kInvalidSlot;
+    std::uint32_t logits_endpoint_slot = kInvalidSlot;
+    std::uint32_t subtree_count = 0;
+    std::uint32_t min_cont_slot = kInvalidSlot;
+    std::uint64_t min_cont_min = std::numeric_limits<std::uint64_t>::max();
+    std::uint32_t cp_head = kInvalidCp;
+  };
+
+  struct CheckpointNode {
+    std::uint64_t pos = 0;
+    std::uint32_t slot_idx = kInvalidSlot;
+    std::uint32_t node_idx = kInvalidNode;
+    std::uint32_t prev = kInvalidCp;
+    std::uint32_t next = kInvalidCp;
+  };
+
+  struct ScopePartition {
+    bool active = false;
+    std::uint32_t root_node = kInvalidNode;
+    std::uint32_t live_count = 0;
+    std::uint64_t mutation_epoch = 0;
+    std::uint64_t key_hash = 0;
+    std::string scope;
+    SequenceExecutionIdentity identity;
+  };
+
   struct Slot {
     std::string sharing_scope;
     SequenceExecutionIdentity identity;
     std::vector<std::uint32_t> cached_tokens;
+    std::vector<std::uint32_t> retained_block_ids;
     std::vector<std::vector<std::uint64_t>> owner_checkpoints;
     std::vector<StateOwnerCheckpoint> owner_views;
+    // Published joint restore checkpoints (sorted descending, computed once).
+    std::vector<std::uint64_t> joint_checkpoints;
+    // Indices into `State::cp_nodes` for O(1) unlink on eviction.
+    std::vector<std::uint32_t> cp_node_indices;
     SequenceCacheHandle handle;
     std::uint64_t handle_id = 0;
-    std::uint64_t lru_seq = 0;
+    std::uint64_t max_usable_position = 0;
     std::size_t pin_count = 0;
     bool live = false;
+    // Intrusive O(1) free list (when !live && pin_count == 0).
+    std::uint32_t free_next = kInvalidSlot;
+    bool in_free_list = false;
+    // Intrusive O(1) idle unpinned LRU list (when live && pin_count == 0).
+    std::uint32_t lru_prev = kInvalidSlot;
+    std::uint32_t lru_next = kInvalidSlot;
+    bool in_lru = false;
+    // Intrusive radix tree membership (when shared & usable).
+    std::uint32_t partition_idx = kInvalidPartition;
+    std::uint32_t radix_node = kInvalidNode;
+    std::uint32_t ep_prev = kInvalidSlot;
+    std::uint32_t ep_next = kInvalidSlot;
+  };
+
+  struct CandidateRank {
+    std::uint32_t slot_idx = kInvalidSlot;
+    CacheCandidate cand{};
+    bool is_private = false;
+  };
+
+  struct BackingSliceEntry {
+    std::uint64_t backing_id = 0;
+    std::uint32_t snapshot_refs = 0;
+    bool active_turn = false;
+    bool in_free = false;
+    std::uint32_t free_prev = kInvalidResource;
+    std::uint32_t free_next = kInvalidResource;
+  };
+
+  struct BlockEntry {
+    std::uint32_t snapshot_refs = 0;
+    std::uint32_t active_read_refs = 0;
+    bool active_writer = false;
+    bool in_free = false;
+    std::uint32_t free_prev = kInvalidResource;
+    std::uint32_t free_next = kInvalidResource;
+  };
+
+  struct LogitsSlotEntry {
+    std::uint32_t snapshot_refs = 0;
+    std::uint32_t active_read_refs = 0;
+    bool active_writer = false;
+    bool in_free = false;
+    std::uint32_t free_prev = kInvalidResource;
+    std::uint32_t free_next = kInvalidResource;
   };
 
   explicit State(SequenceCachePool::Config cfg)
-      : max_entries(std::max<std::size_t>(1, cfg.max_entries)) {
+      : max_entries(std::max<std::size_t>(1U, cfg.max_entries)),
+        kv_block_tokens(std::max<std::uint32_t>(1U, cfg.kv_block_tokens)) {
     slots.resize(max_entries);
-    for (auto& s : slots) {
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      auto& s = slots[i];
       s.sharing_scope.reserve(kSharingScopeCap);
       reserve_identity_strings(s.identity);
       s.handle.evicted = true;
       s.handle.execution_identity = &s.identity;
+      s.in_free_list = true;
+      s.free_next = (i + 1U < slots.size()) ? static_cast<std::uint32_t>(i + 1U)
+                                            : kInvalidSlot;
     }
-    reserve_storage_locked(cfg.max_tokens_per_entry, cfg.max_state_owners,
-                           cfg.max_checkpoints_per_owner);
+    free_head = 0;
+
+    // Preallocate bounded scoped radix tree partitions and nodes.
+    partitions.resize(max_entries);
+    for (auto& part : partitions) {
+      part.scope.reserve(kSharingScopeCap);
+      reserve_identity_strings(part.identity);
+    }
+    active_partitions.reserve(max_entries);
+
+    const std::size_t node_cap = max_entries * 3U + 1U;
+    radix_nodes.resize(node_cap);
+    for (std::size_t i = 0; i < node_cap; ++i) {
+      radix_nodes[i].next_sibling = (i + 1U < node_cap)
+                                        ? static_cast<std::uint32_t>(i + 1U)
+                                        : kInvalidNode;
+    }
+    node_free_head = 0;
+
+    if (cfg.state_layout.has_value()) {
+      bind_state_layout_locked(*cfg.state_layout);
+    }
+    reserve_storage_locked(
+        ReserveParams{.tokens_cap = cfg.max_tokens_per_entry,
+                      .owners_cap = cfg.max_state_owners,
+                      .checkpoints_cap = cfg.max_checkpoints_per_owner,
+                      .block_tokens = kv_block_tokens});
   }
 
-  void reserve_storage_locked(std::size_t tokens_cap, std::size_t owners_cap,
-                              std::size_t checkpoints_cap) {
-    reserved_tokens_cap = std::max(reserved_tokens_cap, tokens_cap);
-    reserved_owners_cap = std::max(reserved_owners_cap, owners_cap);
+  void bind_state_layout_locked(const runtime::PreparedStateLayout& layout) {
+    state_layout = layout;
+    state_id_to_owner_idx.clear();
+    state_id_to_owner_idx.reserve(layout.owners.size());
+    for (const auto& o : layout.owners) {
+      state_id_to_owner_idx.emplace_back(o.primary_state_id, o.owner_index);
+    }
+    std::sort(state_id_to_owner_idx.begin(), state_id_to_owner_idx.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    publish_owner_ptrs.resize(layout.owners.size(), nullptr);
+    if (layout.owners.size() > reserved_owners_cap) {
+      reserve_storage_locked(
+          ReserveParams{.tokens_cap = reserved_tokens_cap,
+                        .owners_cap = layout.owners.size(),
+                        .checkpoints_cap = reserved_checkpoints_cap,
+                        .block_tokens = kv_block_tokens});
+    }
+  }
+
+  struct ReserveParams {
+    std::size_t tokens_cap = 0;
+    std::size_t owners_cap = 0;
+    std::size_t checkpoints_cap = 8;
+    std::uint32_t block_tokens = 16;
+  };
+
+  void reserve_storage_locked(ReserveParams p) {
+    reserved_tokens_cap = std::max(reserved_tokens_cap, p.tokens_cap);
+    reserved_owners_cap = std::max(reserved_owners_cap, p.owners_cap);
     reserved_checkpoints_cap =
-        std::max<std::size_t>(reserved_checkpoints_cap, checkpoints_cap);
+        std::max<std::size_t>(reserved_checkpoints_cap, p.checkpoints_cap);
+    kv_block_tokens = std::max<std::uint32_t>(1U, p.block_tokens);
+    summary_cp_cap = std::max<std::size_t>(reserved_checkpoints_cap, 16U);
+    max_blocks_per_entry =
+        (reserved_tokens_cap + kv_block_tokens - 1U) / kv_block_tokens;
+
+    const std::size_t total_cp_nodes = max_entries * summary_cp_cap;
+    if (cp_nodes.size() < total_cp_nodes && live_entries == 0) {
+      cp_nodes.resize(total_cp_nodes);
+      for (std::size_t i = 0; i < total_cp_nodes; ++i) {
+        cp_nodes[i].next = (i + 1U < total_cp_nodes)
+                               ? static_cast<std::uint32_t>(i + 1U)
+                               : kInvalidCp;
+      }
+      cp_free_head = total_cp_nodes > 0 ? 0U : kInvalidCp;
+    }
+
+    publish_candidates.reserve(std::max<std::size_t>(
+        summary_cp_cap * 2U, reserved_owners_cap * summary_cp_cap));
+
     for (auto& s : slots) {
       if (!s.live && s.pin_count == 0) {
         reserve_slot_storage(s);
@@ -342,81 +441,1151 @@ struct SequenceCachePool::Lease::State {
     if (reserved_tokens_cap > 0) {
       s.cached_tokens.reserve(reserved_tokens_cap);
     }
+    if (max_blocks_per_entry > 0) {
+      s.retained_block_ids.reserve(max_blocks_per_entry);
+    }
+    s.joint_checkpoints.reserve(summary_cp_cap);
+    s.cp_node_indices.reserve(summary_cp_cap);
     if (reserved_owners_cap > 0) {
       s.owner_views.reserve(reserved_owners_cap);
       if (s.owner_checkpoints.size() < reserved_owners_cap) {
         s.owner_checkpoints.resize(reserved_owners_cap);
       }
+      const std::size_t cp_cap =
+          std::max<std::size_t>(reserved_checkpoints_cap, 8U);
       for (auto& cps : s.owner_checkpoints) {
-        cps.reserve(std::max<std::size_t>(reserved_checkpoints_cap, 8));
+        cps.reserve(cp_cap);
       }
     }
     s.handle.execution_identity = &s.identity;
   }
 
-  Slot* find_live_slot_locked(std::uint64_t id,
-                              std::size_t* out_idx = nullptr) noexcept {
-    for (std::size_t i = 0; i < slots.size(); ++i) {
-      if (slots[i].live && slots[i].handle_id == id) {
-        if (out_idx != nullptr) *out_idx = i;
-        return &slots[i];
-      }
+  // --- O(1) Free & LRU list maintenance ------------------------------------
+
+  void push_free_locked(std::uint32_t idx) noexcept {
+    Slot& s = slots[idx];
+    if (s.in_free_list || s.live || s.pin_count > 0) {
+      return;
     }
-    return nullptr;
+    s.free_next = free_head;
+    free_head = idx;
+    s.in_free_list = true;
   }
 
-  const Slot* find_live_slot_locked(std::uint64_t id) const noexcept {
-    for (const auto& s : slots) {
-      if (s.live && s.handle_id == id) {
-        return &s;
-      }
-    }
-    return nullptr;
-  }
-
-  // Finds a slot safe to overwrite in place (zero heap allocation):
-  //   1. Non-live slot with pin_count == 0.
-  //   2. Superseded unpinned private slot owned by the same session
-  //      (`replaceable_private_handle_id != 0`, !immutable_shared) so a
-  //      session's follow-up turn does not needlessly evict another session's
-  //      hot cache slot.
-  //   3. Oldest live unpinned slot (evicts it first).
-  // Returns nullptr if every slot is actively pinned.
-  Slot* acquire_reusable_slot_locked(
-      std::uint64_t replaceable_private_handle_id = 0) noexcept {
-    for (auto& s : slots) {
+  std::uint32_t pop_free_locked() noexcept {
+    while (free_head != kInvalidSlot) {
+      const std::uint32_t idx = free_head;
+      Slot& s = slots[idx];
+      free_head = s.free_next;
+      s.free_next = kInvalidSlot;
+      s.in_free_list = false;
       if (!s.live && s.pin_count == 0) {
-        return &s;
+        return idx;
       }
+    }
+    return kInvalidSlot;
+  }
+
+  void lru_unlink_locked(std::uint32_t idx) noexcept {
+    Slot& s = slots[idx];
+    if (!s.in_lru) {
+      return;
+    }
+    if (s.lru_prev != kInvalidSlot) {
+      slots[s.lru_prev].lru_next = s.lru_next;
+    } else {
+      lru_head = s.lru_next;
+    }
+    if (s.lru_next != kInvalidSlot) {
+      slots[s.lru_next].lru_prev = s.lru_prev;
+    } else {
+      lru_tail = s.lru_prev;
+    }
+    s.lru_prev = kInvalidSlot;
+    s.lru_next = kInvalidSlot;
+    s.in_lru = false;
+  }
+
+  void lru_push_back_locked(std::uint32_t idx) noexcept {
+    Slot& s = slots[idx];
+    if (s.in_lru || !s.live || s.pin_count > 0) {
+      return;
+    }
+    s.lru_prev = lru_tail;
+    s.lru_next = kInvalidSlot;
+    if (lru_tail != kInvalidSlot) {
+      slots[lru_tail].lru_next = idx;
+    } else {
+      lru_head = idx;
+    }
+    lru_tail = idx;
+    s.in_lru = true;
+  }
+
+  // --- O(1) Unified Physical Resource Ledger Helpers -----------------------
+
+  struct FreeListRef {
+    std::uint32_t& head;
+    std::size_t& count;
+  };
+
+  template <typename Entry>
+  static void resource_push_free(std::vector<Entry>& entries, FreeListRef list,
+                                 std::uint32_t idx) noexcept {
+    Entry& e = entries[idx];
+    if (e.in_free) {
+      return;
+    }
+    e.free_prev = kInvalidResource;
+    e.free_next = list.head;
+    if (list.head != kInvalidResource) {
+      entries[list.head].free_prev = idx;
+    }
+    list.head = idx;
+    e.in_free = true;
+    ++list.count;
+  }
+
+  template <typename Entry>
+  static void resource_unlink_free(std::vector<Entry>& entries,
+                                   FreeListRef list,
+                                   std::uint32_t idx) noexcept {
+    Entry& e = entries[idx];
+    if (!e.in_free) {
+      return;
+    }
+    if (e.free_prev != kInvalidResource) {
+      entries[e.free_prev].free_next = e.free_next;
+    } else {
+      list.head = e.free_next;
+    }
+    if (e.free_next != kInvalidResource) {
+      entries[e.free_next].free_prev = e.free_prev;
+    }
+    e.free_prev = kInvalidResource;
+    e.free_next = kInvalidResource;
+    e.in_free = false;
+    if (list.count > 0) {
+      --list.count;
+    }
+  }
+
+  void retain_snapshot_resources_locked(const Slot& s) noexcept {
+    if (const auto slice =
+            decode_managed_slice({.backing_id = s.handle.backing_id,
+                                  .slice_count = backing_slices.size()});
+        slice.has_value()) {
+      BackingSliceEntry& bs = backing_slices[*slice];
+      if (bs.backing_id == s.handle.backing_id) {
+        if (bs.in_free) {
+          resource_unlink_free(backing_slices,
+                               {backing_free_head, backing_free_count}, *slice);
+        }
+        ++bs.snapshot_refs;
+      }
+    }
+    for (const std::uint32_t b : s.retained_block_ids) {
+      if (b < block_entries.size()) {
+        BlockEntry& be = block_entries[b];
+        if (be.in_free) {
+          resource_unlink_free(block_entries,
+                               {block_free_head, block_free_count}, b);
+        }
+        ++be.snapshot_refs;
+      }
+    }
+    if (s.handle.has_next_token_logits &&
+        s.handle.retained_logits_slot.has_value()) {
+      const std::uint32_t ls = *s.handle.retained_logits_slot;
+      if (ls < logits_entries.size()) {
+        LogitsSlotEntry& le = logits_entries[ls];
+        if (le.in_free) {
+          resource_unlink_free(logits_entries,
+                               {logits_free_head, logits_free_count}, ls);
+        }
+        ++le.snapshot_refs;
+      }
+    }
+  }
+
+  void release_snapshot_resources_locked(const Slot& s) noexcept {
+    if (const auto slice =
+            decode_managed_slice({.backing_id = s.handle.backing_id,
+                                  .slice_count = backing_slices.size()});
+        slice.has_value()) {
+      BackingSliceEntry& bs = backing_slices[*slice];
+      if (bs.backing_id == s.handle.backing_id && bs.snapshot_refs > 0) {
+        --bs.snapshot_refs;
+        if (bs.snapshot_refs == 0 && !bs.active_turn) {
+          bs.backing_id = 0;
+          resource_push_free(backing_slices,
+                             {backing_free_head, backing_free_count}, *slice);
+        }
+      }
+    }
+    for (const std::uint32_t b : s.retained_block_ids) {
+      if (b < block_entries.size()) {
+        BlockEntry& be = block_entries[b];
+        if (be.snapshot_refs > 0) {
+          --be.snapshot_refs;
+          if (be.snapshot_refs == 0 && be.active_read_refs == 0 &&
+              !be.active_writer) {
+            resource_push_free(block_entries,
+                               {block_free_head, block_free_count}, b);
+          }
+        }
+      }
+    }
+    if (s.handle.has_next_token_logits &&
+        s.handle.retained_logits_slot.has_value()) {
+      const std::uint32_t ls = *s.handle.retained_logits_slot;
+      if (ls < logits_entries.size()) {
+        LogitsSlotEntry& le = logits_entries[ls];
+        if (le.snapshot_refs > 0) {
+          --le.snapshot_refs;
+          if (le.snapshot_refs == 0 && le.active_read_refs == 0 &&
+              !le.active_writer) {
+            resource_push_free(logits_entries,
+                               {logits_free_head, logits_free_count}, ls);
+          }
+        }
+      }
+    }
+  }
+
+  void configure_resources_locked(
+      SequenceCachePool::ResourcePoolAccess::PoolGeometry geom) {
+    backing_slices.assign(geom.backing_slice_count, BackingSliceEntry{});
+    backing_free_head = kInvalidResource;
+    backing_free_count = 0;
+    for (std::size_t i = geom.backing_slice_count; i > 0; --i) {
+      resource_push_free(backing_slices,
+                         {backing_free_head, backing_free_count},
+                         static_cast<std::uint32_t>(i - 1U));
+    }
+
+    logits_entries.assign(geom.logits_slot_count, LogitsSlotEntry{});
+    logits_free_head = kInvalidResource;
+    logits_free_count = 0;
+    for (std::size_t i = geom.logits_slot_count; i > 0; --i) {
+      resource_push_free(logits_entries, {logits_free_head, logits_free_count},
+                         static_cast<std::uint32_t>(i - 1U));
+    }
+
+    block_entries.assign(geom.total_kv_blocks, BlockEntry{});
+    block_free_head = kInvalidResource;
+    block_free_count = 0;
+    for (std::size_t i = geom.total_kv_blocks; i > 0; --i) {
+      resource_push_free(block_entries, {block_free_head, block_free_count},
+                         static_cast<std::uint32_t>(i - 1U));
+    }
+
+    strict_physical_logits_bounds = geom.strict_physical_logits_bounds;
+    for (const Slot& s : slots) {
+      if (s.live && !s.handle.evicted) {
+        retain_snapshot_resources_locked(s);
+      }
+    }
+  }
+
+  void add_pin_locked(std::uint32_t idx) noexcept {
+    Slot& s = slots[idx];
+    if (s.pin_count == 0 && s.live) {
+      lru_unlink_locked(idx);
+      const std::uint64_t toks = s.handle.processed_tokens;
+      if (idle_unpinned_tokens_total >= toks) {
+        idle_unpinned_tokens_total -= toks;
+      } else {
+        idle_unpinned_tokens_total = 0;
+      }
+      pinned_tokens_total += toks;
+    }
+    ++s.pin_count;
+  }
+
+  struct PinReleaseRef {
+    std::uint32_t slot_idx = 0;
+    std::uint64_t expected_id = 0;
+  };
+
+  void release_pin_locked(PinReleaseRef ref) noexcept {
+    if (ref.slot_idx >= slots.size()) {
+      return;
+    }
+    Slot& s = slots[ref.slot_idx];
+    if (s.handle_id != ref.expected_id || s.pin_count == 0) {
+      return;
+    }
+    --s.pin_count;
+    if (s.pin_count == 0) {
+      if (s.live) {
+        const std::uint64_t toks = s.handle.processed_tokens;
+        if (pinned_tokens_total >= toks) {
+          pinned_tokens_total -= toks;
+        } else {
+          pinned_tokens_total = 0;
+        }
+        idle_unpinned_tokens_total += toks;
+        lru_push_back_locked(ref.slot_idx);
+      } else {
+        push_free_locked(ref.slot_idx);
+      }
+    }
+  }
+
+  // --- O(1) Radix node, checkpoint node & partition helpers ----------------
+
+  std::uint32_t alloc_radix_node_locked() noexcept {
+    if (node_free_head == kInvalidNode) {
+      return kInvalidNode;
+    }
+    const std::uint32_t idx = node_free_head;
+    node_free_head = radix_nodes[idx].next_sibling;
+    radix_nodes[idx] = RadixNode{};
+    return idx;
+  }
+
+  void free_radix_node_locked(std::uint32_t idx) noexcept {
+    radix_nodes[idx] = RadixNode{};
+    radix_nodes[idx].next_sibling = node_free_head;
+    node_free_head = idx;
+  }
+
+  std::uint32_t alloc_cp_node_locked() noexcept {
+    if (cp_free_head == kInvalidCp) {
+      return kInvalidCp;
+    }
+    const std::uint32_t idx = cp_free_head;
+    cp_free_head = cp_nodes[idx].next;
+    cp_nodes[idx] = CheckpointNode{};
+    return idx;
+  }
+
+  void free_cp_node_locked(std::uint32_t idx) noexcept {
+    cp_nodes[idx] = CheckpointNode{};
+    cp_nodes[idx].next = cp_free_head;
+    cp_free_head = idx;
+  }
+
+  struct NodeCpLink {
+    std::uint32_t node_idx = kInvalidNode;
+    std::uint32_t cp_idx = kInvalidCp;
+  };
+
+  void insert_cp_descending_locked(NodeCpLink link) noexcept {
+    RadixNode& node = radix_nodes[link.node_idx];
+    CheckpointNode& entry = cp_nodes[link.cp_idx];
+    entry.node_idx = link.node_idx;
+    std::uint32_t prev = kInvalidCp;
+    std::uint32_t cur = node.cp_head;
+    while (cur != kInvalidCp && cp_nodes[cur].pos > entry.pos) {
+      prev = cur;
+      cur = cp_nodes[cur].next;
+    }
+    entry.prev = prev;
+    entry.next = cur;
+    if (prev != kInvalidCp) {
+      cp_nodes[prev].next = link.cp_idx;
+    } else {
+      node.cp_head = link.cp_idx;
+    }
+    if (cur != kInvalidCp) {
+      cp_nodes[cur].prev = link.cp_idx;
+    }
+  }
+
+  void unlink_cp_locked(std::uint32_t cp_idx) noexcept {
+    CheckpointNode& entry = cp_nodes[cp_idx];
+    if (entry.node_idx == kInvalidNode) {
+      return;
+    }
+    RadixNode& node = radix_nodes[entry.node_idx];
+    if (entry.prev != kInvalidCp) {
+      cp_nodes[entry.prev].next = entry.next;
+    } else {
+      node.cp_head = entry.next;
+    }
+    if (entry.next != kInvalidCp) {
+      cp_nodes[entry.next].prev = entry.prev;
+    }
+    entry.node_idx = kInvalidNode;
+    entry.prev = kInvalidCp;
+    entry.next = kInvalidCp;
+  }
+
+  struct NodeSlotRef {
+    std::uint32_t node_idx = kInvalidNode;
+    std::uint32_t slot_idx = kInvalidSlot;
+  };
+
+  void update_node_min_cont_locked(NodeSlotRef ref) noexcept {
+    const Slot& s = slots[ref.slot_idx];
+    if (!s.handle.usable_for_resume || s.handle.sparse_restore ||
+        s.handle.continuous_min_position > s.handle.common_watermark) {
+      return;
+    }
+    RadixNode& n = radix_nodes[ref.node_idx];
+    if (n.min_cont_slot == kInvalidSlot ||
+        s.handle.continuous_min_position < n.min_cont_min) {
+      n.min_cont_slot = ref.slot_idx;
+      n.min_cont_min = s.handle.continuous_min_position;
+    }
+  }
+
+  void recompute_node_min_cont_locked(std::uint32_t node_idx) noexcept {
+    RadixNode& n = radix_nodes[node_idx];
+    n.min_cont_slot = kInvalidSlot;
+    n.min_cont_min = std::numeric_limits<std::uint64_t>::max();
+    for (std::uint32_t ep = n.endpoint_head; ep != kInvalidSlot;
+         ep = slots[ep].ep_next) {
+      update_node_min_cont_locked({.node_idx = node_idx, .slot_idx = ep});
+    }
+    for (std::uint32_t ch = n.first_child; ch != kInvalidNode;
+         ch = radix_nodes[ch].next_sibling) {
+      const RadixNode& cn = radix_nodes[ch];
+      if (cn.min_cont_slot != kInvalidSlot &&
+          (n.min_cont_slot == kInvalidSlot ||
+           cn.min_cont_min < n.min_cont_min)) {
+        n.min_cont_slot = cn.min_cont_slot;
+        n.min_cont_min = cn.min_cont_min;
+      }
+    }
+  }
+
+  void attach_endpoint_locked(std::uint32_t node_idx,
+                              std::uint32_t slot_idx) noexcept {
+    RadixNode& n = radix_nodes[node_idx];
+    Slot& s = slots[slot_idx];
+    s.radix_node = node_idx;
+    s.ep_prev = kInvalidSlot;
+    s.ep_next = n.endpoint_head;
+    if (n.endpoint_head != kInvalidSlot) {
+      slots[n.endpoint_head].ep_prev = slot_idx;
+    }
+    n.endpoint_head = slot_idx;
+    if (s.handle.has_next_token_logits &&
+        s.handle.retained_logits_slot.has_value() &&
+        s.handle.processed_tokens == static_cast<std::uint64_t>(n.depth)) {
+      n.logits_endpoint_slot = slot_idx;
+    }
+    update_node_min_cont_locked({.node_idx = node_idx, .slot_idx = slot_idx});
+  }
+
+  std::uint32_t find_partition_locked(
+      std::string_view scope,
+      const SequenceExecutionIdentity& identity) const noexcept {
+    if (scope.empty()) {
+      return kInvalidPartition;
+    }
+    const std::uint64_t h = hash_partition_key(scope, identity);
+    for (const std::uint32_t idx : active_partitions) {
+      const ScopePartition& p = partitions[idx];
+      if (p.key_hash == h && p.scope == scope && p.identity == identity) {
+        return idx;
+      }
+    }
+    return kInvalidPartition;
+  }
+
+  std::uint32_t find_or_create_partition_locked(
+      std::string_view scope, const SequenceExecutionIdentity& identity) {
+    const std::uint32_t existing = find_partition_locked(scope, identity);
+    if (existing != kInvalidPartition) {
+      return existing;
+    }
+    for (std::uint32_t i = 0; i < partitions.size(); ++i) {
+      ScopePartition& p = partitions[i];
+      if (!p.active) {
+        if (!assign_identity_in_place(p.identity, identity) ||
+            scope.size() > p.scope.capacity()) {
+          return kInvalidPartition;
+        }
+        const std::uint32_t root = alloc_radix_node_locked();
+        if (root == kInvalidNode) {
+          return kInvalidPartition;
+        }
+        p.scope.assign(scope.data(), scope.size());
+        p.key_hash = hash_partition_key(scope, identity);
+        p.root_node = root;
+        p.live_count = 0;
+        p.mutation_epoch = ++global_epoch;
+        p.active = true;
+        active_partitions.push_back(i);
+        return i;
+      }
+    }
+    return kInvalidPartition;
+  }
+
+  void radix_insert_slot_locked(std::uint32_t slot_idx) {
+    Slot& s = slots[slot_idx];
+    if (!s.handle.immutable_shared || !s.handle.usable_for_resume ||
+        s.max_usable_position == 0 || s.sharing_scope.empty()) {
+      return;
+    }
+    const std::uint32_t part_idx =
+        find_or_create_partition_locked(s.sharing_scope, s.identity);
+    if (part_idx == kInvalidPartition) {
+      return;
+    }
+    ScopePartition& part = partitions[part_idx];
+    const auto key_len = static_cast<std::uint32_t>(s.max_usable_position);
+    const std::span<const std::uint32_t> key =
+        std::span<const std::uint32_t>(s.cached_tokens).first(key_len);
+
+    s.partition_idx = part_idx;
+    std::uint32_t cur = part.root_node;
+    std::uint32_t ep_node = kInvalidNode;
+
+    for (;;) {
+      RadixNode& a = radix_nodes[cur];
+      ++a.subtree_count;
+      update_node_min_cont_locked({.node_idx = cur, .slot_idx = slot_idx});
+      const std::uint32_t d = a.depth;
+      if (d == key_len) {
+        attach_endpoint_locked(cur, slot_idx);
+        ep_node = cur;
+        break;
+      }
+
+      std::uint32_t* link = &a.first_child;
+      while (*link != kInvalidNode) {
+        const RadixNode& cand = radix_nodes[*link];
+        if (slots[cand.edge_slot].cached_tokens[d] == key[d]) {
+          break;
+        }
+        link = &radix_nodes[*link].next_sibling;
+      }
+
+      if (*link == kInvalidNode) {
+        const std::uint32_t leaf = alloc_radix_node_locked();
+        if (leaf == kInvalidNode) {
+          break;
+        }
+        RadixNode& lf = radix_nodes[leaf];
+        lf.parent = cur;
+        lf.depth = key_len;
+        lf.edge_slot = slot_idx;
+        lf.subtree_count = 1;
+        *link = leaf;
+        attach_endpoint_locked(leaf, slot_idx);
+        ep_node = leaf;
+        break;
+      }
+
+      const std::uint32_t child_idx = *link;
+      RadixNode& b = radix_nodes[child_idx];
+      const std::span<const std::uint32_t> edge_tokens =
+          std::span<const std::uint32_t>(slots[b.edge_slot].cached_tokens)
+              .first(b.depth);
+      const auto p =
+          static_cast<std::uint32_t>(lcp_tokens(edge_tokens, key, d));
+      if (p < b.depth) {
+        // Split edge cur -> child_idx at depth p.
+        const std::uint32_t mid = alloc_radix_node_locked();
+        if (mid == kInvalidNode) {
+          break;
+        }
+        RadixNode& m = radix_nodes[mid];
+        m.parent = cur;
+        m.depth = p;
+        m.edge_slot = b.edge_slot;
+        m.subtree_count = b.subtree_count + 1U;
+        m.min_cont_slot = b.min_cont_slot;
+        m.min_cont_min = b.min_cont_min;
+        m.first_child = child_idx;
+        m.next_sibling = b.next_sibling;
+        *link = mid;
+        b.parent = mid;
+        b.next_sibling = kInvalidNode;
+
+        // Partition edge checkpoints on `b`: those with pos <= p move to `mid`.
+        std::uint32_t cp = b.cp_head;
+        while (cp != kInvalidCp) {
+          const std::uint32_t next_cp = cp_nodes[cp].next;
+          if (cp_nodes[cp].pos <= p) {
+            unlink_cp_locked(cp);
+            insert_cp_descending_locked({.node_idx = mid, .cp_idx = cp});
+          }
+          cp = next_cp;
+        }
+        update_node_min_cont_locked({.node_idx = mid, .slot_idx = slot_idx});
+
+        if (p == key_len) {
+          attach_endpoint_locked(mid, slot_idx);
+          ep_node = mid;
+          break;
+        }
+        const std::uint32_t leaf = alloc_radix_node_locked();
+        if (leaf == kInvalidNode) {
+          break;
+        }
+        RadixNode& lf = radix_nodes[leaf];
+        lf.parent = mid;
+        lf.depth = key_len;
+        lf.edge_slot = slot_idx;
+        lf.subtree_count = 1;
+        lf.next_sibling = child_idx;
+        radix_nodes[mid].first_child = leaf;
+        attach_endpoint_locked(leaf, slot_idx);
+        ep_node = leaf;
+        break;
+      }
+
+      cur = child_idx;
+    }
+
+    // Attach discrete checkpoints onto their unique owning edge along the path
+    // in a single bottom-up pass (`joint_checkpoints` is sorted descending).
+    s.cp_node_indices.clear();
+    if (ep_node != kInvalidNode && !s.joint_checkpoints.empty()) {
+      std::uint32_t owner_node = ep_node;
+      for (const std::uint64_t cp_pos : s.joint_checkpoints) {
+        if (cp_pos == 0 || cp_pos > key_len) {
+          continue;
+        }
+        while (owner_node != part.root_node) {
+          const std::uint32_t par = radix_nodes[owner_node].parent;
+          if (par == kInvalidNode || radix_nodes[par].depth < cp_pos) {
+            break;
+          }
+          owner_node = par;
+        }
+        if (owner_node == part.root_node) {
+          continue;
+        }
+        const std::uint32_t cp_idx = alloc_cp_node_locked();
+        if (cp_idx == kInvalidCp) {
+          break;
+        }
+        cp_nodes[cp_idx].pos = cp_pos;
+        cp_nodes[cp_idx].slot_idx = slot_idx;
+        insert_cp_descending_locked({.node_idx = owner_node, .cp_idx = cp_idx});
+        s.cp_node_indices.push_back(cp_idx);
+      }
+    }
+
+    ++part.live_count;
+    part.mutation_epoch = ++global_epoch;
+  }
+
+  void radix_remove_slot_locked(std::uint32_t slot_idx) noexcept {
+    Slot& s = slots[slot_idx];
+    if (s.radix_node == kInvalidNode || s.partition_idx == kInvalidPartition) {
+      s.radix_node = kInvalidNode;
+      s.partition_idx = kInvalidPartition;
+      return;
+    }
+    const std::uint32_t part_idx = s.partition_idx;
+    ScopePartition& part = partitions[part_idx];
+
+    // 1. Unlink all discrete checkpoints owned by this slot in O(k).
+    for (const std::uint32_t cp_idx : s.cp_node_indices) {
+      unlink_cp_locked(cp_idx);
+      free_cp_node_locked(cp_idx);
+    }
+    s.cp_node_indices.clear();
+
+    // 2. Unlink this slot from its endpoint node in O(1).
+    const std::uint32_t ep_node = s.radix_node;
+    {
+      RadixNode& en = radix_nodes[ep_node];
+      if (s.ep_prev != kInvalidSlot) {
+        slots[s.ep_prev].ep_next = s.ep_next;
+      } else {
+        en.endpoint_head = s.ep_next;
+      }
+      if (s.ep_next != kInvalidSlot) {
+        slots[s.ep_next].ep_prev = s.ep_prev;
+      }
+      s.ep_prev = kInvalidSlot;
+      s.ep_next = kInvalidSlot;
+      if (en.logits_endpoint_slot == slot_idx) {
+        en.logits_endpoint_slot = kInvalidSlot;
+        for (std::uint32_t ep = en.endpoint_head; ep != kInvalidSlot;
+             ep = slots[ep].ep_next) {
+          if (slots[ep].handle.has_next_token_logits &&
+              slots[ep].handle.retained_logits_slot.has_value() &&
+              slots[ep].handle.processed_tokens ==
+                  static_cast<std::uint64_t>(en.depth)) {
+            en.logits_endpoint_slot = ep;
+            break;
+          }
+        }
+      }
+    }
+    s.radix_node = kInvalidNode;
+    s.partition_idx = kInvalidPartition;
+
+    // 3. Walk bottom-up to root: decrement subtree_count, repair edge_slot and
+    //    min_cont_slot, prune empty nodes, and merge unbranched runs.
+    std::uint32_t cur = ep_node;
+    while (cur != kInvalidNode) {
+      RadixNode& n = radix_nodes[cur];
+      if (n.subtree_count > 0) {
+        --n.subtree_count;
+      }
+      const std::uint32_t par = n.parent;
+      if (cur != part.root_node && n.subtree_count == 0) {
+        std::uint32_t* link = &radix_nodes[par].first_child;
+        while (*link != kInvalidNode && *link != cur) {
+          link = &radix_nodes[*link].next_sibling;
+        }
+        if (*link == cur) {
+          *link = n.next_sibling;
+        }
+        free_radix_node_locked(cur);
+        cur = par;
+        continue;
+      }
+
+      if (cur != part.root_node && n.edge_slot == slot_idx) {
+        n.edge_slot = (n.endpoint_head != kInvalidSlot)
+                          ? n.endpoint_head
+                          : radix_nodes[n.first_child].edge_slot;
+      }
+      if (n.min_cont_slot == slot_idx) {
+        recompute_node_min_cont_locked(cur);
+      }
+
+      if (cur != part.root_node && n.endpoint_head == kInvalidSlot &&
+          n.first_child != kInvalidNode &&
+          radix_nodes[n.first_child].next_sibling == kInvalidNode) {
+        // Merge `cur` with its sole child `ch`. Every checkpoint on `cur` has
+        // pos <= cur.depth < every checkpoint on `ch`, so `cur`'s descending
+        // list appends directly to the tail of `ch`'s descending list.
+        const std::uint32_t ch = n.first_child;
+        RadixNode& cn = radix_nodes[ch];
+        if (n.cp_head != kInvalidCp) {
+          std::uint32_t cur_cp = n.cp_head;
+          while (cur_cp != kInvalidCp) {
+            cp_nodes[cur_cp].node_idx = ch;
+            cur_cp = cp_nodes[cur_cp].next;
+          }
+          if (cn.cp_head == kInvalidCp) {
+            cn.cp_head = n.cp_head;
+          } else {
+            std::uint32_t tail = cn.cp_head;
+            while (cp_nodes[tail].next != kInvalidCp) {
+              tail = cp_nodes[tail].next;
+            }
+            cp_nodes[tail].next = n.cp_head;
+            cp_nodes[n.cp_head].prev = tail;
+          }
+          n.cp_head = kInvalidCp;
+        }
+        cn.parent = par;
+        cn.next_sibling = n.next_sibling;
+        std::uint32_t* link = &radix_nodes[par].first_child;
+        while (*link != kInvalidNode && *link != cur) {
+          link = &radix_nodes[*link].next_sibling;
+        }
+        if (*link == cur) {
+          *link = ch;
+        }
+        free_radix_node_locked(cur);
+      }
+      cur = par;
+    }
+
+    if (part.live_count > 0) {
+      --part.live_count;
+    }
+    part.mutation_epoch = ++global_epoch;
+    if (part.live_count == 0) {
+      if (part.root_node != kInvalidNode) {
+        free_radix_node_locked(part.root_node);
+        part.root_node = kInvalidNode;
+      }
+      part.active = false;
+      const auto it = std::find(active_partitions.begin(),
+                                active_partitions.end(), part_idx);
+      if (it != active_partitions.end()) {
+        *it = active_partitions.back();
+        active_partitions.pop_back();
+      }
+    }
+  }
+
+  // --- Once-per-publication restore summary --------------------------------
+
+  std::optional<std::uint32_t> resolve_owner_index_locked(
+      std::uint32_t state_id, std::size_t hint_idx) const noexcept {
+    if (hint_idx < state_layout.owners.size() &&
+        state_layout.owners[hint_idx].primary_state_id == state_id) {
+      return static_cast<std::uint32_t>(hint_idx);
+    }
+    const auto it = std::lower_bound(
+        state_id_to_owner_idx.begin(), state_id_to_owner_idx.end(), state_id,
+        [](const auto& entry, std::uint32_t id) { return entry.first < id; });
+    if (it != state_id_to_owner_idx.end() && it->first == state_id) {
+      return it->second;
+    }
+    return std::nullopt;
+  }
+
+  void summarize_slot_restore_locked(Slot& s) {
+    SequenceCacheHandle& h = s.handle;
+    s.joint_checkpoints.clear();
+    h.usable_for_resume = false;
+    h.sparse_restore = false;
+    h.common_watermark = 0;
+    h.continuous_min_position = 1;
+    h.joint_checkpoints = {};
+    s.max_usable_position = 0;
+
+    if (h.processed_tokens == 0 || s.cached_tokens.empty()) {
+      return;
+    }
+
+    if (state_layout.owners.empty()) {
+      h.usable_for_resume = true;
+      h.sparse_restore = false;
+      h.common_watermark = h.processed_tokens;
+      h.continuous_min_position = 1;
+      s.max_usable_position = h.processed_tokens;
+      return;
+    }
+
+    const std::size_t n_owners = state_layout.owners.size();
+    std::fill(publish_owner_ptrs.begin(), publish_owner_ptrs.end(), nullptr);
+    for (std::size_t i = 0; i < s.owner_views.size(); ++i) {
+      const StateOwnerCheckpoint& oc = s.owner_views[i];
+      const auto oidx = resolve_owner_index_locked(oc.state_id, i);
+      if (oidx.has_value()) {
+        publish_owner_ptrs[*oidx] = &oc;
+      }
+    }
+
+    // Verify every distinct required owner in the prepared layout is present
+    // within this snapshot. Missing required state makes the snapshot unusable.
+    std::uint64_t common_wm = h.processed_tokens;
+    for (std::size_t i = 0; i < n_owners; ++i) {
+      if (publish_owner_ptrs[i] == nullptr) {
+        return;
+      }
+      common_wm =
+          std::min(common_wm, publish_owner_ptrs[i]->processed_position);
+    }
+    if (common_wm == 0) {
+      return;
+    }
+
+    if (state_layout.all_uniform_full_history) {
+      h.usable_for_resume = true;
+      h.sparse_restore = false;
+      h.common_watermark = common_wm;
+      h.continuous_min_position = 1;
+      s.max_usable_position = common_wm;
+      return;
+    }
+
+    auto sliding_supports = [&](std::size_t owner_idx,
+                                std::uint64_t pos) noexcept -> bool {
+      const auto& spec = state_layout.owners[owner_idx];
+      const auto& oc = *publish_owner_ptrs[owner_idx];
+      if (pos > oc.processed_position) {
+        return false;
+      }
+      if (pos == oc.processed_position ||
+          has_checkpoint_value(oc.checkpoint_positions, pos)) {
+        return true;
+      }
+      const std::uint64_t req_start =
+          pos > spec.window_tokens ? (pos - spec.window_tokens) : 0ULL;
+      return oc.earliest_retained_position <= req_start;
+    };
+
+    auto all_sliding_support = [&](std::uint64_t pos) noexcept -> bool {
+      for (std::size_t i = 0; i < n_owners; ++i) {
+        if (state_layout.owners[i].restore_rule ==
+                runtime::StateRestoreRule::kSlidingWindow &&
+            !sliding_supports(i, pos)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (state_layout.sparse_checkpoint_owner_count > 0) {
+      // Intersect explicit saved checkpoints across all FixedTensorState owners
+      // and filter by common_wm + sliding-window rules.
+      std::size_t first_sparse = n_owners;
+      for (std::size_t i = 0; i < n_owners; ++i) {
+        if (state_layout.owners[i].restore_rule ==
+            runtime::StateRestoreRule::kSparseCheckpoint) {
+          first_sparse = i;
+          break;
+        }
+      }
+      publish_candidates.clear();
+      const auto& first_cps =
+          publish_owner_ptrs[first_sparse]->checkpoint_positions;
+      for (const std::uint64_t cp : first_cps) {
+        if (cp == 0 || cp > common_wm) {
+          continue;
+        }
+        bool ok = true;
+        for (std::size_t i = first_sparse + 1U; i < n_owners; ++i) {
+          if (state_layout.owners[i].restore_rule ==
+                  runtime::StateRestoreRule::kSparseCheckpoint &&
+              !has_checkpoint_value(publish_owner_ptrs[i]->checkpoint_positions,
+                                    cp)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && all_sliding_support(cp)) {
+          publish_candidates.push_back(cp);
+        }
+      }
+      std::sort(publish_candidates.begin(), publish_candidates.end(),
+                std::greater<std::uint64_t>{});
+      publish_candidates.erase(
+          std::unique(publish_candidates.begin(), publish_candidates.end()),
+          publish_candidates.end());
+
+      const std::size_t keep =
+          std::min(publish_candidates.size(), s.joint_checkpoints.capacity());
+      s.joint_checkpoints.assign(
+          publish_candidates.begin(),
+          publish_candidates.begin() + static_cast<std::ptrdiff_t>(keep));
+      h.common_watermark = common_wm;
+      h.sparse_restore = true;
+      h.continuous_min_position = std::numeric_limits<std::uint64_t>::max();
+      h.joint_checkpoints = s.joint_checkpoints;
+      h.usable_for_resume = !s.joint_checkpoints.empty();
+      s.max_usable_position =
+          h.usable_for_resume ? s.joint_checkpoints.front() : 0ULL;
+      return;
+    }
+
+    // FullHistory + SlidingWindow (no sparse fixed-state owners).
+    std::uint64_t cont_min = 1ULL;
+    for (std::size_t i = 0; i < n_owners; ++i) {
+      const auto& spec = state_layout.owners[i];
+      if (spec.restore_rule != runtime::StateRestoreRule::kSlidingWindow) {
+        continue;
+      }
+      const auto& oc = *publish_owner_ptrs[i];
+      if (oc.earliest_retained_position > 0) {
+        cont_min =
+            std::max(cont_min, saturating_add_u64(oc.earliest_retained_position,
+                                                  spec.window_tokens));
+      }
+    }
+
+    // Collect any discrete jointly-supported positions below `cont_min`
+    // (explicit sliding-window checkpoints or exact owner processed positions).
+    publish_candidates.clear();
+    if (cont_min > 1ULL) {
+      const std::uint64_t discrete_cap = std::min(cont_min - 1ULL, common_wm);
+      for (std::size_t i = 0; i < n_owners; ++i) {
+        if (state_layout.owners[i].restore_rule !=
+            runtime::StateRestoreRule::kSlidingWindow) {
+          continue;
+        }
+        const auto& oc = *publish_owner_ptrs[i];
+        if (oc.processed_position > 0 &&
+            oc.processed_position <= discrete_cap &&
+            all_sliding_support(oc.processed_position)) {
+          publish_candidates.push_back(oc.processed_position);
+        }
+        for (const std::uint64_t cp : oc.checkpoint_positions) {
+          if (cp > 0 && cp <= discrete_cap && all_sliding_support(cp)) {
+            publish_candidates.push_back(cp);
+          }
+        }
+      }
+      std::sort(publish_candidates.begin(), publish_candidates.end(),
+                std::greater<std::uint64_t>{});
+      publish_candidates.erase(
+          std::unique(publish_candidates.begin(), publish_candidates.end()),
+          publish_candidates.end());
+      const std::size_t keep =
+          std::min(publish_candidates.size(), s.joint_checkpoints.capacity());
+      s.joint_checkpoints.assign(
+          publish_candidates.begin(),
+          publish_candidates.begin() + static_cast<std::ptrdiff_t>(keep));
+    }
+
+    const bool has_continuous = (cont_min <= common_wm);
+    h.common_watermark = common_wm;
+    h.sparse_restore = false;
+    h.continuous_min_position = cont_min;
+    h.joint_checkpoints = s.joint_checkpoints;
+    h.usable_for_resume = has_continuous || !s.joint_checkpoints.empty();
+    s.max_usable_position =
+        has_continuous
+            ? common_wm
+            : (s.joint_checkpoints.empty() ? 0ULL
+                                           : s.joint_checkpoints.front());
+  }
+
+  // --- O(1) / O(k) resume evaluation from published summary ----------------
+
+  static std::size_t best_resume_for_slot(const Slot& s, std::size_t prompt_len,
+                                          std::size_t match_len,
+                                          bool allow_retained_logits,
+                                          std::size_t strict_logits_bound,
+                                          bool& out_uses_logits) noexcept {
+    out_uses_logits = false;
+    const SequenceCacheHandle& h = s.handle;
+    if (!h.usable_for_resume || match_len == 0 || prompt_len == 0) {
+      return 0;
+    }
+    std::size_t upper = std::min<std::size_t>(
+        match_len, static_cast<std::size_t>(s.max_usable_position));
+    if (upper == 0) {
+      return 0;
+    }
+    const bool logits_slot_backed =
+        h.retained_logits_slot.has_value() &&
+        (strict_logits_bound == 0 ||
+         *h.retained_logits_slot < strict_logits_bound);
+    const bool exact_logits =
+        allow_retained_logits && h.has_next_token_logits &&
+        logits_slot_backed &&
+        static_cast<std::uint64_t>(prompt_len) == h.processed_tokens;
+    if (upper == prompt_len && !exact_logits) {
+      if (prompt_len <= 1U) {
+        return 0;
+      }
+      upper = prompt_len - 1U;
+    }
+
+    std::size_t pos = 0;
+    if (!h.sparse_restore) {
+      if (upper >= h.continuous_min_position &&
+          h.continuous_min_position <= h.common_watermark) {
+        pos = std::min<std::size_t>(
+            upper, static_cast<std::size_t>(h.common_watermark));
+      } else {
+        for (const std::uint64_t cp : s.joint_checkpoints) {
+          if (cp <= upper) {
+            pos = static_cast<std::size_t>(cp);
+            break;
+          }
+        }
+      }
+    } else {
+      for (const std::uint64_t cp : s.joint_checkpoints) {
+        if (cp <= upper) {
+          pos = static_cast<std::size_t>(cp);
+          break;
+        }
+      }
+    }
+
+    if (pos == prompt_len && exact_logits) {
+      out_uses_logits = true;
+    }
+    return pos;
+  }
+
+  struct PlanSpec {
+    std::size_t prompt_len = 0;
+    std::size_t common_match = 0;
+    std::size_t resume_pos = 0;
+    bool uses_logits = false;
+  };
+
+  static ResumePlan make_plan_from_slot(const Slot& s, PlanSpec spec) noexcept {
+    ResumePlan plan;
+    plan.common_prefix_tokens = spec.common_match;
+    plan.resume_position = spec.resume_pos;
+    plan.replay_tokens = spec.prompt_len - spec.resume_pos;
+    plan.full_recompute = (spec.resume_pos == 0);
+    plan.shared_prefix_hit = (spec.resume_pos > 0 && s.handle.immutable_shared);
+    plan.uses_retained_logits = (spec.resume_pos > 0 && spec.uses_logits);
+    if (plan.uses_retained_logits) {
+      plan.retained_logits_slot = s.handle.retained_logits_slot;
+    }
+    plan.source_handle_id = spec.resume_pos > 0 ? s.handle.handle_id : 0ULL;
+    return plan;
+  }
+
+  // --- Slot lookup & eviction ----------------------------------------------
+
+  Slot* find_live_slot_locked(std::uint64_t id,
+                              std::uint32_t* out_idx = nullptr) noexcept {
+    const auto idx =
+        decode_slot_index({.handle_id = id, .slot_count = slots.size()});
+    if (!idx.has_value()) {
+      return nullptr;
+    }
+    Slot& s = slots[*idx];
+    if (!s.live || s.handle_id != id) {
+      return nullptr;
+    }
+    if (out_idx != nullptr) {
+      *out_idx = static_cast<std::uint32_t>(*idx);
+    }
+    return &s;
+  }
+
+  const Slot* find_live_slot_locked(
+      std::uint64_t id, std::uint32_t* out_idx = nullptr) const noexcept {
+    const auto idx =
+        decode_slot_index({.handle_id = id, .slot_count = slots.size()});
+    if (!idx.has_value()) {
+      return nullptr;
+    }
+    const Slot& s = slots[*idx];
+    if (!s.live || s.handle_id != id) {
+      return nullptr;
+    }
+    if (out_idx != nullptr) {
+      *out_idx = static_cast<std::uint32_t>(*idx);
+    }
+    return &s;
+  }
+
+  void evict_live_unpinned_slot_locked(std::uint32_t idx) noexcept {
+    Slot& s = slots[idx];
+    if (!s.live || s.pin_count > 0) {
+      return;
+    }
+    lru_unlink_locked(idx);
+    radix_remove_slot_locked(idx);
+    release_snapshot_resources_locked(s);
+    const std::uint64_t toks = s.handle.processed_tokens;
+    if (idle_unpinned_tokens_total >= toks) {
+      idle_unpinned_tokens_total -= toks;
+    } else {
+      idle_unpinned_tokens_total = 0;
+    }
+    s.handle.evicted = true;
+    s.live = false;
+    s.handle_id = 0;
+    if (live_entries > 0) {
+      --live_entries;
+    }
+    push_free_locked(idx);
+  }
+
+  std::uint32_t acquire_reusable_slot_locked(
+      std::uint64_t replaceable_private_handle_id = 0) noexcept {
+    const std::uint32_t free_idx = pop_free_locked();
+    if (free_idx != kInvalidSlot) {
+      return free_idx;
     }
     if (replaceable_private_handle_id != 0) {
-      for (auto& s : slots) {
-        if (s.live && s.handle_id == replaceable_private_handle_id &&
-            s.pin_count == 0 && !s.handle.immutable_shared) {
-          s.handle.evicted = true;
-          s.live = false;
-          s.handle_id = 0;
-          if (live_entries > 0) --live_entries;
-          return &s;
-        }
+      std::uint32_t rep_idx = kInvalidSlot;
+      Slot* rep =
+          find_live_slot_locked(replaceable_private_handle_id, &rep_idx);
+      if (rep != nullptr && rep->pin_count == 0 &&
+          !rep->handle.immutable_shared) {
+        evict_live_unpinned_slot_locked(rep_idx);
+        return pop_free_locked();
       }
     }
-    Slot* oldest = nullptr;
-    for (auto& s : slots) {
-      if (s.live && s.pin_count == 0) {
-        if (oldest == nullptr || s.lru_seq < oldest->lru_seq) {
-          oldest = &s;
-        }
-      }
+    if (lru_head != kInvalidSlot) {
+      const std::uint32_t victim = lru_head;
+      evict_live_unpinned_slot_locked(victim);
+      return pop_free_locked();
     }
-    if (oldest != nullptr) {
-      oldest->handle.evicted = true;
-      oldest->live = false;
-      oldest->handle_id = 0;
-      if (live_entries > 0) --live_entries;
-      return oldest;
-    }
-    return nullptr;
+    return kInvalidSlot;
   }
 
   enum class PopulateStatus : std::uint8_t {
@@ -425,105 +1594,390 @@ struct SequenceCachePool::Lease::State {
     kUpdateTooLarge,
     kCheckpointsTooLarge,
     kIdentityTooLarge,
+    kResourceBusy,
   };
 
-  std::pair<Slot*, PopulateStatus> try_populate_locked(
+  std::pair<std::uint32_t, PopulateStatus> try_populate_locked(
       bool shared, std::string_view sharing_scope,
       const SequenceExecutionIdentity& identity,
       const SequenceCacheUpdate& update,
       std::uint64_t replaceable_private_handle_id = 0) {
-    // Validate reserved bounds BEFORE evicting any live slot.
     if (sharing_scope.size() > kSharingScopeCap ||
         update.cached_tokens.size() > reserved_tokens_cap ||
-        update.state_owners.size() > reserved_owners_cap) {
-      return {nullptr, PopulateStatus::kUpdateTooLarge};
+        update.state_owners.size() > reserved_owners_cap ||
+        update.retained_block_ids.size() > max_blocks_per_entry) {
+      return {kInvalidSlot, PopulateStatus::kUpdateTooLarge};
+    }
+    const bool backed_logits =
+        update.has_next_token_logits && update.retained_logits_slot.has_value();
+    if (shared) {
+      // External shared publication cannot alias a block or retained-logits
+      // slot currently owned as an exclusive writable destination by an active
+      // turn.
+      for (const std::uint32_t b : update.retained_block_ids) {
+        if (b < block_entries.size() && block_entries[b].active_writer) {
+          return {kInvalidSlot, PopulateStatus::kResourceBusy};
+        }
+      }
+      if (backed_logits &&
+          *update.retained_logits_slot < logits_entries.size() &&
+          logits_entries[*update.retained_logits_slot].active_writer) {
+        return {kInvalidSlot, PopulateStatus::kResourceBusy};
+      }
     }
     const std::size_t cp_cap =
-        std::max<std::size_t>(reserved_checkpoints_cap, 8);
+        std::max<std::size_t>(reserved_checkpoints_cap, 8U);
     for (const auto& owner : update.state_owners) {
       if (owner.checkpoint_positions.size() > cp_cap) {
-        return {nullptr, PopulateStatus::kCheckpointsTooLarge};
+        return {kInvalidSlot, PopulateStatus::kCheckpointsTooLarge};
       }
     }
 
-    Slot* slot = acquire_reusable_slot_locked(replaceable_private_handle_id);
-    if (slot == nullptr) {
-      return {nullptr, PopulateStatus::kExhausted};
+    const std::uint32_t slot_idx =
+        acquire_reusable_slot_locked(replaceable_private_handle_id);
+    if (slot_idx == kInvalidSlot) {
+      return {kInvalidSlot, PopulateStatus::kExhausted};
     }
-    if (sharing_scope.size() > slot->sharing_scope.capacity() ||
-        update.cached_tokens.size() > slot->cached_tokens.capacity() ||
-        update.state_owners.size() > slot->owner_views.capacity() ||
-        update.state_owners.size() > slot->owner_checkpoints.size()) {
-      return {nullptr, PopulateStatus::kUpdateTooLarge};
+    Slot& slot = slots[slot_idx];
+    if (sharing_scope.size() > slot.sharing_scope.capacity() ||
+        update.cached_tokens.size() > slot.cached_tokens.capacity() ||
+        update.retained_block_ids.size() > slot.retained_block_ids.capacity() ||
+        update.state_owners.size() > slot.owner_views.capacity() ||
+        update.state_owners.size() > slot.owner_checkpoints.size()) {
+      push_free_locked(slot_idx);
+      return {kInvalidSlot, PopulateStatus::kUpdateTooLarge};
     }
     for (std::size_t i = 0; i < update.state_owners.size(); ++i) {
       if (update.state_owners[i].checkpoint_positions.size() >
-          slot->owner_checkpoints[i].capacity()) {
-        return {nullptr, PopulateStatus::kCheckpointsTooLarge};
+          slot.owner_checkpoints[i].capacity()) {
+        push_free_locked(slot_idx);
+        return {kInvalidSlot, PopulateStatus::kCheckpointsTooLarge};
       }
     }
-    if (!assign_identity_in_place(slot->identity, identity)) {
-      return {nullptr, PopulateStatus::kIdentityTooLarge};
+    if (!assign_identity_in_place(slot.identity, identity)) {
+      push_free_locked(slot_idx);
+      return {kInvalidSlot, PopulateStatus::kIdentityTooLarge};
     }
 
-    const std::uint64_t new_id = next_id++;
-    slot->sharing_scope.assign(sharing_scope.data(), sharing_scope.size());
-    slot->cached_tokens.assign(update.cached_tokens.begin(),
-                               update.cached_tokens.end());
-    slot->owner_views.clear();
+    const std::uint64_t new_id = make_handle_id(next_generation++, slot_idx);
+    slot.sharing_scope.assign(sharing_scope.data(), sharing_scope.size());
+    slot.cached_tokens.assign(update.cached_tokens.begin(),
+                              update.cached_tokens.end());
+    slot.retained_block_ids.assign(update.retained_block_ids.begin(),
+                                   update.retained_block_ids.end());
+    slot.owner_views.clear();
     for (std::size_t i = 0; i < update.state_owners.size(); ++i) {
       const auto& src = update.state_owners[i];
-      auto& cps = slot->owner_checkpoints[i];
+      auto& cps = slot.owner_checkpoints[i];
       cps.assign(src.checkpoint_positions.begin(),
                  src.checkpoint_positions.end());
-      slot->owner_views.push_back(StateOwnerCheckpoint{
+      slot.owner_views.push_back(StateOwnerCheckpoint{
           .state_id = src.state_id,
           .processed_position = src.processed_position,
           .checkpoint_positions = cps,
           .earliest_retained_position = src.earliest_retained_position});
     }
 
-    SequenceCacheHandle& h = slot->handle;
+    SequenceCacheHandle& h = slot.handle;
     h.handle_id = new_id;
-    h.sharing_scope = slot->sharing_scope;
-    h.execution_identity = &slot->identity;
+    h.sharing_scope = slot.sharing_scope;
+    h.execution_identity = &slot.identity;
     h.immutable_shared = shared;
     h.evicted = false;
-    h.cached_tokens = slot->cached_tokens;
+    h.cached_tokens = slot.cached_tokens;
     h.processed_tokens = std::min<std::uint64_t>(
         update.processed_tokens,
-        static_cast<std::uint64_t>(slot->cached_tokens.size()));
-    h.has_next_token_logits = update.has_next_token_logits;
-    h.state_owners = slot->owner_views;
+        static_cast<std::uint64_t>(slot.cached_tokens.size()));
+    h.has_next_token_logits = backed_logits;
+    h.retained_logits_slot =
+        backed_logits ? update.retained_logits_slot : std::nullopt;
+    h.state_owners = slot.owner_views;
     h.storage_generation = update.storage_generation;
     h.backing_id = update.backing_id;
+    h.retained_block_ids = slot.retained_block_ids;
 
-    slot->handle_id = new_id;
-    slot->lru_seq = next_seq++;
-    slot->pin_count = 0;
-    slot->live = true;
+    slot.handle_id = new_id;
+    slot.pin_count = 0;
+    slot.live = true;
     ++live_entries;
+    idle_unpinned_tokens_total += h.processed_tokens;
+    retain_snapshot_resources_locked(slot);
+    lru_push_back_locked(slot_idx);
+
+    summarize_slot_restore_locked(slot);
+    if (shared && h.usable_for_resume && slot.max_usable_position > 0) {
+      radix_insert_slot_locked(slot_idx);
+    }
+
 #ifdef METALLM_DIAGNOSTICS
     if (live_entries > peak_live_entries) {
       peak_live_entries = live_entries;
     }
 #endif
-    return {slot, PopulateStatus::kOk};
+    return {slot_idx, PopulateStatus::kOk};
+  }
+
+  // --- Ranked top-K candidate accumulator (stack-allocated, zero heap) -----
+
+  static constexpr std::size_t kMaxRankedCandidates = 16U;
+
+  struct RankedList {
+    std::array<CandidateRank, kMaxRankedCandidates> items{};
+    std::size_t count = 0;
+    std::size_t limit = 1;
+    std::size_t strict_logits_bound = 0;
+
+    static bool better_than(const CandidateRank& a,
+                            const CandidateRank& b) noexcept {
+      if (a.cand.resume_position != b.cand.resume_position) {
+        return a.cand.resume_position > b.cand.resume_position;
+      }
+      if (a.is_private != b.is_private) {
+        return a.is_private;
+      }
+      return a.cand.common_prefix_tokens > b.cand.common_prefix_tokens;
+    }
+
+    void consider(std::uint32_t slot_idx, const Slot& s, std::size_t prompt_len,
+                  std::size_t match_len, bool is_private,
+                  bool allow_retained_logits,
+                  std::span<const std::uint64_t> excluded) noexcept {
+      if (is_handle_excluded(excluded, s.handle_id)) {
+        return;
+      }
+      bool uses_logits = false;
+      const std::size_t pos =
+          best_resume_for_slot(s, prompt_len, match_len, allow_retained_logits,
+                               strict_logits_bound, uses_logits);
+      if (pos == 0) {
+        return;
+      }
+      CandidateRank cr;
+      cr.slot_idx = slot_idx;
+      cr.is_private = is_private;
+      cr.cand.handle_id = s.handle_id;
+      cr.cand.common_prefix_tokens = match_len;
+      cr.cand.resume_position = pos;
+      cr.cand.replay_tokens = prompt_len - pos;
+      cr.cand.shared_prefix_hit = s.handle.immutable_shared;
+      cr.cand.uses_retained_logits = uses_logits;
+      cr.cand.retained_logits_slot =
+          uses_logits ? s.handle.retained_logits_slot : std::nullopt;
+
+      // Deduplicate by handle_id (keep better match if seen twice on path).
+      for (std::size_t i = 0; i < count; ++i) {
+        if (items[i].cand.handle_id == cr.cand.handle_id) {
+          if (better_than(cr, items[i])) {
+            items[i] = cr;
+            while (i > 0 && better_than(items[i], items[i - 1])) {
+              std::swap(items[i], items[i - 1]);
+              --i;
+            }
+          }
+          return;
+        }
+      }
+
+      if (count < limit) {
+        items[count] = cr;
+        std::size_t i = count++;
+        while (i > 0 && better_than(items[i], items[i - 1])) {
+          std::swap(items[i], items[i - 1]);
+          --i;
+        }
+      } else if (limit > 0 && better_than(cr, items[limit - 1])) {
+        items[limit - 1] = cr;
+        std::size_t i = limit - 1;
+        while (i > 0 && better_than(items[i], items[i - 1])) {
+          std::swap(items[i], items[i - 1]);
+          --i;
+        }
+      }
+    }
+
+    std::size_t best_pos() const noexcept {
+      return count > 0 ? items[0].cand.resume_position : 0U;
+    }
+  };
+
+  void walk_shared_partition_locked(
+      std::uint32_t part_idx, std::span<const std::uint32_t> prompt_tokens,
+      bool allow_retained_logits, std::span<const std::uint64_t> excluded,
+      RankedList& ranked) const noexcept {
+    const ScopePartition& part = partitions[part_idx];
+    if (!part.active || part.root_node == kInvalidNode ||
+        prompt_tokens.empty()) {
+      return;
+    }
+    const std::size_t prompt_len = prompt_tokens.size();
+    const bool want_multiple = ranked.limit > 1U || !excluded.empty();
+
+    std::uint32_t cur = part.root_node;
+    for (;;) {
+      const RadixNode& a = radix_nodes[cur];
+      const std::size_t d = a.depth;
+      if (d >= prompt_len) {
+        break;
+      }
+
+      std::uint32_t child = a.first_child;
+      while (child != kInvalidNode &&
+             slots[radix_nodes[child].edge_slot].cached_tokens[d] !=
+                 prompt_tokens[d]) {
+        child = radix_nodes[child].next_sibling;
+      }
+      if (child == kInvalidNode) {
+        break;
+      }
+
+      const RadixNode& b = radix_nodes[child];
+      const std::span<const std::uint32_t> edge_tokens =
+          std::span<const std::uint32_t>(slots[b.edge_slot].cached_tokens)
+              .first(b.depth);
+      const std::size_t p = lcp_tokens(edge_tokens, prompt_tokens, d);
+
+      // 1. Best continuous snapshot in `b`'s subtree (O(1)).
+      if (b.min_cont_slot != kInvalidSlot) {
+        if (!is_handle_excluded(excluded, slots[b.min_cont_slot].handle_id)) {
+          ranked.consider(b.min_cont_slot, slots[b.min_cont_slot], prompt_len,
+                          p, /*is_private=*/false, allow_retained_logits,
+                          excluded);
+        } else {
+          // Rare fallback only when the subtree's primary representative is
+          // explicitly excluded: find any non-excluded continuous snapshot
+          // under `child` without heap allocation.
+          std::uint32_t probe = child;
+          while (probe != kInvalidNode) {
+            const RadixNode& pn = radix_nodes[probe];
+            for (std::uint32_t ep = pn.endpoint_head; ep != kInvalidSlot;
+                 ep = slots[ep].ep_next) {
+              ranked.consider(ep, slots[ep], prompt_len, p,
+                              /*is_private=*/false, allow_retained_logits,
+                              excluded);
+            }
+            std::uint32_t next_probe = kInvalidNode;
+            for (std::uint32_t gc = pn.first_child; gc != kInvalidNode;
+                 gc = radix_nodes[gc].next_sibling) {
+              const std::uint32_t gs = radix_nodes[gc].min_cont_slot;
+              if (gs == kInvalidSlot) {
+                continue;
+              }
+              if (!is_handle_excluded(excluded, slots[gs].handle_id)) {
+                ranked.consider(gs, slots[gs], prompt_len, p,
+                                /*is_private=*/false, allow_retained_logits,
+                                excluded);
+              } else {
+                next_probe = gc;
+              }
+            }
+            probe = next_probe;
+          }
+        }
+        if (want_multiple) {
+          for (std::uint32_t ep = b.endpoint_head; ep != kInvalidSlot;
+               ep = slots[ep].ep_next) {
+            ranked.consider(ep, slots[ep], prompt_len, p, /*is_private=*/false,
+                            allow_retained_logits, excluded);
+          }
+          for (std::uint32_t gc = b.first_child; gc != kInvalidNode;
+               gc = radix_nodes[gc].next_sibling) {
+            const std::uint32_t gc_slot = radix_nodes[gc].min_cont_slot;
+            if (gc_slot != kInvalidSlot) {
+              ranked.consider(gc_slot, slots[gc_slot], prompt_len, p,
+                              /*is_private=*/false, allow_retained_logits,
+                              excluded);
+            }
+          }
+        }
+      }
+
+      // 2. Exact prompt-end logits hit at endpoint `b.depth == prompt_len`.
+      if (allow_retained_logits && p == prompt_len && p == b.depth &&
+          b.logits_endpoint_slot != kInvalidSlot) {
+        ranked.consider(b.logits_endpoint_slot, slots[b.logits_endpoint_slot],
+                        prompt_len, p, /*is_private=*/false,
+                        allow_retained_logits, excluded);
+        if (want_multiple) {
+          for (std::uint32_t ep = b.endpoint_head; ep != kInvalidSlot;
+               ep = slots[ep].ep_next) {
+            ranked.consider(ep, slots[ep], prompt_len, p, /*is_private=*/false,
+                            allow_retained_logits, excluded);
+          }
+        }
+      }
+
+      // 3. Discrete checkpoints strictly inside edge `(d, b.depth]` (sorted
+      //    descending by `cp.pos`).
+      for (std::uint32_t cp = b.cp_head; cp != kInvalidCp;
+           cp = cp_nodes[cp].next) {
+        const CheckpointNode& cn = cp_nodes[cp];
+        if (cn.pos > p) {
+          continue;
+        }
+        if (!want_multiple && cn.pos <= ranked.best_pos()) {
+          break;
+        }
+        ranked.consider(cn.slot_idx, slots[cn.slot_idx], prompt_len, p,
+                        /*is_private=*/false, allow_retained_logits, excluded);
+      }
+
+      if (p < b.depth || p == prompt_len) {
+        break;
+      }
+      cur = child;
+    }
   }
 
   std::size_t max_entries = 64;
   std::size_t reserved_tokens_cap = 0;
   std::size_t reserved_owners_cap = 0;
   std::size_t reserved_checkpoints_cap = 8;
-  mutable std::mutex mutex;
-  std::uint64_t next_id = 1;
-  std::uint64_t next_seq = 1;
+  std::size_t summary_cp_cap = 16;
+  std::size_t max_blocks_per_entry = 0;
+  std::uint64_t next_generation = 1;
+  std::uint64_t global_epoch = 1;
   std::size_t live_entries = 0;
+  std::uint64_t pinned_tokens_total = 0;
+  std::uint64_t idle_unpinned_tokens_total = 0;
 #ifdef METALLM_DIAGNOSTICS
   std::size_t peak_live_entries = 0;
 #endif
+  std::size_t backing_free_count = 0;
+  std::uint64_t next_backing_gen = 1;
+  std::size_t block_free_count = 0;
+  std::size_t logits_free_count = 0;
+
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> state_id_to_owner_idx;
+  // Preallocated publish-time scratch (protected by `mutex`, zero heap allocs).
+  std::vector<const StateOwnerCheckpoint*> publish_owner_ptrs;
+  std::vector<std::uint64_t> publish_candidates;
   std::vector<Slot> slots;
+  std::vector<ScopePartition> partitions;
+  std::vector<std::uint32_t> active_partitions;
+  std::vector<RadixNode> radix_nodes;
+  std::vector<CheckpointNode> cp_nodes;
+  // Unified O(1) physical backing-slice, KV block, and retained-logits ledgers
+  // (configured once at engine initialization; zero steady-state allocations).
+  std::vector<BackingSliceEntry> backing_slices;
+  std::vector<BlockEntry> block_entries;
+  std::vector<LogitsSlotEntry> logits_entries;
+
+  mutable std::mutex mutex;
+  runtime::PreparedStateLayout state_layout;
+
+  std::uint32_t kv_block_tokens = 16;
+  std::uint32_t free_head = kInvalidSlot;
+  std::uint32_t lru_head = kInvalidSlot;
+  std::uint32_t lru_tail = kInvalidSlot;
+  std::uint32_t node_free_head = kInvalidNode;
+  std::uint32_t cp_free_head = kInvalidCp;
+  std::uint32_t backing_free_head = kInvalidResource;
+  std::uint32_t block_free_head = kInvalidResource;
+  std::uint32_t logits_free_head = kInvalidResource;
+  bool strict_physical_logits_bounds = false;
 };
+
+// --- SequenceCachePool::Lease ----------------------------------------------
 
 SequenceCachePool::Lease::Lease(std::shared_ptr<State> pool,
                                 std::size_t slot_index,
@@ -556,12 +2010,9 @@ SequenceCachePool::Lease::~Lease() { release(); }
 void SequenceCachePool::Lease::release() noexcept {
   if (pool_ && handle_ != nullptr) {
     const std::scoped_lock lock(pool_->mutex);
-    if (slot_index_ < pool_->slots.size()) {
-      auto& s = pool_->slots[slot_index_];
-      if (s.handle_id == id_ && s.pin_count > 0) {
-        --s.pin_count;
-      }
-    }
+    pool_->release_pin_locked(
+        {.slot_idx = static_cast<std::uint32_t>(slot_index_),
+         .expected_id = id_});
   }
   pool_.reset();
   slot_index_ = 0;
@@ -569,18 +2020,30 @@ void SequenceCachePool::Lease::release() noexcept {
   handle_ = nullptr;
 }
 
+// --- SequenceCachePool -----------------------------------------------------
+
 SequenceCachePool::SequenceCachePool(std::size_t max_entries)
     : SequenceCachePool(Config{.max_entries = max_entries}) {}
 
 SequenceCachePool::SequenceCachePool(Config config)
-    : state_(std::make_shared<Lease::State>(config)) {}
+    : state_(std::make_shared<Lease::State>(std::move(config))) {}
 
 void SequenceCachePool::reserve_storage(std::size_t max_tokens_per_entry,
                                         std::size_t max_state_owners,
-                                        std::size_t max_checkpoints_per_owner) {
+                                        std::size_t max_checkpoints_per_owner,
+                                        std::uint32_t kv_block_tokens) {
   const std::scoped_lock lock(state_->mutex);
-  state_->reserve_storage_locked(max_tokens_per_entry, max_state_owners,
-                                 max_checkpoints_per_owner);
+  state_->reserve_storage_locked(
+      Lease::State::ReserveParams{.tokens_cap = max_tokens_per_entry,
+                                  .owners_cap = max_state_owners,
+                                  .checkpoints_cap = max_checkpoints_per_owner,
+                                  .block_tokens = kv_block_tokens});
+}
+
+void SequenceCachePool::bind_state_layout(
+    const runtime::PreparedStateLayout& layout) {
+  const std::scoped_lock lock(state_->mutex);
+  state_->bind_state_layout_locked(layout);
 }
 
 Result<std::uint64_t> SequenceCachePool::publish_shared_prefix(
@@ -593,11 +2056,11 @@ Result<std::uint64_t> SequenceCachePool::publish_shared_prefix(
         "shared prefix publication requires a non-empty sharing_scope");
   }
   const std::scoped_lock lock(state_->mutex);
-  const auto [slot, status] = state_->try_populate_locked(
+  const auto [slot_idx, status] = state_->try_populate_locked(
       /*shared=*/true, sharing_scope, identity, update);
   switch (status) {
     case Lease::State::PopulateStatus::kOk:
-      return slot->handle_id;
+      return state_->slots[slot_idx].handle_id;
     case Lease::State::PopulateStatus::kExhausted:
       return internal::fail_static(
           kStage, ErrorCode::kLimitExceeded,
@@ -615,6 +2078,12 @@ Result<std::uint64_t> SequenceCachePool::publish_shared_prefix(
       return internal::fail_static(
           kStage, ErrorCode::kLimitExceeded,
           "sequence execution identity exceeds reserved slot capacity");
+    case Lease::State::PopulateStatus::kResourceBusy:
+      return internal::fail_static(
+          kStage, ErrorCode::kBusy,
+          "shared prefix references a block or retained-logits slot owned by "
+          "an active writer",
+          Retryability::kTransient);
   }
   return internal::fail_static(kStage, ErrorCode::kLimitExceeded,
                                "sequence cache update rejected");
@@ -626,12 +2095,12 @@ std::optional<std::uint64_t> SequenceCachePool::store_private(
     std::uint64_t replaceable_private_handle_id) {
   METALLM_DIAG_PHASE(kCacheLookup);
   const std::scoped_lock lock(state_->mutex);
-  const auto [slot, status] = state_->try_populate_locked(
+  const auto [slot_idx, status] = state_->try_populate_locked(
       /*shared=*/false, {}, identity, update, replaceable_private_handle_id);
-  if (status != Lease::State::PopulateStatus::kOk || slot == nullptr) {
+  if (status != Lease::State::PopulateStatus::kOk || slot_idx == kInvalidSlot) {
     return std::nullopt;
   }
-  return slot->handle_id;
+  return state_->slots[slot_idx].handle_id;
 }
 
 SequenceCachePool::Lease SequenceCachePool::pin(std::uint64_t handle_id) const {
@@ -639,137 +2108,218 @@ SequenceCachePool::Lease SequenceCachePool::pin(std::uint64_t handle_id) const {
     return {};
   }
   const std::scoped_lock lock(state_->mutex);
-  std::size_t idx = 0;
+  std::uint32_t idx = kInvalidSlot;
   auto* slot = state_->find_live_slot_locked(handle_id, &idx);
   if (slot == nullptr || slot->handle.evicted) {
     return {};
   }
-  ++slot->pin_count;
+  state_->add_pin_locked(idx);
   return Lease(state_, idx, &slot->handle);
 }
 
-SequenceCachePool::Lease SequenceCachePool::find_shared_prefix(
-    const models::ResolvedModel& model, std::string_view sharing_scope,
-    std::span<const std::uint32_t> prompt_tokens,
-    const SequenceExecutionIdentity& expected_identity,
-    ResumeWorkspace& workspace) const {
+SequenceCachePool::PinnedResume SequenceCachePool::select_and_pin(
+    const SelectOptions& options) const {
   METALLM_DIAG_PHASE(kCacheLookup);
-  if (sharing_scope.empty() || prompt_tokens.empty() ||
-      expected_identity.artifact_id.hex.empty()) {
-    return {};
+  PinnedResume out;
+  out.plan.replay_tokens = options.prompt_tokens.size();
+  out.plan.full_recompute = true;
+  if (options.out_candidate_count != nullptr) {
+    *options.out_candidate_count = 0;
+  }
+  if (options.out_scope_epoch != nullptr) {
+    *options.out_scope_epoch = 0;
+  }
+  if (options.prompt_tokens.empty()) {
+    return out;
+  }
+
+  const std::size_t prompt_len = options.prompt_tokens.size();
+  Lease::State::RankedList ranked;
+  ranked.limit = std::clamp<std::size_t>(
+      std::max<std::size_t>(1U, options.out_candidates.size()), 1U,
+      Lease::State::kMaxRankedCandidates);
+
+  const std::scoped_lock lock(state_->mutex);
+  ranked.strict_logits_bound = state_->strict_physical_logits_bounds
+                                   ? state_->logits_entries.size()
+                                   : 0U;
+  //    supplied (never recomparing unchanged prefix tokens).
+  bool private_full_exact_hit = false;
+  if (options.private_handle_id != 0) {
+    std::uint32_t priv_idx = kInvalidSlot;
+    const auto* priv =
+        state_->find_live_slot_locked(options.private_handle_id, &priv_idx);
+    if (priv != nullptr && !priv->handle.evicted &&
+        identities_compatible(priv->handle.execution_identity,
+                              options.expected_identity)) {
+      const std::size_t usable_cached = static_cast<std::size_t>(
+          std::min<std::uint64_t>(priv->handle.processed_tokens,
+                                  priv->handle.cached_tokens.size()));
+      const std::size_t known_prefix =
+          options.private_known_match.has_value()
+              ? std::min<std::size_t>(
+                    {*options.private_known_match, prompt_len, usable_cached})
+              : 0U;
+      const std::size_t match_len = lcp_tokens(
+          options.prompt_tokens,
+          priv->handle.cached_tokens.first(usable_cached), known_prefix);
+      ranked.consider(priv_idx, *priv, prompt_len, match_len,
+                      /*is_private=*/true, options.allow_retained_logits,
+                      options.excluded_handle_ids);
+      if (ranked.count > 0 && ranked.items[0].is_private &&
+          ranked.items[0].cand.resume_position == prompt_len &&
+          ranked.items[0].cand.uses_retained_logits) {
+        private_full_exact_hit = true;
+      }
+    }
+  }
+
+  // 2. Authorized shared radix lookup (skipped on an exact full private hit
+  //    with usable logits, when no scope is authorized, or when caller skips
+  //    unchanged scope).
+  if (!options.sharing_scope.empty() && options.expected_identity != nullptr &&
+      !options.expected_identity->artifact_id.hex.empty()) {
+    const std::uint32_t part_idx = state_->find_partition_locked(
+        options.sharing_scope, *options.expected_identity);
+    if (part_idx != kInvalidPartition) {
+      if (options.out_scope_epoch != nullptr) {
+        *options.out_scope_epoch = state_->partitions[part_idx].mutation_epoch;
+      }
+      if (!options.skip_shared_lookup && !private_full_exact_hit) {
+        state_->walk_shared_partition_locked(
+            part_idx, options.prompt_tokens, options.allow_retained_logits,
+            options.excluded_handle_ids, ranked);
+      }
+    }
+  }
+
+  if (options.out_candidate_count != nullptr) {
+    const std::size_t copy_n =
+        std::min(ranked.count, options.out_candidates.size());
+    for (std::size_t i = 0; i < copy_n; ++i) {
+      options.out_candidates[i] = ranked.items[i].cand;
+    }
+    *options.out_candidate_count = copy_n;
+  }
+
+  if (ranked.count == 0) {
+    return out;
+  }
+
+  const auto& winner = ranked.items[0];
+  auto& win_slot = state_->slots[winner.slot_idx];
+  state_->add_pin_locked(winner.slot_idx);
+  out.plan = Lease::State::make_plan_from_slot(
+      win_slot,
+      Lease::State::PlanSpec{.prompt_len = prompt_len,
+                             .common_match = winner.cand.common_prefix_tokens,
+                             .resume_pos = winner.cand.resume_position,
+                             .uses_logits = winner.cand.uses_retained_logits});
+  out.lease = Lease(state_, winner.slot_idx, &win_slot.handle);
+  return out;
+}
+
+SequenceCachePool::PinnedResume SequenceCachePool::pin_for_resume(
+    std::uint64_t handle_id, std::span<const std::uint32_t> prompt_tokens,
+    const SequenceExecutionIdentity* expected_identity,
+    std::optional<std::size_t> known_match) const {
+  METALLM_DIAG_PHASE(kCacheLookup);
+  PinnedResume out;
+  out.plan.replay_tokens = prompt_tokens.size();
+  out.plan.full_recompute = true;
+  if (handle_id == 0 || prompt_tokens.empty()) {
+    return out;
+  }
+
+  const std::scoped_lock lock(state_->mutex);
+  std::uint32_t idx = kInvalidSlot;
+  auto* slot = state_->find_live_slot_locked(handle_id, &idx);
+  if (slot == nullptr || slot->handle.evicted ||
+      !identities_compatible(slot->handle.execution_identity,
+                             expected_identity)) {
+    return out;
+  }
+  const std::size_t usable_cached =
+      static_cast<std::size_t>(std::min<std::uint64_t>(
+          slot->handle.processed_tokens, slot->handle.cached_tokens.size()));
+  const std::size_t known_prefix =
+      known_match.has_value()
+          ? std::min<std::size_t>(
+                {*known_match, prompt_tokens.size(), usable_cached})
+          : 0U;
+  const std::size_t match_len =
+      lcp_tokens(prompt_tokens, slot->handle.cached_tokens.first(usable_cached),
+                 known_prefix);
+  const std::size_t strict_bound = state_->strict_physical_logits_bounds
+                                       ? state_->logits_entries.size()
+                                       : 0U;
+  bool uses_logits = false;
+  const std::size_t pos = Lease::State::best_resume_for_slot(
+      *slot, prompt_tokens.size(), match_len, /*allow_retained_logits=*/true,
+      strict_bound, uses_logits);
+  if (pos == 0) {
+    out.plan.common_prefix_tokens = match_len;
+    return out;
+  }
+  state_->add_pin_locked(idx);
+  out.plan = Lease::State::make_plan_from_slot(
+      *slot, Lease::State::PlanSpec{.prompt_len = prompt_tokens.size(),
+                                    .common_match = match_len,
+                                    .resume_pos = pos,
+                                    .uses_logits = uses_logits});
+  out.lease = Lease(state_, idx, &slot->handle);
+  return out;
+}
+
+std::uint64_t SequenceCachePool::scope_epoch(
+    std::string_view sharing_scope,
+    const SequenceExecutionIdentity& expected_identity) const {
+  if (sharing_scope.empty()) {
+    return 0;
   }
   const std::scoped_lock lock(state_->mutex);
-  std::size_t best_idx = 0;
-  std::size_t best_pos = 0;
-  bool found = false;
-  for (std::size_t i = 0; i < state_->slots.size(); ++i) {
-    const auto& slot = state_->slots[i];
-    if (!slot.live) continue;
-    const auto& h = slot.handle;
-    if (!h.immutable_shared || h.evicted || h.sharing_scope != sharing_scope) {
-      continue;
-    }
-    if (h.execution_identity == nullptr ||
-        h.execution_identity->artifact_id.hex.empty() ||
-        !(*h.execution_identity == expected_identity)) {
-      continue;
-    }
-    const ResumePlan rp =
-        select_resume_position(model, prompt_tokens, &h, workspace);
-    if (rp.resume_position > best_pos) {
-      best_pos = rp.resume_position;
-      best_idx = i;
-      found = true;
-    }
+  const std::uint32_t part_idx =
+      state_->find_partition_locked(sharing_scope, expected_identity);
+  if (part_idx == kInvalidPartition) {
+    return 0;
   }
-  if (!found) {
-    return {};
-  }
-  auto& best = state_->slots[best_idx];
-  ++best.pin_count;
-  return Lease(state_, best_idx, &best.handle);
+  return state_->partitions[part_idx].mutation_epoch;
 }
 
 std::size_t SequenceCachePool::evict_idle() {
   const std::scoped_lock lock(state_->mutex);
   std::size_t evicted_count = 0;
-  for (auto& s : state_->slots) {
-    if (s.live && s.pin_count == 0) {
-      s.handle.evicted = true;
-      s.live = false;
-      s.handle_id = 0;
-      if (state_->live_entries > 0) --state_->live_entries;
-      ++evicted_count;
-    }
+  while (state_->lru_head != kInvalidSlot) {
+    state_->evict_live_unpinned_slot_locked(state_->lru_head);
+    ++evicted_count;
   }
   return evicted_count;
 }
 
 std::uint64_t SequenceCachePool::evict_lru_idle() {
   const std::scoped_lock lock(state_->mutex);
-  Lease::State::Slot* oldest = nullptr;
-  for (auto& s : state_->slots) {
-    if (s.live && s.pin_count == 0) {
-      if (oldest == nullptr || s.lru_seq < oldest->lru_seq) {
-        oldest = &s;
-      }
-    }
-  }
-  if (oldest == nullptr) {
+  if (state_->lru_head == kInvalidSlot) {
     return 0;
   }
-  const std::uint64_t reclaimed = oldest->handle.processed_tokens;
-  oldest->handle.evicted = true;
-  oldest->live = false;
-  oldest->handle_id = 0;
-  if (state_->live_entries > 0) --state_->live_entries;
+  const std::uint32_t victim = state_->lru_head;
+  const std::uint64_t reclaimed = state_->slots[victim].handle.processed_tokens;
+  state_->evict_live_unpinned_slot_locked(victim);
   return reclaimed;
 }
 
 std::uint64_t SequenceCachePool::idle_unpinned_tokens() const {
   const std::scoped_lock lock(state_->mutex);
-  std::uint64_t total = 0;
-  for (const auto& s : state_->slots) {
-    if (s.live && s.pin_count == 0) {
-      total += s.handle.processed_tokens;
-    }
-  }
-  return total;
+  return state_->idle_unpinned_tokens_total;
 }
 
 std::uint64_t SequenceCachePool::pinned_tokens() const {
   const std::scoped_lock lock(state_->mutex);
-  std::uint64_t total = 0;
-  for (const auto& s : state_->slots) {
-    if (s.live && s.pin_count > 0) {
-      total += s.handle.processed_tokens;
-    }
-  }
-  return total;
+  return state_->pinned_tokens_total;
 }
 
 std::uint64_t SequenceCachePool::live_tokens() const {
   const std::scoped_lock lock(state_->mutex);
-  std::uint64_t total = 0;
-  for (const auto& s : state_->slots) {
-    if (s.live) {
-      total += s.handle.processed_tokens;
-    }
-  }
-  return total;
-}
-
-bool SequenceCachePool::is_backing_live(std::uint64_t backing_id) const {
-  if (backing_id == 0) {
-    return false;
-  }
-  const std::scoped_lock lock(state_->mutex);
-  for (const auto& s : state_->slots) {
-    if (s.live && !s.handle.evicted && s.handle.backing_id == backing_id) {
-      return true;
-    }
-  }
-  return false;
+  return state_->pinned_tokens_total + state_->idle_unpinned_tokens_total;
 }
 
 std::size_t SequenceCachePool::pin_count(std::uint64_t handle_id) const {
@@ -782,19 +2332,23 @@ std::size_t SequenceCachePool::pin_count(std::uint64_t handle_id) const {
 }
 
 bool SequenceCachePool::evict_handle(std::uint64_t handle_id) {
+  if (handle_id == 0) {
+    return false;
+  }
   const std::scoped_lock lock(state_->mutex);
-  auto* s = state_->find_live_slot_locked(handle_id);
+  std::uint32_t idx = kInvalidSlot;
+  auto* s = state_->find_live_slot_locked(handle_id, &idx);
   if (s == nullptr || s->pin_count > 0) {
     return false;
   }
-  s->handle.evicted = true;
-  s->live = false;
-  s->handle_id = 0;
-  if (state_->live_entries > 0) --state_->live_entries;
+  state_->evict_live_unpinned_slot_locked(idx);
   return true;
 }
 
 bool SequenceCachePool::is_live(std::uint64_t handle_id) const {
+  if (handle_id == 0) {
+    return false;
+  }
   const std::scoped_lock lock(state_->mutex);
   return state_->find_live_slot_locked(handle_id) != nullptr;
 }
@@ -813,6 +2367,279 @@ std::size_t SequenceCachePool::peak_live_count() const {
 #endif
 }
 
-std::size_t SequenceCachePool::capacity() const { return state_->max_entries; }
+std::size_t SequenceCachePool::capacity() const {
+  const std::scoped_lock lock(state_->mutex);
+  return state_->max_entries;
+}
+
+// --- SequenceCachePool::ResourcePoolAccess ---------------------------------
+
+void SequenceCachePool::ResourcePoolAccess::configure(SequenceCachePool& pool,
+                                                      PoolGeometry geom) {
+  const std::scoped_lock lock(pool.state_->mutex);
+  pool.state_->configure_resources_locked(geom);
+}
+
+std::optional<SequenceCachePool::ResourcePoolAccess::AcquiredBacking>
+SequenceCachePool::ResourcePoolAccess::acquire_backing_slice(
+    SequenceCachePool& pool, std::uint64_t pinned_base_backing_id) noexcept {
+  auto& st = *pool.state_;
+  const std::scoped_lock lock(st.mutex);
+  if (st.backing_slices.empty()) {
+    return std::nullopt;
+  }
+  while (st.backing_free_head == kInvalidResource) {
+    // Avoid gratuitously evicting idle snapshots if the sole slice is pinned
+    // by this turn's own read-only base.
+    if (st.backing_slices.size() == 1U && pinned_base_backing_id != 0 &&
+        st.backing_slices[0].backing_id == pinned_base_backing_id) {
+      return std::nullopt;
+    }
+    if (st.lru_head == kInvalidSlot) {
+      return std::nullopt;
+    }
+    st.evict_live_unpinned_slot_locked(st.lru_head);
+  }
+  const std::uint32_t idx = st.backing_free_head;
+  Lease::State::resource_unlink_free(
+      st.backing_slices, {st.backing_free_head, st.backing_free_count}, idx);
+  auto& bs = st.backing_slices[idx];
+  bs.active_turn = true;
+  bs.backing_id = make_managed_backing_id(st.next_backing_gen++, idx);
+  return AcquiredBacking{.slice_index = idx, .backing_id = bs.backing_id};
+}
+
+std::optional<SequenceCachePool::ResourcePoolAccess::BlockAcquireResult>
+SequenceCachePool::ResourcePoolAccess::acquire_turn_blocks(
+    SequenceCachePool& pool, const BlockAcquireRequest& req) noexcept {
+  auto& st = *pool.state_;
+  const std::scoped_lock lock(st.mutex);
+  if (req.total_needed_blocks == 0) {
+    return BlockAcquireResult{};
+  }
+  const std::size_t share_n =
+      std::min({req.full_prefix_blocks, req.base_blocks.size(),
+                req.out_read_blocks.size()});
+  const bool has_partial_tail =
+      (req.tail_rows > 0 && req.full_prefix_blocks < req.base_blocks.size());
+  const std::size_t write_needed = req.total_needed_blocks > share_n
+                                       ? (req.total_needed_blocks - share_n)
+                                       : 0U;
+  if (write_needed > req.out_write_blocks.size() ||
+      (has_partial_tail && write_needed == 0)) {
+    return std::nullopt;
+  }
+  while (st.block_free_count < write_needed) {
+    if (st.lru_head == kInvalidSlot) {
+      return std::nullopt;
+    }
+    st.evict_live_unpinned_slot_locked(st.lru_head);
+  }
+
+  BlockAcquireResult res{};
+  for (std::size_t i = 0; i < share_n; ++i) {
+    const std::uint32_t b = req.base_blocks[i];
+    if (b < st.block_entries.size()) {
+      auto& be = st.block_entries[b];
+      if (be.in_free) {
+        Lease::State::resource_unlink_free(
+            st.block_entries, {st.block_free_head, st.block_free_count}, b);
+      }
+      ++be.active_read_refs;
+    }
+    req.out_read_blocks[res.read_count++] = b;
+  }
+  if (has_partial_tail) {
+    const std::uint32_t src_b = req.base_blocks[req.full_prefix_blocks];
+    if (src_b < st.block_entries.size()) {
+      auto& be = st.block_entries[src_b];
+      if (be.in_free) {
+        Lease::State::resource_unlink_free(
+            st.block_entries, {st.block_free_head, st.block_free_count}, src_b);
+      }
+      ++be.active_read_refs;
+    }
+    res.cow_source_block = src_b;
+  }
+  // Re-verify free block count after retaining any out-of-band external base
+  // IDs; if retaining them consumed free blocks, roll back atomically!
+  if (st.block_free_count < write_needed) {
+    while (st.block_free_count < write_needed && st.lru_head != kInvalidSlot) {
+      st.evict_live_unpinned_slot_locked(st.lru_head);
+    }
+  }
+  if (st.block_free_count < write_needed) {
+    for (std::size_t i = 0; i < res.read_count; ++i) {
+      const std::uint32_t b = req.out_read_blocks[i];
+      if (b < st.block_entries.size() &&
+          st.block_entries[b].active_read_refs > 0) {
+        auto& be = st.block_entries[b];
+        --be.active_read_refs;
+        if (be.active_read_refs == 0 && be.snapshot_refs == 0 &&
+            !be.active_writer) {
+          Lease::State::resource_push_free(
+              st.block_entries, {st.block_free_head, st.block_free_count}, b);
+        }
+      }
+    }
+    if (res.cow_source_block.has_value() &&
+        *res.cow_source_block < st.block_entries.size()) {
+      auto& be = st.block_entries[*res.cow_source_block];
+      if (be.active_read_refs > 0) {
+        --be.active_read_refs;
+        if (be.active_read_refs == 0 && be.snapshot_refs == 0 &&
+            !be.active_writer) {
+          Lease::State::resource_push_free(
+              st.block_entries, {st.block_free_head, st.block_free_count},
+              *res.cow_source_block);
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  for (std::size_t k = 0; k < write_needed; ++k) {
+    const std::uint32_t wb = st.block_free_head;
+    Lease::State::resource_unlink_free(
+        st.block_entries, {st.block_free_head, st.block_free_count}, wb);
+    st.block_entries[wb].active_writer = true;
+    req.out_write_blocks[res.write_count++] = wb;
+  }
+  return res;
+}
+
+std::optional<std::uint32_t>
+SequenceCachePool::ResourcePoolAccess::try_acquire_logits_slot(
+    SequenceCachePool& pool,
+    std::optional<std::uint32_t> base_logits_slot) noexcept {
+  auto& st = *pool.state_;
+  const std::scoped_lock lock(st.mutex);
+  if (base_logits_slot.has_value() &&
+      *base_logits_slot < st.logits_entries.size()) {
+    auto& base_e = st.logits_entries[*base_logits_slot];
+    if (base_e.in_free) {
+      Lease::State::resource_unlink_free(
+          st.logits_entries, {st.logits_free_head, st.logits_free_count},
+          *base_logits_slot);
+    }
+    ++base_e.active_read_refs;
+  }
+  if (st.logits_entries.empty() || st.logits_free_head == kInvalidResource) {
+    return std::nullopt;
+  }
+  const std::uint32_t ls = st.logits_free_head;
+  Lease::State::resource_unlink_free(
+      st.logits_entries, {st.logits_free_head, st.logits_free_count}, ls);
+  st.logits_entries[ls].active_writer = true;
+  return ls;
+}
+
+void SequenceCachePool::ResourcePoolAccess::retain_base_logits_read(
+    SequenceCachePool& pool, std::uint32_t base_logits_slot) noexcept {
+  auto& st = *pool.state_;
+  const std::scoped_lock lock(st.mutex);
+  if (base_logits_slot < st.logits_entries.size()) {
+    auto& base_e = st.logits_entries[base_logits_slot];
+    if (base_e.in_free) {
+      Lease::State::resource_unlink_free(
+          st.logits_entries, {st.logits_free_head, st.logits_free_count},
+          base_logits_slot);
+    }
+    ++base_e.active_read_refs;
+  }
+}
+
+void SequenceCachePool::ResourcePoolAccess::release_turn_resources(
+    SequenceCachePool& pool, const TurnResourceRelease& rel) noexcept {
+  auto& st = *pool.state_;
+  const std::scoped_lock lock(st.mutex);
+
+  if (rel.backing_slice_idx.has_value() &&
+      *rel.backing_slice_idx < st.backing_slices.size()) {
+    auto& bs = st.backing_slices[*rel.backing_slice_idx];
+    if (bs.backing_id == rel.backing_id) {
+      bs.active_turn = false;
+      if (bs.snapshot_refs == 0) {
+        bs.backing_id = 0;
+        Lease::State::resource_push_free(
+            st.backing_slices, {st.backing_free_head, st.backing_free_count},
+            *rel.backing_slice_idx);
+      }
+    }
+  }
+
+  for (const std::uint32_t b : rel.read_blocks) {
+    if (b < st.block_entries.size() &&
+        st.block_entries[b].active_read_refs > 0) {
+      auto& be = st.block_entries[b];
+      --be.active_read_refs;
+      if (be.active_read_refs == 0 && be.snapshot_refs == 0 &&
+          !be.active_writer) {
+        Lease::State::resource_push_free(
+            st.block_entries, {st.block_free_head, st.block_free_count}, b);
+      }
+    }
+  }
+  if (rel.cow_source_block.has_value() &&
+      *rel.cow_source_block < st.block_entries.size()) {
+    auto& be = st.block_entries[*rel.cow_source_block];
+    if (be.active_read_refs > 0) {
+      --be.active_read_refs;
+      if (be.active_read_refs == 0 && be.snapshot_refs == 0 &&
+          !be.active_writer) {
+        Lease::State::resource_push_free(
+            st.block_entries, {st.block_free_head, st.block_free_count},
+            *rel.cow_source_block);
+      }
+    }
+  }
+  for (const std::uint32_t wb : rel.write_blocks) {
+    if (wb < st.block_entries.size()) {
+      auto& be = st.block_entries[wb];
+      be.active_writer = false;
+      if (be.snapshot_refs == 0 && be.active_read_refs == 0) {
+        Lease::State::resource_push_free(
+            st.block_entries, {st.block_free_head, st.block_free_count}, wb);
+      }
+    }
+  }
+
+  if (rel.private_logits_slot.has_value() &&
+      *rel.private_logits_slot < st.logits_entries.size()) {
+    auto& le = st.logits_entries[*rel.private_logits_slot];
+    le.active_writer = false;
+    if (le.snapshot_refs == 0 && le.active_read_refs == 0) {
+      Lease::State::resource_push_free(
+          st.logits_entries, {st.logits_free_head, st.logits_free_count},
+          *rel.private_logits_slot);
+    }
+  }
+  if (rel.base_logits_slot.has_value() &&
+      *rel.base_logits_slot < st.logits_entries.size()) {
+    auto& le = st.logits_entries[*rel.base_logits_slot];
+    if (le.active_read_refs > 0) {
+      --le.active_read_refs;
+      if (le.active_read_refs == 0 && le.snapshot_refs == 0 &&
+          !le.active_writer) {
+        Lease::State::resource_push_free(
+            st.logits_entries, {st.logits_free_head, st.logits_free_count},
+            *rel.base_logits_slot);
+      }
+    }
+  }
+}
+
+bool SequenceCachePool::ResourcePoolAccess::is_sole_backing_slice_held_by(
+    const SequenceCachePool& pool, std::uint64_t backing_id) noexcept {
+  if (backing_id == 0) {
+    return false;
+  }
+  const auto& st = *pool.state_;
+  const std::scoped_lock lock(st.mutex);
+  return st.backing_slices.size() == 1U &&
+         st.backing_slices[0].backing_id == backing_id &&
+         (st.backing_slices[0].snapshot_refs > 0 ||
+          st.backing_slices[0].active_turn);
+}
 
 }  // namespace metallm::inference

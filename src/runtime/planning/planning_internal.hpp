@@ -20,7 +20,7 @@ namespace metallm::runtime {
 
 namespace planning_internal {
 
-inline constexpr std::uint32_t kExecutionPlanFormatVersion = 6;
+inline constexpr std::uint32_t kExecutionPlanFormatVersion = 8;
 
 // Schedule-class membership matching `build_phase_schedule`:
 //  - Prefill-side schedules (fresh, resumed, fallback) consume `kPrefill`,
@@ -114,6 +114,8 @@ struct ExecutionPlan::Data {
   std::vector<std::string> program_assets;
   ExecutionRequirements requirements;
   std::vector<StateOwnerRange> state_owner_ranges;
+  RetainedLogitsPoolSpec retained_logits_pool;
+  PreparedStateLayout state_layout;
   std::shared_ptr<const PhaseSchedule> prefill_schedule;
   std::shared_ptr<const PhaseSchedule> resumed_prefill_schedule;
   std::shared_ptr<const PhaseSchedule> fallback_prefill_schedule;

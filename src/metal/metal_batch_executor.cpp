@@ -475,6 +475,8 @@ class MetalBatchExecutorImpl final : public inference::BatchExecutor {
     return inference::BatchCapabilities{
         .max_in_flight_submissions = max_in_flight_,
         .supports_mixed_prefill_decode_batch = false,
+        .supports_retained_logits = false,
+        .supports_block_table_state = false,
         .variant_compatibility_key = 0,
     };
   }
@@ -499,6 +501,35 @@ class MetalBatchExecutorImpl final : public inference::BatchExecutor {
       return internal::fail_static(kStage, ErrorCode::kInvalidArgument,
                                    "BatchSubmission contains no rows");
     }
+#ifdef METALLM_DIAGNOSTICS
+    // Diagnostic-only invariant audit: verify shared read-only prefix blocks
+    // are disjoint from private write blocks and every copy-on-write request
+    // targets a distinct writable destination block. Compiled completely out
+    // of Release and performance builds.
+    for (const inference::BatchRow& row : submission.rows) {
+      const auto& ps = row.private_state;
+      for (const std::uint32_t wb : ps.write_blocks) {
+        for (const std::uint32_t rb : ps.read_prefix_blocks) {
+          if (wb == rb) {
+            return internal::fail_static(
+                kStage, ErrorCode::kInconsistent,
+                "diagnostic audit: read_prefix_blocks overlaps write_blocks");
+          }
+        }
+      }
+      for (const inference::BatchStateCopy& cp : ps.pending_copies) {
+        if (cp.valid_rows == 0) {
+          continue;
+        }
+        if (cp.kind == inference::BatchStateCopy::Kind::kPartialKvBlock &&
+            cp.src_block_or_slot == cp.dst_block_or_slot) {
+          return internal::fail_static(kStage, ErrorCode::kInconsistent,
+                                       "diagnostic audit: copy-on-write KV "
+                                       "partial block aliases source");
+        }
+      }
+    }
+#endif
 
     const MetalDispatchProgram& program = asset_->program();
     const bool uses_external_x =

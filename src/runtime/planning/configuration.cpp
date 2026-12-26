@@ -778,7 +778,7 @@ JsonValue serialize_requirements(const ExecutionRequirements& req) {
     states.push_back(JsonValue::make_object(std::move(m)));
   }
 
-  return JsonValue::make_object({
+  std::vector<JsonValue::Member> req_obj = {
       {"weights", JsonValue::make_array(std::move(weights))},
       {"transforms", JsonValue::make_array(std::move(transforms))},
       {"state", JsonValue::make_array(std::move(states))},
@@ -788,7 +788,20 @@ JsonValue serialize_requirements(const ExecutionRequirements& req) {
        JsonValue::make_unsigned(req.transient_preparation_bytes)},
       {"costs_complete", JsonValue::make_bool(req.costs_complete)},
       {"missing_cost_reason", JsonValue::make_string(req.missing_cost_reason)},
-  });
+  };
+  if (req.retained_logits.has_value()) {
+    req_obj.emplace_back(
+        "retained_logits",
+        JsonValue::make_object({
+            {"encoding", JsonValue::make_unsigned(static_cast<std::uint64_t>(
+                             req.retained_logits->encoding))},
+            {"alignment",
+             JsonValue::make_unsigned(req.retained_logits->alignment)},
+            {"max_slots",
+             JsonValue::make_unsigned(req.retained_logits->max_slots)},
+        }));
+  }
+  return JsonValue::make_object(std::move(req_obj));
 }
 
 Result<ExecutionRequirements> parse_requirements(const JsonValue& obj,
@@ -952,6 +965,21 @@ Result<ExecutionRequirements> parse_requirements(const JsonValue& obj,
                   std::string(file));
     }
     req.state.push_back(sr);
+  }
+  if (const JsonValue* rl_val = obj.find("retained_logits");
+      rl_val != nullptr && rl_val->is_object()) {
+    auto enc = req_u64(*rl_val, "encoding", file);
+    auto al = req_u64(*rl_val, "alignment", file);
+    auto ms = req_u64(*rl_val, "max_slots", file);
+    if (!enc || !al || !ms) {
+      return fail(kStage, ErrorCode::kMalformed,
+                  "corrupt retained_logits requirement", std::string(file));
+    }
+    req.retained_logits = RetainedLogitsRequirement{
+        .encoding = static_cast<Encoding>(*enc),
+        .alignment = *al,
+        .max_slots = static_cast<std::uint32_t>(*ms),
+    };
   }
   return req;
 }
@@ -1211,6 +1239,158 @@ Result<ScratchLayoutPlan> parse_scratch_layout(const JsonValue& obj,
   return sl;
 }
 
+JsonValue serialize_prepared_state_layout(const PreparedStateLayout& layout) {
+  std::vector<JsonValue> owners_arr;
+  owners_arr.reserve(layout.owners.size());
+  for (const PreparedStateOwner& o : layout.owners) {
+    std::vector<JsonValue> aliases;
+    aliases.reserve(o.alias_state_ids.size());
+    for (const std::uint32_t aid : o.alias_state_ids) {
+      aliases.push_back(JsonValue::make_unsigned(aid));
+    }
+    owners_arr.push_back(JsonValue::make_object({
+        {"owner_index", JsonValue::make_unsigned(o.owner_index)},
+        {"owner_id", JsonValue::make_unsigned(o.owner_id)},
+        {"primary_state_id", JsonValue::make_unsigned(o.primary_state_id)},
+        {"alias_state_ids", JsonValue::make_array(std::move(aliases))},
+        {"role", JsonValue::make_unsigned(static_cast<std::uint64_t>(o.role))},
+        {"restore_rule",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(o.restore_rule))},
+        {"window_tokens", JsonValue::make_unsigned(o.window_tokens)},
+        {"progress_group", JsonValue::make_unsigned(o.progress_group)},
+        {"advances_uniformly", JsonValue::make_bool(o.advances_uniformly)},
+    }));
+  }
+  std::vector<JsonValue> groups_arr;
+  groups_arr.reserve(layout.groups.size());
+  for (const StateProgressGroup& g : layout.groups) {
+    std::vector<JsonValue> indices;
+    indices.reserve(g.owner_indices.size());
+    for (const std::uint32_t idx : g.owner_indices) {
+      indices.push_back(JsonValue::make_unsigned(idx));
+    }
+    groups_arr.push_back(JsonValue::make_object({
+        {"group_id", JsonValue::make_unsigned(g.group_id)},
+        {"restore_rule",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(g.restore_rule))},
+        {"window_tokens", JsonValue::make_unsigned(g.window_tokens)},
+        {"owner_indices", JsonValue::make_array(std::move(indices))},
+    }));
+  }
+  return JsonValue::make_object({
+      {"owners", JsonValue::make_array(std::move(owners_arr))},
+      {"groups", JsonValue::make_array(std::move(groups_arr))},
+      {"full_history_owner_count",
+       JsonValue::make_unsigned(layout.full_history_owner_count)},
+      {"sliding_window_owner_count",
+       JsonValue::make_unsigned(layout.sliding_window_owner_count)},
+      {"sparse_checkpoint_owner_count",
+       JsonValue::make_unsigned(layout.sparse_checkpoint_owner_count)},
+      {"all_uniform_full_history",
+       JsonValue::make_bool(layout.all_uniform_full_history)},
+      {"layout_digest", JsonValue::make_unsigned(layout.layout_digest)},
+  });
+}
+
+Result<PreparedStateLayout> parse_prepared_state_layout(const JsonValue& v,
+                                                        std::string_view file) {
+  if (!v.is_object()) {
+    return fail(kStage, ErrorCode::kMalformed,
+                "prepared_state_layout is not an object", std::string(file));
+  }
+  const JsonValue* owners_v = v.find("owners");
+  const JsonValue* groups_v = v.find("groups");
+  auto fh_cnt = req_u64(v, "full_history_owner_count", file);
+  auto sw_cnt = req_u64(v, "sliding_window_owner_count", file);
+  auto sp_cnt = req_u64(v, "sparse_checkpoint_owner_count", file);
+  auto all_fh = req_bool(v, "all_uniform_full_history", file);
+  auto digest = req_u64(v, "layout_digest", file);
+  if (!owners_v || !owners_v->is_array() || !groups_v ||
+      !groups_v->is_array() || !fh_cnt || !sw_cnt || !sp_cnt || !all_fh ||
+      !digest) {
+    return fail(kStage, ErrorCode::kMalformed,
+                "corrupt prepared_state_layout header", std::string(file));
+  }
+  PreparedStateLayout layout;
+  layout.full_history_owner_count = static_cast<std::uint32_t>(*fh_cnt);
+  layout.sliding_window_owner_count = static_cast<std::uint32_t>(*sw_cnt);
+  layout.sparse_checkpoint_owner_count = static_cast<std::uint32_t>(*sp_cnt);
+  layout.all_uniform_full_history = *all_fh;
+  layout.layout_digest = *digest;
+
+  layout.owners.reserve(owners_v->items.size());
+  for (const JsonValue& item : owners_v->items) {
+    if (!item.is_object()) {
+      return fail(kStage, ErrorCode::kMalformed, "corrupt prepared_state_owner",
+                  std::string(file));
+    }
+    auto oi = req_u64(item, "owner_index", file);
+    auto oid = req_u64(item, "owner_id", file);
+    auto pid = req_u64(item, "primary_state_id", file);
+    auto role = req_u64(item, "role", file);
+    auto rule = req_u64(item, "restore_rule", file);
+    auto win = req_u64(item, "window_tokens", file);
+    auto grp = req_u64(item, "progress_group", file);
+    auto unif = req_bool(item, "advances_uniformly", file);
+    const JsonValue* aliases_v = item.find("alias_state_ids");
+    if (!oi || !oid || !pid || !role || !rule || !win || !grp || !unif ||
+        !aliases_v || !aliases_v->is_array()) {
+      return fail(kStage, ErrorCode::kMalformed,
+                  "corrupt prepared_state_owner field", std::string(file));
+    }
+    PreparedStateOwner o;
+    o.owner_index = static_cast<std::uint32_t>(*oi);
+    o.owner_id = static_cast<std::uint32_t>(*oid);
+    o.primary_state_id = static_cast<std::uint32_t>(*pid);
+    o.role = static_cast<models::StateRole>(*role);
+    o.restore_rule = static_cast<StateRestoreRule>(*rule);
+    o.window_tokens = *win;
+    o.progress_group = static_cast<std::uint32_t>(*grp);
+    o.advances_uniformly = *unif;
+    for (const JsonValue& av : aliases_v->items) {
+      auto aid = av.as_uint64();
+      if (!aid) {
+        return fail(kStage, ErrorCode::kMalformed,
+                    "corrupt prepared_state_owner alias_state_ids",
+                    std::string(file));
+      }
+      o.alias_state_ids.push_back(static_cast<std::uint32_t>(*aid));
+    }
+    layout.owners.push_back(std::move(o));
+  }
+
+  layout.groups.reserve(groups_v->items.size());
+  for (const JsonValue& item : groups_v->items) {
+    if (!item.is_object()) {
+      return fail(kStage, ErrorCode::kMalformed, "corrupt state_progress_group",
+                  std::string(file));
+    }
+    auto gid = req_u64(item, "group_id", file);
+    auto rule = req_u64(item, "restore_rule", file);
+    auto win = req_u64(item, "window_tokens", file);
+    const JsonValue* idx_v = item.find("owner_indices");
+    if (!gid || !rule || !win || !idx_v || !idx_v->is_array()) {
+      return fail(kStage, ErrorCode::kMalformed,
+                  "corrupt state_progress_group field", std::string(file));
+    }
+    StateProgressGroup g;
+    g.group_id = static_cast<std::uint32_t>(*gid);
+    g.restore_rule = static_cast<StateRestoreRule>(*rule);
+    g.window_tokens = *win;
+    for (const JsonValue& iv : idx_v->items) {
+      auto idx = iv.as_uint64();
+      if (!idx) {
+        return fail(kStage, ErrorCode::kMalformed,
+                    "corrupt state_progress_group owner_indices",
+                    std::string(file));
+      }
+      g.owner_indices.push_back(static_cast<std::uint32_t>(*idx));
+    }
+    layout.groups.push_back(std::move(g));
+  }
+  return layout;
+}
+
 JsonValue serialize_state_owner_ranges(
     const std::vector<StateOwnerRange>& ranges) {
   std::vector<JsonValue> arr;
@@ -1232,9 +1412,56 @@ JsonValue serialize_state_owner_ranges(
         {"alignment", JsonValue::make_unsigned(r.alignment)},
         {"encoding",
          JsonValue::make_unsigned(static_cast<std::uint64_t>(r.encoding))},
+        {"block_tokens", JsonValue::make_unsigned(r.block_tokens)},
+        {"block_stride_bytes", JsonValue::make_unsigned(r.block_stride_bytes)},
+        {"block_count", JsonValue::make_unsigned(r.block_count)},
     }));
   }
   return JsonValue::make_array(std::move(arr));
+}
+
+JsonValue serialize_retained_logits_pool(const RetainedLogitsPoolSpec& p) {
+  return JsonValue::make_object({
+      {"buffer_index", JsonValue::make_unsigned(p.buffer_index)},
+      {"offset", JsonValue::make_unsigned(p.offset)},
+      {"slot_count", JsonValue::make_unsigned(p.slot_count)},
+      {"vocab_size", JsonValue::make_unsigned(p.vocab_size)},
+      {"row_stride_bytes", JsonValue::make_unsigned(p.row_stride_bytes)},
+      {"total_bytes", JsonValue::make_unsigned(p.total_bytes)},
+      {"alignment", JsonValue::make_unsigned(p.alignment)},
+      {"encoding",
+       JsonValue::make_unsigned(static_cast<std::uint64_t>(p.encoding))},
+  });
+}
+
+Result<RetainedLogitsPoolSpec> parse_retained_logits_pool(
+    const JsonValue& obj, std::string_view file) {
+  if (!obj.is_object()) {
+    return fail(kStage, ErrorCode::kMalformed,
+                "retained_logits_pool is not an object", std::string(file));
+  }
+  auto bi = req_u64(obj, "buffer_index", file);
+  auto off = req_u64(obj, "offset", file);
+  auto sc = req_u64(obj, "slot_count", file);
+  auto vs = req_u64(obj, "vocab_size", file);
+  auto rs = req_u64(obj, "row_stride_bytes", file);
+  auto tb = req_u64(obj, "total_bytes", file);
+  auto al = req_u64(obj, "alignment", file);
+  auto enc = req_u64(obj, "encoding", file);
+  if (!bi || !off || !sc || !vs || !rs || !tb || !al || !enc) {
+    return fail(kStage, ErrorCode::kMalformed, "corrupt retained_logits_pool",
+                std::string(file));
+  }
+  return RetainedLogitsPoolSpec{
+      .buffer_index = static_cast<std::uint32_t>(*bi),
+      .offset = *off,
+      .slot_count = static_cast<std::uint32_t>(*sc),
+      .vocab_size = *vs,
+      .row_stride_bytes = *rs,
+      .total_bytes = *tb,
+      .alignment = *al,
+      .encoding = static_cast<Encoding>(*enc),
+  };
 }
 
 Result<std::vector<StateOwnerRange>> parse_state_owner_ranges(
@@ -1258,9 +1485,12 @@ Result<std::vector<StateOwnerRange>> parse_state_owner_ranges(
     auto tb = req_u64(item, "total_bytes", file);
     auto al = req_u64(item, "alignment", file);
     auto enc = req_u64(item, "encoding", file);
+    auto bt = req_u64(item, "block_tokens", file);
+    auto bs = req_u64(item, "block_stride_bytes", file);
+    auto bc = req_u64(item, "block_count", file);
     const JsonValue* a_arr = item.find("alias_state_ids");
-    if (!oid || !pid || !bi || !off || !ps || !tb || !al || !enc ||
-        a_arr == nullptr || !a_arr->is_array()) {
+    if (!oid || !pid || !bi || !off || !ps || !tb || !al || !enc || !bt ||
+        !bs || !bc || a_arr == nullptr || !a_arr->is_array()) {
       return fail(kStage, ErrorCode::kMalformed,
                   "corrupt state_owner_range field", std::string(file));
     }
@@ -1273,6 +1503,9 @@ Result<std::vector<StateOwnerRange>> parse_state_owner_ranges(
     r.total_bytes = *tb;
     r.alignment = *al;
     r.encoding = static_cast<Encoding>(*enc);
+    r.block_tokens = static_cast<std::uint32_t>(*bt);
+    r.block_stride_bytes = *bs;
+    r.block_count = static_cast<std::uint32_t>(*bc);
     r.alias_state_ids.reserve(a_arr->items.size());
     for (const JsonValue& el : a_arr->items) {
       const auto v = el.as_uint64();
@@ -1816,6 +2049,10 @@ std::string serialize_execution_plan(const ExecutionPlan& plan) {
       {"requirements", serialize_requirements(d.requirements)},
       {"state_owner_ranges",
        serialize_state_owner_ranges(d.state_owner_ranges)},
+      {"retained_logits_pool",
+       serialize_retained_logits_pool(d.retained_logits_pool)},
+      {"prepared_state_layout",
+       serialize_prepared_state_layout(d.state_layout)},
       {"prefill_schedule", serialize_phase_schedule(*d.prefill_schedule)},
       {"resumed_prefill_same_as_fresh",
        JsonValue::make_bool(d.resumed_prefill_schedule == d.prefill_schedule)},
@@ -1874,6 +2111,11 @@ std::string serialize_execution_plan(const ExecutionPlan& plan) {
           {"max_scratch_placements",
            JsonValue::make_unsigned(
                d.host_storage_spec.max_scratch_placements)},
+          {"kv_block_tokens",
+           JsonValue::make_unsigned(d.host_storage_spec.kv_block_tokens)},
+          {"max_retained_logits_slots",
+           JsonValue::make_unsigned(
+               d.host_storage_spec.max_retained_logits_slots)},
       }));
   return internal::write_json(JsonValue::make_object(std::move(m)));
 }
@@ -1951,15 +2193,17 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   const JsonValue* mw_val = parsed->find("mapped_source_weights");
   const JsonValue* rq_val = parsed->find("requirements");
   const JsonValue* sr_val = parsed->find("state_owner_ranges");
+  const JsonValue* rlp_val = parsed->find("retained_logits_pool");
+  const JsonValue* psl_val = parsed->find("prepared_state_layout");
   const JsonValue* ps_val = parsed->find("prefill_schedule");
   const JsonValue* ds_val = parsed->find("decode_schedule");
   const JsonValue* sl_val = parsed->find("scratch_layout");
   const JsonValue* es_val = parsed->find("estimate");
   const JsonValue* tx_arr = parsed->find("transform_assets");
   const JsonValue* pr_arr = parsed->find("program_assets");
-  if (!s_val || !pv_val || !mw_val || !rq_val || !sr_val || !ps_val ||
-      !ds_val || !sl_val || !es_val || !tx_arr || !tx_arr->is_array() ||
-      !pr_arr || !pr_arr->is_array()) {
+  if (!s_val || !pv_val || !mw_val || !rq_val || !sr_val || !rlp_val ||
+      !psl_val || !ps_val || !ds_val || !sl_val || !es_val || !tx_arr ||
+      !tx_arr->is_array() || !pr_arr || !pr_arr->is_array()) {
     return fail(kStage, ErrorCode::kMalformed, "ExecutionPlan missing sections",
                 std::string(kFile));
   }
@@ -1969,6 +2213,8 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   auto mapped = parse_mapped_weights(*mw_val, kFile);
   auto req = parse_requirements(*rq_val, kFile);
   auto state_ranges = parse_state_owner_ranges(*sr_val, kFile);
+  auto logits_pool = parse_retained_logits_pool(*rlp_val, kFile);
+  auto state_layout = parse_prepared_state_layout(*psl_val, kFile);
   auto prefill_sched = parse_phase_schedule(*ps_val, kFile);
   auto resumed_same = req_bool(*parsed, "resumed_prefill_same_as_fresh", kFile);
   auto fallback_src = req_str(*parsed, "fallback_prefill_source", kFile);
@@ -1976,8 +2222,8 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   auto scratch = parse_scratch_layout(*sl_val, kFile);
   auto est = parse_estimate(*es_val, kFile);
   if (!settings || !preview || !mapped || !req || !state_ranges ||
-      !prefill_sched || !resumed_same || !fallback_src || !decode_sched ||
-      !scratch || !est) {
+      !logits_pool || !state_layout || !prefill_sched || !resumed_same ||
+      !fallback_src || !decode_sched || !scratch || !est) {
     return fail(kStage, ErrorCode::kMalformed, "corrupt ExecutionPlan section",
                 std::string(kFile));
   }
@@ -1987,6 +2233,8 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   plan.mapped_source_weights = std::move(*mapped);
   plan.requirements = std::move(*req);
   plan.state_owner_ranges = std::move(*state_ranges);
+  plan.retained_logits_pool = *logits_pool;
+  plan.state_layout = std::move(*state_layout);
   plan.prefill_schedule =
       std::make_shared<const PhaseSchedule>(std::move(*prefill_sched));
   if (*resumed_same) {
@@ -2095,6 +2343,8 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   std::size_t max_stop_toks = plan.settings.max_stop_tokens;
   std::optional<std::uint32_t> max_sub_slots;
   std::optional<std::size_t> max_scratch_slots;
+  std::optional<std::uint32_t> saved_kv_block_tokens;
+  std::optional<std::size_t> saved_retained_logits_slots;
   if (const JsonValue* hsm = parsed->find("host_storage_spec_meta");
       hsm != nullptr && hsm->is_object()) {
     if (auto so = req_u64(*hsm, "max_state_owners", kFile)) {
@@ -2112,6 +2362,12 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
     if (auto mp = req_u64(*hsm, "max_scratch_placements", kFile)) {
       max_scratch_slots = static_cast<std::size_t>(*mp);
     }
+    if (auto kb = req_u64(*hsm, "kv_block_tokens", kFile)) {
+      saved_kv_block_tokens = static_cast<std::uint32_t>(*kb);
+    }
+    if (auto rl = req_u64(*hsm, "max_retained_logits_slots", kFile)) {
+      saved_retained_logits_slots = static_cast<std::size_t>(*rl);
+    }
   }
   models::ResolvedModel stub_model;
   stub_model.state.resize(state_owners);
@@ -2125,6 +2381,13 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   }
   if (max_scratch_slots.has_value()) {
     plan.host_storage_spec.max_scratch_placements = *max_scratch_slots;
+  }
+  if (saved_kv_block_tokens.has_value() && *saved_kv_block_tokens > 0) {
+    plan.host_storage_spec.kv_block_tokens = *saved_kv_block_tokens;
+  }
+  if (saved_retained_logits_slots.has_value()) {
+    plan.host_storage_spec.max_retained_logits_slots =
+        *saved_retained_logits_slots;
   }
   plan.host_storage_requirements =
       inference::compute_host_storage_requirements(plan.host_storage_spec);
@@ -2598,7 +2861,14 @@ Result<ExecutionPlan> load_active_configuration(
       find_matching_implementation(registry, plan, device);
   const bool backend_ok = matching_impl != nullptr;
   const bool device_ok = plan_matches_device(plan, device);
+  const PreparedStateLayout expected_state_layout =
+      compile_prepared_state_layout(model, plan.state_owner_ranges());
+  const bool state_layout_ok = (plan.state_layout() == expected_state_layout);
   DependencyStatus deps = verify_plan_dependencies(store, plan);
+  if (!state_layout_ok && deps.detail.empty()) {
+    deps.detail =
+        "persisted prepared state layout is incompatible with current model";
+  }
   if (backend_ok && device_ok && deps.programs_ok) {
     const ShapeEnvelope shape{
         .max_sequences = plan.effective_max_sequences(),
@@ -2621,8 +2891,8 @@ Result<ExecutionPlan> load_active_configuration(
     }
   }
 
-  if (backend_ok && device_ok && deps.graph_ok && deps.transforms_ok &&
-      deps.programs_ok) {
+  if (backend_ok && device_ok && state_layout_ok && deps.graph_ok &&
+      deps.transforms_ok && deps.programs_ok) {
     // Healthy matching load: zero graph compilation, zero model-wide rehash,
     // zero weight transforms, zero program rebuilds.
     return plan;

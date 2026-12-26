@@ -207,7 +207,148 @@ inference::HostStorageSpec derive_host_storage_spec(
   spec.max_batch_tokens = std::max<std::uint32_t>(1, settings.max_batch_tokens);
   spec.max_in_flight_submissions = std::max<std::uint32_t>(4U, workers * 2U);
   spec.max_scratch_placements = 64U;
+  spec.kv_block_tokens = 16U;
+  spec.max_retained_logits_slots =
+      std::max<std::size_t>(1U, spec.max_cache_entries) +
+      static_cast<std::size_t>(workers);
   return spec;
+}
+
+PreparedStateLayout compile_prepared_state_layout(
+    const models::ResolvedModel& model,
+    std::span<const StateOwnerRange> ranges) {
+  PreparedStateLayout layout;
+
+  // Map primary state_id -> optional planned physical owner_id.
+  std::map<std::uint32_t, std::uint32_t> range_owner_by_state;
+  for (const StateOwnerRange& r : ranges) {
+    range_owner_by_state[r.primary_state_id] = r.owner_id;
+  }
+
+  // Map primary state_id -> dense owner_index.
+  std::map<std::uint32_t, std::uint32_t> primary_to_owner_index;
+  std::map<std::uint32_t, std::vector<std::uint32_t>> aliases_by_primary;
+  std::map<std::uint32_t, std::uint32_t> alias_parent;
+  for (const models::StateSpec& st : model.state) {
+    if (st.alias_of_state.has_value()) {
+      alias_parent[st.id] = *st.alias_of_state;
+    }
+  }
+  auto resolve_primary = [&](std::uint32_t state_id) -> std::uint32_t {
+    std::uint32_t cur = state_id;
+    for (std::size_t hops = 0; hops < model.state.size(); ++hops) {
+      const auto it = alias_parent.find(cur);
+      if (it == alias_parent.end()) {
+        break;
+      }
+      cur = it->second;
+    }
+    return cur;
+  };
+  for (const models::StateSpec& st : model.state) {
+    if (st.alias_of_state.has_value()) {
+      aliases_by_primary[resolve_primary(st.id)].push_back(st.id);
+    }
+  }
+  for (auto& [pid, aliases] : aliases_by_primary) {
+    std::sort(aliases.begin(), aliases.end());
+    aliases.erase(std::unique(aliases.begin(), aliases.end()), aliases.end());
+  }
+
+  // Collect distinct non-alias owners and group by (restore_rule,
+  // window_tokens).
+  std::map<std::pair<StateRestoreRule, std::uint64_t>, std::uint32_t> group_map;
+  for (const models::StateSpec& st : model.state) {
+    if (st.alias_of_state.has_value()) {
+      continue;
+    }
+    const auto owner_index = static_cast<std::uint32_t>(layout.owners.size());
+    PreparedStateOwner owner;
+    owner.owner_index = owner_index;
+    if (const auto it = range_owner_by_state.find(st.id);
+        it != range_owner_by_state.end()) {
+      owner.owner_id = it->second;
+    } else {
+      owner.owner_id = owner_index;
+    }
+    owner.primary_state_id = st.id;
+    if (const auto ait = aliases_by_primary.find(st.id);
+        ait != aliases_by_primary.end()) {
+      owner.alias_state_ids = ait->second;
+    }
+    owner.role = st.role;
+    if (const auto* win =
+            std::get_if<models::SlidingWindowKvState>(&st.geometry)) {
+      owner.restore_rule = StateRestoreRule::kSlidingWindow;
+      owner.window_tokens = win->window_tokens;
+      owner.advances_uniformly = true;
+      ++layout.sliding_window_owner_count;
+    } else if (std::holds_alternative<models::FixedTensorState>(st.geometry)) {
+      owner.restore_rule = StateRestoreRule::kSparseCheckpoint;
+      owner.window_tokens = 0;
+      owner.advances_uniformly = false;
+      ++layout.sparse_checkpoint_owner_count;
+    } else {
+      owner.restore_rule = StateRestoreRule::kFullHistory;
+      owner.window_tokens = 0;
+      owner.advances_uniformly = true;
+      ++layout.full_history_owner_count;
+    }
+
+    const auto gkey = std::make_pair(owner.restore_rule, owner.window_tokens);
+    auto [git, inserted] = group_map.emplace(
+        gkey, static_cast<std::uint32_t>(layout.groups.size()));
+    if (inserted) {
+      layout.groups.push_back(StateProgressGroup{
+          .group_id = git->second,
+          .restore_rule = owner.restore_rule,
+          .window_tokens = owner.window_tokens,
+          .owner_indices = {},
+      });
+    }
+    owner.progress_group = git->second;
+    layout.groups[git->second].owner_indices.push_back(owner_index);
+    primary_to_owner_index[st.id] = owner_index;
+    layout.owners.push_back(std::move(owner));
+  }
+  (void)primary_to_owner_index;
+
+  layout.all_uniform_full_history = (layout.sliding_window_owner_count == 0 &&
+                                     layout.sparse_checkpoint_owner_count == 0);
+
+  // Compute deterministic 64-bit digest over canonical prepared state layout.
+  std::vector<JsonValue> owners_json;
+  owners_json.reserve(layout.owners.size());
+  for (const PreparedStateOwner& o : layout.owners) {
+    std::vector<JsonValue> aliases_json;
+    aliases_json.reserve(o.alias_state_ids.size());
+    for (const std::uint32_t aid : o.alias_state_ids) {
+      aliases_json.push_back(JsonValue::make_unsigned(aid));
+    }
+    owners_json.push_back(JsonValue::make_object({
+        {"idx", JsonValue::make_unsigned(o.owner_index)},
+        {"oid", JsonValue::make_unsigned(o.owner_id)},
+        {"sid", JsonValue::make_unsigned(o.primary_state_id)},
+        {"aliases", JsonValue::make_array(std::move(aliases_json))},
+        {"role", JsonValue::make_unsigned(static_cast<std::uint64_t>(o.role))},
+        {"rule",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(o.restore_rule))},
+        {"win", JsonValue::make_unsigned(o.window_tokens)},
+        {"grp", JsonValue::make_unsigned(o.progress_group)},
+        {"unif", JsonValue::make_bool(o.advances_uniformly)},
+    }));
+  }
+  const std::string canonical = internal::write_json(JsonValue::make_object({
+      {"v", JsonValue::make_unsigned(1)},
+      {"owners", JsonValue::make_array(std::move(owners_json))},
+  }));
+  const auto hash = internal::sha256(internal::as_bytes(canonical));
+  std::uint64_t digest = 0;
+  for (std::size_t i = 0; i < 8; ++i) {
+    digest = (digest << 8U) | static_cast<std::uint64_t>(hash[i]);
+  }
+  layout.layout_digest = (digest == 0) ? 1ULL : digest;
+  return layout;
 }
 
 inference::SessionStorageSpec derive_session_storage_spec(

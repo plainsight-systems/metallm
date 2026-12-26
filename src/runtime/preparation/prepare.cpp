@@ -430,35 +430,75 @@ Result<void> allocate_state_pool(PreparedModel::State& state,
                                  const std::stop_token& stop) {
   const std::vector<StateOwnerRange>& planned_ranges =
       state.plan.state_owner_ranges();
-  if (planned_ranges.empty()) {
-    const std::uint64_t remaining = state.plan.estimate().state_bytes;
-    if (remaining == 0) {
+  const RetainedLogitsPoolSpec& logits_spec = state.plan.retained_logits_pool();
+  const std::uint64_t max_buf = device.maxBufferLength();
+
+  auto allocate_retained_logits = [&]() -> Result<void> {
+    if (logits_spec.total_bytes == 0 || logits_spec.slot_count == 0) {
       return {};
     }
-    const std::uint64_t max_buf = device.maxBufferLength();
-    if (max_buf == 0) {
+    if (stop.stop_requested()) {
+      return cancelled();
+    }
+    if (max_buf == 0 || logits_spec.total_bytes > max_buf) {
+      return fail(
+          kStage, ErrorCode::kResourceExhausted,
+          "planned retained-logits pool exceeds device maxBufferLength");
+    }
+    METALLM_DIAG_DEVICE_ALLOC(logits_spec.total_bytes);
+    MTL::Buffer* buffer = device.newBuffer(logits_spec.total_bytes,
+                                           MTL::ResourceStorageModePrivate);
+    if (buffer == nullptr) {
       return fail(kStage, ErrorCode::kResourceExhausted,
-                  "Metal device maxBufferLength is zero");
+                  "Metal could not allocate persistent retained-logits pool");
     }
-    std::uint64_t left = remaining;
-    while (left > 0) {
-      if (stop.stop_requested()) {
-        return cancelled();
-      }
-      const std::uint64_t chunk = std::min(left, max_buf);
-      METALLM_DIAG_DEVICE_ALLOC(chunk);
-      MTL::Buffer* buffer =
-          device.newBuffer(chunk, MTL::ResourceStorageModePrivate);
-      if (buffer == nullptr) {
-        return fail(kStage, ErrorCode::kResourceExhausted,
-                    "Metal could not allocate persistent state pool buffer");
-      }
-      state.buffers.push_back(buffer);
-      ++state.state_pool_buffer_count;
-      state.state_pool_bytes += chunk;
-      left -= chunk;
-    }
+    const auto dev_idx = static_cast<std::uint32_t>(state.buffers.size());
+    state.buffers.push_back(buffer);
+    ++state.state_pool_buffer_count;
+    state.state_pool_bytes += logits_spec.total_bytes;
+    state.retained_logits_pool = PreparedRetainedLogitsPool{
+        .buffer = dev_idx,
+        .offset = logits_spec.offset,
+        .slot_count = logits_spec.slot_count,
+        .vocab_size = logits_spec.vocab_size,
+        .row_stride_bytes = logits_spec.row_stride_bytes,
+        .total_bytes = logits_spec.total_bytes,
+        .alignment = logits_spec.alignment,
+        .encoding = logits_spec.encoding,
+    };
     return {};
+  };
+
+  if (planned_ranges.empty()) {
+    const std::uint64_t remaining =
+        state.plan.estimate().state_bytes > logits_spec.total_bytes
+            ? (state.plan.estimate().state_bytes - logits_spec.total_bytes)
+            : 0ULL;
+    if (remaining > 0) {
+      if (max_buf == 0) {
+        return fail(kStage, ErrorCode::kResourceExhausted,
+                    "Metal device maxBufferLength is zero");
+      }
+      std::uint64_t left = remaining;
+      while (left > 0) {
+        if (stop.stop_requested()) {
+          return cancelled();
+        }
+        const std::uint64_t chunk = std::min(left, max_buf);
+        METALLM_DIAG_DEVICE_ALLOC(chunk);
+        MTL::Buffer* buffer =
+            device.newBuffer(chunk, MTL::ResourceStorageModePrivate);
+        if (buffer == nullptr) {
+          return fail(kStage, ErrorCode::kResourceExhausted,
+                      "Metal could not allocate persistent state pool buffer");
+        }
+        state.buffers.push_back(buffer);
+        ++state.state_pool_buffer_count;
+        state.state_pool_bytes += chunk;
+        left -= chunk;
+      }
+    }
+    return allocate_retained_logits();
   }
 
   // Determine the exact required byte size of each state pool buffer from the
@@ -477,7 +517,6 @@ Result<void> allocate_state_pool(PreparedModel::State& state,
     sz = std::max(sz, *end);
   }
 
-  const std::uint64_t max_buf = device.maxBufferLength();
   if (max_buf == 0 && !buffer_sizes.empty()) {
     return fail(kStage, ErrorCode::kResourceExhausted,
                 "Metal device maxBufferLength is zero");
@@ -521,9 +560,12 @@ Result<void> allocate_state_pool(PreparedModel::State& state,
         .total_bytes = range.total_bytes,
         .alignment = range.alignment,
         .encoding = range.encoding,
+        .block_tokens = range.block_tokens,
+        .block_stride_bytes = range.block_stride_bytes,
+        .block_count = range.block_count,
     });
   }
-  return {};
+  return allocate_retained_logits();
 }
 
 // Binds every persisted program asset referenced by `plan.program_assets()` via
@@ -669,6 +711,10 @@ const std::vector<PreparedScratchArena>& PreparedModel::scratch_arenas() const {
 const std::vector<PreparedStateOwnerRange>& PreparedModel::state_owner_ranges()
     const {
   return state_->state_owner_ranges;
+}
+
+const PreparedRetainedLogitsPool& PreparedModel::retained_logits_pool() const {
+  return state_->retained_logits_pool;
 }
 
 const std::vector<std::shared_ptr<const PreparedProgramAsset>>&

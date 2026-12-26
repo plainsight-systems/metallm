@@ -34,7 +34,7 @@ struct StateOwnerCheckpoint {
   // Exact saved checkpoint positions. Required for fixed-size recurrent,
   // convolutional and PLE n-gram states that cannot be arbitrarily truncated.
   // Optional for KV states (allows restoring earlier sliding-window states).
-  std::span<const std::uint64_t> checkpoint_positions;
+  std::span<const std::uint64_t> checkpoint_positions = {};
   // For sliding-window KV: the earliest token position whose KV entry is still
   // retained in the ring buffer (typically max(0, processed_position -
   // window)).
@@ -44,20 +44,27 @@ struct StateOwnerCheckpoint {
 // Non-owning sequence state snapshot supplied to `SequenceCachePool` and
 // `TurnExecutionSink::on_state_update()`.
 struct SequenceCacheUpdate {
-  std::span<const std::uint32_t> cached_tokens;
+  std::span<const std::uint32_t> cached_tokens = {};
   std::uint64_t processed_tokens = 0;
   bool has_next_token_logits = false;
-  std::span<const StateOwnerCheckpoint> state_owners;
+  // Independent retained-logits slot holding next-token logits at
+  // `processed_tokens` (outlives projection scratch reuse).
+  std::optional<std::uint32_t> retained_logits_slot = std::nullopt;
+  std::span<const StateOwnerCheckpoint> state_owners = {};
   std::uint64_t storage_generation = 0;
   // Sequence state backing reservation identity transferred on commit (0 for
   // external or unbound updates).
   std::uint64_t backing_id = 0;
+  // Optional prefix block IDs (read-only immutable prefix blocks shared across
+  // continuations) retained with this snapshot until eviction.
+  std::span<const std::uint32_t> retained_block_ids = {};
 };
 
 // Compatible execution identity binding retained sequence cache state to the
-// model artifact, selected variant, tokenizer and prepared execution binding
-// that produced it. Shared cache entries match only when execution identities
-// are compatible. Constructed once during model/engine initialization.
+// model artifact, selected variant, tokenizer, prepared state layout, and
+// prepared execution binding that produced it. Shared cache entries match only
+// when execution identities are compatible. Constructed once during
+// model/engine initialization.
 struct SequenceExecutionIdentity {
   models::ArtifactId artifact_id;
   models::ModelSelection selection;
@@ -66,12 +73,15 @@ struct SequenceExecutionIdentity {
   std::string implementation_id;
   std::uint32_t implementation_version = 0;
   std::uint64_t device_registry_id = 0;
+  // Deterministic digest of the prepared `PreparedStateLayout` bound at load.
+  std::uint64_t state_layout_digest = 0;
   friend bool operator==(const SequenceExecutionIdentity&,
                          const SequenceExecutionIdentity&) = default;
 };
 
 // Constructs a SequenceExecutionIdentity from existing resolved model,
-// compiled tokenizer and optional prepared device model identities.
+// compiled tokenizer and optional prepared device model identities (binding the
+// prepared state layout digest automatically).
 SequenceExecutionIdentity make_execution_identity(
     const models::ResolvedModel& model,
     const tokenizer::PreparedTokenizer* tokenizer = nullptr,
@@ -84,9 +94,15 @@ SequenceExecutionIdentity make_execution_identity(
 // Invariants:
 //  - `processed_tokens <= cached_tokens.size()`: processed execution position
 //    is strictly separated from any last-sampled token ID not yet ingested.
-//  - `has_next_token_logits` applies strictly to `processed_tokens`; a shorter
-//    prompt ending at `k < processed_tokens` cannot reuse logits from
-//    `processed_tokens` and must replay at least its final token.
+//  - `has_next_token_logits` is true ONLY when next-token logits at
+//    `processed_tokens` are confirmed AND backed by a live
+//    `retained_logits_slot`. A snapshot missing `retained_logits_slot` or a
+//    shorter prompt ending at `k < processed_tokens` never produces zero-replay
+//    selection and restores at the latest joint position strictly `<
+//    prompt_len`.
+//  - Restore availability (`usable_for_resume`, `common_watermark`,
+//    `continuous_min_position`, `sparse_restore`, `joint_checkpoints`) is
+//    summarized ONCE at publication against the pool's `PreparedStateLayout`.
 //  - `evicted == true` marks reclaimed idle state; callers must replay from
 //    retained session token history without error.
 struct SequenceCacheHandle {
@@ -100,10 +116,15 @@ struct SequenceCacheHandle {
   std::span<const std::uint32_t> cached_tokens;
   std::uint64_t processed_tokens = 0;
   // True only when next-token logits at `processed_tokens` are also retained.
-  // When false, or when a prompt ends before `processed_tokens`, a full
-  // token-prefix hit must replay at least the final token.
   bool has_next_token_logits = false;
+  std::optional<std::uint32_t> retained_logits_slot;
   std::span<const StateOwnerCheckpoint> state_owners;
+  // Published joint restore summary computed once at snapshot publication.
+  bool usable_for_resume = false;
+  bool sparse_restore = false;
+  std::uint64_t common_watermark = 0;
+  std::uint64_t continuous_min_position = 1;
+  std::span<const std::uint64_t> joint_checkpoints;
   // Opaque caller/runtime payload (e.g., private device buffer token). Shared
   // immutable prefixes are never mutated in place; continuations copy-on-write
   // into a new private handle.
@@ -111,69 +132,52 @@ struct SequenceCacheHandle {
   // Sequence state backing reservation identity retained by this cache entry
   // until eviction or replacement (0 for external/unbound entries).
   std::uint64_t backing_id = 0;
+  // Immutable prefix block IDs owned/retained by this snapshot.
+  std::span<const std::uint32_t> retained_block_ids;
 };
 
-// Result of comparing a new prompt's exact token IDs against a candidate
-// SequenceCacheHandle under `model`'s declared state topology.
+// Result of selecting a safe execution resume position for a prompt.
 struct ResumePlan {
   std::size_t common_prefix_tokens = 0;
   std::size_t resume_position = 0;
   std::size_t replay_tokens = 0;
   bool full_recompute = true;
   bool shared_prefix_hit = false;
+  bool uses_retained_logits = false;
+  std::optional<std::uint32_t> retained_logits_slot;
   std::uint64_t source_handle_id = 0;
   friend bool operator==(const ResumePlan&, const ResumePlan&) = default;
 };
 
-// Reusable scratch buffers for allocation-free resume-position selection and
-// sequence-cache lookup. Not thread-safe; one per worker/request slot.
-struct ResumeWorkspace {
-  std::vector<const models::StateSpec*> required_specs;
-  std::vector<std::pair<std::uint32_t, const StateOwnerCheckpoint*>>
-      owner_index;
-  std::vector<std::uint64_t> candidates;
-
-  void reserve(std::size_t max_state_owners,
-               std::size_t max_checkpoints_per_owner = 16);
+// Lightweight value-only candidate returned by
+// `SequenceCachePool::select_and_pin` for fallback on capacity shortage or
+// bounded queued-turn retry. Holds NO tree pointers and NO pin.
+struct CacheCandidate {
+  std::uint64_t handle_id = 0;
+  std::size_t common_prefix_tokens = 0;
+  std::size_t resume_position = 0;
+  std::size_t replay_tokens = 0;
+  bool shared_prefix_hit = false;
+  bool uses_retained_logits = false;
+  std::optional<std::uint32_t> retained_logits_slot;
+  friend bool operator==(const CacheCandidate&,
+                         const CacheCandidate&) = default;
 };
 
-// Selects the highest safe execution resume position for `prompt_tokens` from
-// `cache` (may be null) according to `model.state`, reusing caller-provided
-// `workspace` with zero heap allocations once `workspace` is reserved:
-//  - Only exact matching token prefixes within `cache->processed_tokens` are
-//    eligible.
-//  - Every non-alias state owner in `model.state` must be present and agree on
-//    the chosen position:
-//      * FullHistoryKvState / CompressedHistoryState: any position <=
-//        processed_position.
-//      * SlidingWindowKvState: exact processed_position, an explicit saved
-//        checkpoint position, or a position <= processed_position whose full
-//        required sliding window [max(0, pos - window), pos) is still retained
-//        (i.e. earliest_retained_position == 0 or
-//        earliest_retained_position <= max(0, pos - window)).
-//      * FixedTensorState (recurrent/conv/PLE): only exact positions listed in
-//        `checkpoint_positions` (never arbitrary truncation).
-//  - If `resume_position == prompt_tokens.size()` (and `prompt_tokens` is
-//    non-empty), zero-replay resume is valid only when `has_next_token_logits`
-//    is true AND `prompt_tokens.size() == cache->processed_tokens` (retained
-//    logits belong strictly to `processed_tokens`). Otherwise backs up to the
-//    highest mutually agreed position strictly less than `prompt_tokens.size()`
-//    so at least the final prompt token is replayed to produce next-token
-//    logits.
-//  - If `cache->execution_identity` is non-null with a non-empty artifact ID
-//    that does not match `model`'s artifact identity, selection and family,
-//    returns full recompute.
-ResumePlan select_resume_position(const models::ResolvedModel& model,
-                                  std::span<const std::uint32_t> prompt_tokens,
-                                  const SequenceCacheHandle* cache,
-                                  ResumeWorkspace& workspace);
-
-// Thread-safe bounded pool tracking private and authorized shared sequence
-// cache entries, copy-on-write continuations and idle LRU reclamation under
-// pressure. All slot backing storage is preallocated at construction (or via
-// `reserve_storage()` during initialization). Steady-state publication,
-// storage, lookup, pinning and eviction perform zero heap allocations and never
-// fall back to heap growth on saturation.
+// Thread-safe bounded pool owning snapshot generations, O(1) direct private
+// handles, a mutable scoped compressed radix tree for authorized shared
+// prefixes, published restore summaries, and O(1) idle LRU reclamation.
+// Invariants:
+//  - All slots, token runs, restore summaries, radix tree nodes, scope
+//    partitions, checkpoint list nodes, and LRU links are preallocated at
+//    construction (or via `reserve_storage()` during initialization).
+//  - Steady-state publication, private storage, single-operation selection and
+//    pinning, direct pin, and eviction perform zero heap allocations and never
+//    fall back to heap growth on saturation.
+//  - Stale generational handle IDs never resolve to replacement snapshots.
+//  - `select_and_pin()` atomically evaluates the private handle and authorized
+//    shared index, pins the winning live generation, and returns both
+//    `ResumePlan` and its move-only `Lease` in one operation.
 class SequenceCachePool {
  public:
   struct Config {
@@ -181,6 +185,12 @@ class SequenceCachePool {
     std::size_t max_tokens_per_entry = 4096;
     std::size_t max_state_owners = 64;
     std::size_t max_checkpoints_per_owner = 8;
+    std::uint32_t kv_block_tokens = 16;
+    // Optional prepared state layout compiled once at model configuration.
+    // When unset, `bind_state_layout()` may bind it during initialization;
+    // snapshots with empty layout use `processed_tokens` as full-history
+    // watermark.
+    std::optional<runtime::PreparedStateLayout> state_layout = std::nullopt;
   };
 
   // Move-only RAII lease pinning one live slot in the pool. Prevents eviction
@@ -213,86 +223,137 @@ class SequenceCachePool {
     const SequenceCacheHandle* handle_ = nullptr;
   };
 
+  struct SelectOptions {
+    std::span<const std::uint32_t> prompt_tokens = {};
+    const SequenceExecutionIdentity* expected_identity = nullptr;
+    // Direct private session handle (0 if none).
+    std::uint64_t private_handle_id = 0;
+    // Exact known matching prefix length against `private_handle_id` from the
+    // incremental prompt formatter (skips recomparing unchanged prefix tokens).
+    // When unset, compares tokens directly.
+    std::optional<std::size_t> private_known_match = std::nullopt;
+    // Optional authorized shared scope (empty skips shared radix lookup).
+    std::string_view sharing_scope = {};
+    // When true, skips the shared radix walk even if `sharing_scope` is
+    // non-empty (used on queued retries when `scope_epoch` has not changed).
+    bool skip_shared_lookup = false;
+    // When false, retained-logits exact hits are ineligible (for backends or
+    // plans without persistent retained-logits backing) and selection backs up
+    // to the latest joint restore position strictly `< prompt_len`.
+    bool allow_retained_logits = true;
+    // Optional caller-owned bounded candidate list filled with ranked
+    // alternatives from this search (descending `resume_position`, preferring
+    // private on ties) for fallback on capacity shortage or queued retries.
+    std::span<CacheCandidate> out_candidates = {};
+    std::size_t* out_candidate_count = nullptr;
+    // Optional output receiving the scope's current mutation epoch.
+    std::uint64_t* out_scope_epoch = nullptr;
+    // Optional handle IDs to skip on this attempt (e.g., candidates whose
+    // provisional reservation failed).
+    std::span<const std::uint64_t> excluded_handle_ids = {};
+  };
+
+  struct PinnedResume {
+    ResumePlan plan;
+    Lease lease;
+  };
+
   explicit SequenceCachePool(std::size_t max_entries = 64);
   explicit SequenceCachePool(Config config);
 
   // Pre-reserves per-slot backing storage up front (called at engine init) so
-  // steady-state lookups, private updates and shared publications perform zero
-  // heap allocations within these bounds.
+  // steady-state operations perform zero heap allocations within these bounds.
   void reserve_storage(std::size_t max_tokens_per_entry,
                        std::size_t max_state_owners,
-                       std::size_t max_checkpoints_per_owner = 8);
+                       std::size_t max_checkpoints_per_owner = 8,
+                       std::uint32_t kv_block_tokens = 16);
+
+  // Binds the prepared state layout (compiled at model configuration) used to
+  // summarize joint restore positions once per published snapshot.
+  void bind_state_layout(const runtime::PreparedStateLayout& layout);
 
   // Registers an immutable shared prefix explicitly bound to `identity` for an
-  // explicitly authorized non-empty `sharing_scope`, returning the live handle
-  // ID (without pinning the slot). Evicts an unpinned idle slot if needed;
-  // returns ErrorCode::kLimitExceeded if all slots are pinned or `update`
-  // exceeds reserved bounds. Performs zero heap allocations on success.
+  // explicitly authorized non-empty `sharing_scope`, summarizes joint restore
+  // availability once against the bound `PreparedStateLayout`, inserts it into
+  // that partition's compressed radix tree, and returns the live generational
+  // handle ID (without pinning the slot). Evicts the LRU unpinned idle slot if
+  // needed; returns ErrorCode::kLimitExceeded if all slots are pinned or
+  // `update` exceeds reserved bounds. Performs zero heap allocations on
+  // success.
   Result<std::uint64_t> publish_shared_prefix(
       std::string_view sharing_scope, const SequenceExecutionIdentity& identity,
       const SequenceCacheUpdate& update);
 
   // Stores or updates a private session entry (copy-on-write: never mutates
-  // any shared entry), returning the new live handle ID, or std::nullopt when
-  // every slot is pinned or reserved bounds are exceeded (expected cache
-  // pressure; never allocates an Error string). When
-  // `replaceable_private_handle_id != 0`, prefers reusing that superseded
+  // any shared entry or inserts into any shared radix index), summarizing joint
+  // restore availability once. Returns the new live generational handle ID, or
+  // std::nullopt when every slot is pinned or reserved bounds are exceeded.
+  // When `replaceable_private_handle_id != 0`, prefers reusing that superseded
   // unpinned private slot before evicting another session's idle slot.
   std::optional<std::uint64_t> store_private(
       const SequenceExecutionIdentity& identity,
       const SequenceCacheUpdate& update,
       std::uint64_t replaceable_private_handle_id = 0);
 
-  // Atomically checks liveness of `handle_id` and pins it, returning a Lease
-  // (or an empty Lease if evicted or unknown). Performs zero heap allocations.
+  // Atomically checks liveness of `handle_id` in O(1) and pins it, returning a
+  // Lease (or an empty Lease if stale, evicted, or unknown). Performs zero heap
+  // allocations.
   Lease pin(std::uint64_t handle_id) const;
 
-  // Atomically locates and pins the best compatible live shared prefix in
-  // `sharing_scope` matching `prompt_tokens` and `expected_identity`, reusing
-  // caller's preallocated `workspace`. Returns an empty Lease if
-  // `sharing_scope` is empty or no compatible authorized entry matches.
-  // Performs zero heap allocations.
-  Lease find_shared_prefix(const models::ResolvedModel& model,
-                           std::string_view sharing_scope,
-                           std::span<const std::uint32_t> prompt_tokens,
-                           const SequenceExecutionIdentity& expected_identity,
-                           ResumeWorkspace& workspace) const;
+  // Atomically evaluates the direct private handle (using `private_known_match`
+  // when supplied) and, unless a full private hit with usable logits already
+  // wins, walks the authorized scope's mutable compressed radix tree once,
+  // ranks usable positions (preferring private on ties), pins the winning live
+  // generation, and returns both `ResumePlan` and its move-only `Lease`. A miss
+  // returns `resume_position == 0`, `full_recompute == true`, and an empty
+  // `Lease`. Performs zero heap allocations.
+  PinnedResume select_and_pin(const SelectOptions& options) const;
 
-  // Marks all currently unpinned idle entries as evicted (simulating or
-  // executing memory-pressure reclamation). Active pinned entries are
-  // untouched.
+  // Atomically pins one specific live generation by `handle_id` in O(1) and
+  // computes its `ResumePlan` from its published restore summary (used by
+  // queued retries and fallback attempts without re-walking the radix tree).
+  // Returns full recompute and an empty `Lease` if stale, evicted, or
+  // incompatible with `expected_identity`. Performs zero heap allocations.
+  PinnedResume pin_for_resume(
+      std::uint64_t handle_id, std::span<const std::uint32_t> prompt_tokens,
+      const SequenceExecutionIdentity* expected_identity = nullptr,
+      std::optional<std::size_t> known_match = std::nullopt) const;
+
+  // Returns the current mutation epoch for `(expected_identity, sharing_scope)`
+  // (0 if no live partition exists). Zero heap allocations.
+  std::uint64_t scope_epoch(
+      std::string_view sharing_scope,
+      const SequenceExecutionIdentity& expected_identity) const;
+
+  // Marks all currently unpinned idle entries as evicted and removes them from
+  // their scoped radix partitions. Active pinned entries are untouched.
   std::size_t evict_idle();
 
-  // Evicts the single least-recently-used unpinned live entry and returns its
-  // reclaimed `processed_tokens` (0 if no unpinned entries exist). Performs
-  // zero heap allocations.
+  // Evicts the single least-recently-used unpinned live entry in O(1) and
+  // returns its reclaimed `processed_tokens` (0 if no unpinned entries exist).
+  // Performs zero heap allocations.
   std::uint64_t evict_lru_idle();
 
-  // Total `processed_tokens` currently held by live unpinned entries. Performs
-  // zero heap allocations.
+  // Total `processed_tokens` currently held by live unpinned entries (O(1)).
   std::uint64_t idle_unpinned_tokens() const;
 
-  // Total `processed_tokens` currently held by live pinned entries (counting
-  // each shared or private entry once regardless of pin count). Zero heap
-  // allocations.
+  // Total `processed_tokens` currently held by live pinned entries (O(1),
+  // counting each shared or private entry once regardless of pin count).
   std::uint64_t pinned_tokens() const;
 
-  // Total `processed_tokens` currently held by all live entries (both pinned
-  // and unpinned, counting each entry once). Zero heap allocations.
+  // Total `processed_tokens` currently held by all live entries (O(1)).
   std::uint64_t live_tokens() const;
 
-  // Returns true iff a live (non-evicted) cache entry currently retains
-  // `backing_id`. Zero heap allocations.
-  bool is_backing_live(std::uint64_t backing_id) const;
-
-  // Returns the current active pin count for `handle_id` (0 if unpinned or
-  // evicted). Zero heap allocations.
+  // Returns the current active pin count for `handle_id` in O(1) (0 if
+  // unpinned, stale, or evicted). Zero heap allocations.
   std::size_t pin_count(std::uint64_t handle_id) const;
 
-  // Marks a specific handle evicted if not pinned. Returns true if evicted.
+  // Marks a specific handle evicted in O(1) if not pinned and removes it from
+  // its scoped radix partition, releasing any retained backing/block/logits
+  // references immediately. Returns true if evicted.
   bool evict_handle(std::uint64_t handle_id);
 
-  // True when `handle_id` is still live (not evicted) in this pool.
+  // True when `handle_id` is still live (not evicted) in this pool (O(1)).
   bool is_live(std::uint64_t handle_id) const;
 
   std::size_t live_count() const;
@@ -301,7 +362,10 @@ class SequenceCachePool {
   std::size_t peak_live_count() const;
   std::size_t capacity() const;
 
+  struct ResourcePoolAccess;
+
  private:
+  friend struct ResourcePoolAccess;
   std::shared_ptr<Lease::State> state_;
 };
 

@@ -48,6 +48,8 @@ class LoadPlan {
   std::uint64_t device_registry_id() const;
   const ExecutionRequirements& requirements() const;
   const std::vector<StateOwnerRange>& state_owner_ranges() const;
+  const RetainedLogitsPoolSpec& retained_logits_pool() const;
+  const PreparedStateLayout& state_layout() const;
   const PhaseSchedule& prefill_schedule() const;
   const PhaseSchedule& resumed_prefill_schedule() const;
   const PhaseSchedule* fallback_prefill_schedule() const;

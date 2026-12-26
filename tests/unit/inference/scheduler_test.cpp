@@ -240,6 +240,18 @@ StateOwnerCheckpoint make_owner_checkpoint(const models::StateSpec& st,
   return cp;
 }
 
+std::vector<std::uint32_t> make_source_blocks(std::size_t token_count) {
+  constexpr std::size_t kTokensPerBlock = 16;
+  const std::size_t count =
+      (token_count + kTokensPerBlock - 1U) / kTokensPerBlock;
+  std::vector<std::uint32_t> blocks;
+  blocks.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    blocks.push_back(static_cast<std::uint32_t>(i));
+  }
+  return blocks;
+}
+
 // Reconstructs each turn's observed prefill input token sequence starting from
 // submission index `start_idx` so callers can identify turns strictly by their
 // unique encoded input span in the current workload.
@@ -1130,6 +1142,8 @@ TEST(SchedulerContractTest,
     };
     return sc;
   };
+  opt.retained_logits = runtime::RetainedLogitsRequirement{
+      .encoding = Encoding::kF16, .alignment = 256, .max_slots = 4};
 
   ExecutionRegistry reg;
   reg.add(std::make_shared<TestOnlyExecution>(opt));
@@ -1174,13 +1188,16 @@ TEST(SchedulerContractTest,
       owners.push_back(make_owner_checkpoint(st, existing_ids.size()));
     }
   }
+  const auto existing_blocks = make_source_blocks(existing_ids.size());
   ASSERT_TRUE(pool->publish_shared_prefix(
       "blocked-lead-scope", (*engine)->execution_identity(),
       SequenceCacheUpdate{.cached_tokens = existing_ids,
                           .processed_tokens = existing_ids.size(),
                           .has_next_token_logits = true,
+                          .retained_logits_slot = 0U,
                           .state_owners = owners,
-                          .storage_generation = 1}));
+                          .storage_generation = 1,
+                          .retained_block_ids = existing_blocks}));
 
   std::atomic<bool> held_first_decode{false};
   exec->set_hold_predicate([&](const ObservedSubmission& s) {
@@ -1712,7 +1729,10 @@ TEST(SchedulerContractTest,
     // prefill -> projection, reused across turns, while exact-hit with retained
     // logits still skips prefill without requiring a handoff lease.
     ExecutionRegistry reg;
-    reg.add(std::make_shared<TestOnlyExecution>(TestOnlyExecution::Options{}));
+    TestOnlyExecution::Options dm_opt;
+    dm_opt.retained_logits = runtime::RetainedLogitsRequirement{
+        .encoding = Encoding::kF16, .alignment = 256, .max_slots = 4};
+    reg.add(std::make_shared<TestOnlyExecution>(dm_opt));
     WorkloadSettings ws;
     ws.worker_limit = 2;
     ws.cache_budget_bytes = 64 * kMiB;
@@ -1785,13 +1805,16 @@ TEST(SchedulerContractTest,
         exact_owners.push_back(make_owner_checkpoint(st, exact_ids.size()));
       }
     }
+    const auto exact_blocks = make_source_blocks(exact_ids.size());
     ASSERT_TRUE(pool->publish_shared_prefix(
         "dm-exact", (*engine)->execution_identity(),
         SequenceCacheUpdate{.cached_tokens = exact_ids,
                             .processed_tokens = exact_ids.size(),
                             .has_next_token_logits = true,
+                            .retained_logits_slot = 0U,
                             .state_owners = exact_owners,
-                            .storage_generation = 1}));
+                            .storage_generation = 1,
+                            .retained_block_ids = exact_blocks}));
     const PromptMessage pm_exact = make_user_msg(exact_txt);
     const std::size_t mark_exact = exec->observed_submissions().size();
     auto req_exact =
@@ -1853,6 +1876,8 @@ TEST(SchedulerContractTest,
     TestOnlyExecution::Options ane_opt;
     ane_opt.ane_capability =
         make_ane_fresh_capability(/*supports_overlap=*/true);
+    ane_opt.retained_logits = runtime::RetainedLogitsRequirement{
+        .encoding = Encoding::kF16, .alignment = 256, .max_slots = 4};
     ane_opt.scratch_schedule_builder =
         [](const models::ResolvedModel&, const runtime::ShapeEnvelope&,
            ExecutionTarget target) -> Result<ScratchScheduleSpec> {
@@ -1958,13 +1983,16 @@ TEST(SchedulerContractTest,
         ind_owners.push_back(make_owner_checkpoint(st, ind_ids.size()));
       }
     }
+    const auto ind_blocks = make_source_blocks(ind_ids.size());
     ASSERT_TRUE(pool->publish_shared_prefix(
         "ane-indep-metal", (*engine)->execution_identity(),
         SequenceCacheUpdate{.cached_tokens = ind_ids,
                             .processed_tokens = ind_ids.size(),
                             .has_next_token_logits = true,
+                            .retained_logits_slot = 0U,
                             .state_owners = ind_owners,
-                            .storage_generation = 1}));
+                            .storage_generation = 1,
+                            .retained_block_ids = ind_blocks}));
 
     GenerationOptions gopts;
     gopts.max_output_tokens = 4;
@@ -2097,6 +2125,8 @@ TEST(SchedulerContractTest,
                                : "ane_overlap_exclusive");
     TestOnlyExecution::Options opt;
     opt.ane_capability = make_ane_fresh_capability(allow_overlap);
+    opt.retained_logits = runtime::RetainedLogitsRequirement{
+        .encoding = Encoding::kF16, .alignment = 256, .max_slots = 4};
 
     ExecutionRegistry reg;
     reg.add(std::make_shared<TestOnlyExecution>(opt));
@@ -2191,13 +2221,16 @@ TEST(SchedulerContractTest,
           owners.push_back(make_owner_checkpoint(st, cached_ids.size()));
         }
       }
+      const auto cached_blocks = make_source_blocks(cached_ids.size());
       ASSERT_TRUE(pool->publish_shared_prefix(
           "reverse-overlap-scope", (*engine)->execution_identity(),
           SequenceCacheUpdate{.cached_tokens = cached_ids,
                               .processed_tokens = cached_ids.size(),
                               .has_next_token_logits = true,
+                              .retained_logits_slot = 0U,
                               .state_owners = owners,
-                              .storage_generation = 11}));
+                              .storage_generation = 11,
+                              .retained_block_ids = cached_blocks}));
 
       exec->set_hold_predicate([](const ObservedSubmission& s) {
         return s.target == ExecutionTarget::kAne &&
@@ -2698,6 +2731,7 @@ TEST(
         base_owners.push_back(make_owner_checkpoint(st, shared_len));
       }
     }
+    const auto base_blocks = make_source_blocks(shared_len);
     ASSERT_TRUE(pool->publish_shared_prefix(
         "cow-scope", (*engine)->execution_identity(),
         SequenceCacheUpdate{
@@ -2706,7 +2740,8 @@ TEST(
             .has_next_token_logits = false,
             .state_owners = base_owners,
             .storage_generation = 42,
-            .backing_id = 999}));
+            .backing_id = 999,
+            .retained_block_ids = base_blocks}));
 
     // Hold kDecode so both continuations are admitted and observed
     // concurrently.
@@ -2976,16 +3011,35 @@ TEST(
 
     auto q4_exec = std::make_shared<ScriptedBatchExecutor>(
         ScriptedBatchExecutor::Config{.default_tokens = {65, 258}});
-    q4_exec->set_owner_outcome_hook(
-        [](const ObservedSubmission&, std::size_t, std::uint64_t confirmed_pos,
-           std::span<BatchStateOwnerOutcome> owners) {
-          for (auto& o : owners) {
-            if (o.checkpoint_count > 0 && confirmed_pos >= 8U) {
+    const auto q4_layout = runtime::compile_prepared_state_layout(*q4_res);
+    q4_exec->set_owner_delta_hook(
+        [&q4_layout](const ObservedSubmission&, std::size_t,
+                     std::uint64_t confirmed_pos,
+                     std::span<BatchStateOwnerDelta> deltas) -> std::size_t {
+          std::size_t n = 0;
+          for (const auto& owner : q4_layout.owners) {
+            if (owner.restore_rule !=
+                runtime::StateRestoreRule::kSparseCheckpoint) {
+              continue;
+            }
+            if (n >= deltas.size()) {
+              break;
+            }
+            auto& d = deltas[n++];
+            d.owner_index = owner.owner_index;
+            d.state_id = owner.primary_state_id;
+            d.processed_position = confirmed_pos;
+            d.has_explicit_position = false;
+            d.has_explicit_earliest = false;
+            d.has_checkpoints = true;
+            d.checkpoint_count = 0;
+            if (confirmed_pos >= 8U && !d.checkpoint_positions.empty()) {
               // Report explicit saved checkpoint ONLY at position 8!
-              o.checkpoint_positions[0] = 8U;
-              o.checkpoint_count = 1U;
+              d.checkpoint_positions[0] = 8U;
+              d.checkpoint_count = 1U;
             }
           }
+          return n;
         });
     EngineConfig q4_cfg;
     q4_cfg.model = *q4_res;
@@ -3021,7 +3075,10 @@ TEST(
   // and cancelled/failed continuations keep the committed history recoverable!
   {
     ExecutionRegistry reg;
-    reg.add(std::make_shared<TestOnlyExecution>(TestOnlyExecution::Options{}));
+    TestOnlyExecution::Options dm_opt;
+    dm_opt.retained_logits = runtime::RetainedLogitsRequirement{
+        .encoding = Encoding::kF16, .alignment = 256, .max_slots = 4};
+    reg.add(std::make_shared<TestOnlyExecution>(dm_opt));
     WorkloadSettings ws;
     ws.cache_budget_bytes = 64 * kMiB;
     ws.worker_limit = 1;
@@ -3178,6 +3235,8 @@ TEST(SchedulerContractTest,
 
   TestOnlyExecution::Options opt;
   opt.ane_capability = make_ane_fresh_capability(/*supports_overlap=*/true);
+  opt.retained_logits = runtime::RetainedLogitsRequirement{
+      .encoding = Encoding::kF16, .alignment = 256, .max_slots = 4};
 
   ExecutionRegistry reg;
   reg.add(std::make_shared<TestOnlyExecution>(opt));
@@ -3290,13 +3349,16 @@ TEST(SchedulerContractTest,
       full_owners.push_back(make_owner_checkpoint(st, prompt_len));
     }
   }
+  const auto exact_prefix_blocks = make_source_blocks(prompt_len);
   ASSERT_TRUE(pool->publish_shared_prefix(
       "exact-with-logits", (*engine)->execution_identity(),
       SequenceCacheUpdate{.cached_tokens = prompt_ids,
                           .processed_tokens = prompt_len,
                           .has_next_token_logits = true,
+                          .retained_logits_slot = 0U,
                           .state_owners = full_owners,
-                          .storage_generation = 1}));
+                          .storage_generation = 1,
+                          .retained_block_ids = exact_prefix_blocks}));
 
   const std::size_t obs_mark_1 = exec->observed_submissions().size();
   auto exact_logits_req = (*engine)->generate(std::span(&fresh_msg, 1), {},
@@ -3331,7 +3393,8 @@ TEST(SchedulerContractTest,
                           .processed_tokens = prompt_len,
                           .has_next_token_logits = false,
                           .state_owners = full_owners,
-                          .storage_generation = 2}));
+                          .storage_generation = 2,
+                          .retained_block_ids = exact_prefix_blocks}));
 
   const std::size_t obs_mark_2 = exec->observed_submissions().size();
   auto exact_nologits_req = (*engine)->generate(std::span(&fresh_msg, 1), {},
@@ -3575,6 +3638,1592 @@ TEST(SchedulerContractTest,
 
   engine->reset();
   EXPECT_EQ(exec->current_in_flight(), 0U);
+}
+
+// Contract: forked continuations bind read-only shared full prefix blocks
+// disjoint from private writable blocks and emit a single copy-on-write
+// descriptor for a non-block-aligned partial tail; exact hits with retained
+// logits skip prefill directly to projection with an independent retained
+// logits slot; queued waiters refresh when their scope epoch changes; and a
+// cancelled forked turn protects its pinned base and blocks through delayed
+// completion while surviving turns finish and freed capacity becomes usable.
+TEST(SchedulerContractTest,
+     ForkCopyOnWritePartialTailRetainedLogitsQueuedRefreshAndDelayedCancel) {
+  SchedulerTestFixture f(256);
+
+  auto pool = std::make_shared<SequenceCachePool>(16);
+  auto exec =
+      std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+          .capabilities = {.max_in_flight_submissions = 4,
+                           .supports_mixed_prefill_decode_batch = false},
+          .default_tokens = {65, 258},
+          .report_next_token_logits_on_decode = true});
+  ScriptedBatchExecutor::ReleaseGuard guard(*exec);
+  ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+
+  EngineConfig cfg;
+  cfg.model = f.model;
+  cfg.tokenizer = f.tokenizer;
+  cfg.worker_limit = 2;
+  cfg.max_context_tokens = 256;
+  cfg.max_batch_tokens = 64;
+  cfg.cache_pool = pool;
+  cfg.batch_executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  // Encode a 20-token system prefix (1 full 16-token block + 4-token partial
+  // tail) and publish it as an immutable shared prefix with retained blocks
+  // [10, 11] and retained logits slot 7.
+  tokenizer::EncodingScratch scratch;
+  const std::string sys_text = "shared-prefix-content-for-cow-tail";
+  PromptMessage sys_msg{};
+  sys_msg.role = MessageRole::kSystem;
+  sys_msg.content = sys_text;
+  const std::array<PromptMessage, 1> sys_msgs = {sys_msg};
+  tokenizer::PromptOptions no_gen_opts;
+  no_gen_opts.add_generation_prompt = false;
+  std::vector<std::uint32_t> sys_buf(256);
+  auto sys_enc =
+      f.tokenizer->encode_prompt(sys_msgs, no_gen_opts, scratch, sys_buf);
+  ASSERT_TRUE(sys_enc);
+  ASSERT_GT(sys_enc->token_ids.size(), 20U);
+
+  const auto prefix20 = sys_enc->token_ids.first(20);
+  const std::array<std::uint32_t, 2> retained_blocks = {10U, 11U};
+  const std::array<StateOwnerCheckpoint, 2> owners = {
+      StateOwnerCheckpoint{.state_id = 0, .processed_position = 20},
+      StateOwnerCheckpoint{.state_id = 1, .processed_position = 20}};
+  auto pub20 = pool->publish_shared_prefix(
+      "cow-scope", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = prefix20,
+                          .processed_tokens = 20,
+                          .has_next_token_logits = false,
+                          .state_owners = owners,
+                          .storage_generation = 10,
+                          .backing_id = 500,
+                          .retained_block_ids = retained_blocks});
+  ASSERT_TRUE(pub20) << pub20.error().detail;
+
+  // 1. Forked turn at non-block-aligned resume_position = 20: verify disjoint
+  //    read/write blocks, single kKvPartialBlock copy (src=11 -> dst=write[0],
+  //    4 tokens), and cleared pending_copies on subsequent decode step.
+  SessionOptions s_opts;
+  s_opts.initial_messages = sys_msgs;
+  s_opts.shared_prefix_scope = "cow-scope";
+  auto s_fork = (*engine)->open_session(s_opts);
+  ASSERT_TRUE(s_fork);
+  GenerationOptions gopts;
+  gopts.max_output_tokens = 4;
+
+  {
+    auto r = (*s_fork)->submit(make_user_msg("fork-tail-test"), gopts);
+    ASSERT_TRUE(r) << r.error().detail;
+    const auto& res = r->wait();
+    ASSERT_TRUE(res.turn_committed);
+    EXPECT_TRUE(res.resume_plan.shared_prefix_hit);
+    EXPECT_EQ(res.resume_plan.resume_position, 20U);
+  }
+
+  bool saw_cow_prefill = false;
+  bool saw_clean_decode = false;
+  for (const auto& sub : exec->observed_submissions()) {
+    for (const auto& row : sub.rows) {
+      if (row.phase == BatchRowPhase::kPrefillChunk &&
+          row.base_cache_handle_id == *pub20) {
+        saw_cow_prefill = true;
+        ASSERT_EQ(row.read_prefix_blocks.size(), 1U);
+        EXPECT_EQ(row.read_prefix_blocks[0], 10U);
+        ASSERT_FALSE(row.write_blocks.empty());
+        for (const std::uint32_t wb : row.write_blocks) {
+          EXPECT_NE(wb, 10U);
+          EXPECT_NE(wb, 11U);
+        }
+        ASSERT_EQ(row.pending_copies.size(), 1U);
+        EXPECT_EQ(row.pending_copies[0].kind,
+                  BatchStateCopy::Kind::kPartialKvBlock);
+        EXPECT_EQ(row.pending_copies[0].src_block_or_slot, 11U);
+        EXPECT_EQ(row.pending_copies[0].dst_block_or_slot, row.write_blocks[0]);
+        EXPECT_EQ(row.pending_copies[0].valid_rows, 4U);
+      } else if (row.phase == BatchRowPhase::kDecodeStep &&
+                 row.base_cache_handle_id == *pub20) {
+        saw_clean_decode = true;
+        EXPECT_TRUE(row.pending_copies.empty());
+      }
+    }
+  }
+  EXPECT_TRUE(saw_cow_prefill);
+  EXPECT_TRUE(saw_clean_decode);
+
+  // 2. Exact hit with retained logits skips prefill directly to
+  //    kProjectAndSample with base_retained_logits_slot and distinct private
+  //    retained logits slot.
+  const std::array<PromptMessage, 1> exact_msgs = {make_user_msg("exact-hit")};
+  std::vector<std::uint32_t> exact_buf(256);
+  auto exact_enc = f.tokenizer->encode_prompt(
+      exact_msgs, tokenizer::PromptOptions{}, scratch, exact_buf);
+  ASSERT_TRUE(exact_enc);
+  const std::size_t exact_len = exact_enc->token_ids.size();
+  const std::array<StateOwnerCheckpoint, 2> exact_owners = {
+      StateOwnerCheckpoint{.state_id = 0, .processed_position = exact_len},
+      StateOwnerCheckpoint{.state_id = 1, .processed_position = exact_len}};
+  auto pub_exact = pool->publish_shared_prefix(
+      "logits-scope", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = exact_enc->token_ids,
+                          .processed_tokens = exact_len,
+                          .has_next_token_logits = true,
+                          .retained_logits_slot = 42U,
+                          .state_owners = exact_owners,
+                          .storage_generation = 20,
+                          .backing_id = 600});
+  ASSERT_TRUE(pub_exact) << pub_exact.error().detail;
+
+  const std::size_t obs_before_exact = exec->observed_submissions().size();
+  {
+    auto r = (*engine)->generate(exact_msgs, tokenizer::PromptOptions{}, gopts,
+                                 "logits-scope");
+    ASSERT_TRUE(r) << r.error().detail;
+    const auto& res = r->wait();
+    EXPECT_EQ(res.finish_reason, FinishReason::kEosToken);
+    EXPECT_TRUE(res.resume_plan.uses_retained_logits);
+    EXPECT_EQ(res.resume_plan.resume_position, exact_len);
+    EXPECT_EQ(res.resume_plan.replay_tokens, 0U);
+    EXPECT_EQ(res.resume_plan.retained_logits_slot,
+              std::optional<std::uint32_t>(42U));
+  }
+  bool saw_direct_proj = false;
+  bool saw_unexpected_prefill = false;
+  const auto obs_after_exact = exec->observed_submissions();
+  for (std::size_t i = obs_before_exact; i < obs_after_exact.size(); ++i) {
+    for (const auto& row : obs_after_exact[i].rows) {
+      if (row.phase == BatchRowPhase::kPrefillChunk) {
+        saw_unexpected_prefill = true;
+      } else if (row.phase == BatchRowPhase::kProjectAndSample) {
+        saw_direct_proj = true;
+        EXPECT_TRUE(row.uses_retained_logits);
+        EXPECT_EQ(row.base_retained_logits_slot,
+                  std::optional<std::uint32_t>(42U));
+        EXPECT_EQ(row.valid_tokens, 0U);
+        if (row.private_retained_logits_slot.has_value()) {
+          EXPECT_NE(*row.private_retained_logits_slot, 42U);
+        }
+      }
+    }
+  }
+  EXPECT_TRUE(saw_direct_proj);
+  EXPECT_FALSE(saw_unexpected_prefill);
+
+  // 3. Fork + delayed cancel while a concurrent surviving turn runs, plus a
+  //    queued third turn whose scope mutates while queued (refreshing on
+  //    scope_epoch change).
+  //    - Worker 0 runs `r_cancel` (held in kPrefillChunk, pinning `*pub20`).
+  //    - Worker 1 runs `r_surv` on `logits-scope` (skips prefill so it runs
+  //      kProjectAndSample concurrently with `r_cancel` held in prefill, then
+  //      holds on its kDecodeStep so both workers are deterministically busy).
+  //    - `r_queued` enqueues while both workers are busy, then `pub_late` is
+  //      published into `"late-scope"` (bumping `scope_epoch`).
+  //    - Releasing `r_surv`'s decode lets `r_surv` finish while `r_cancel` is
+  //      still held, and admits `r_queued` which refreshes and hits `pub_late`.
+  std::optional<std::uint64_t> surv_decode_sub_id;
+  std::mutex hold_id_mu;
+  exec->set_hold_predicate([&](const ObservedSubmission& s) {
+    for (const auto& r : s.rows) {
+      if (r.base_cache_handle_id == *pub20 &&
+          r.phase == BatchRowPhase::kPrefillChunk) {
+        return true;
+      }
+      if (r.base_cache_handle_id == *pub_exact &&
+          r.phase == BatchRowPhase::kDecodeStep) {
+        const std::scoped_lock lk(hold_id_mu);
+        surv_decode_sub_id = s.submission_id;
+        return true;
+      }
+    }
+    return false;
+  });
+
+  const std::array<PromptMessage, 2> forked_msgs = {
+      sys_msg, make_user_msg("cancel-while-held")};
+  auto r_cancel = (*engine)->generate(forked_msgs, tokenizer::PromptOptions{},
+                                      gopts, "cow-scope");
+  ASSERT_TRUE(r_cancel);
+  ASSERT_TRUE(exec->wait_for_held_count(1));
+  // Shared prefix must be pinned while held in flight.
+  EXPECT_GE(pool->pin_count(*pub20), 1U);
+
+  // Concurrent surviving turn runs on worker 1 while r_cancel is held in
+  // prefill, executing kProjectAndSample concurrently and then holding on its
+  // decode step so both workers are deterministically occupied.
+  auto r_surv = (*engine)->generate(exact_msgs, tokenizer::PromptOptions{},
+                                    gopts, "logits-scope");
+  ASSERT_TRUE(r_surv);
+  ASSERT_TRUE(exec->wait_for_held_count(2));
+
+  // Queue a 3rd turn on an initially empty scope while both workers are busy,
+  // then publish a matching prefix into that scope while it waits (bumping
+  // scope_epoch).
+  const std::array<PromptMessage, 1> q_msgs = {make_user_msg("queued-refresh")};
+  std::vector<std::uint32_t> q_buf(256);
+  auto q_enc = f.tokenizer->encode_prompt(q_msgs, tokenizer::PromptOptions{},
+                                          scratch, q_buf);
+  ASSERT_TRUE(q_enc);
+  auto r_queued = (*engine)->generate(q_msgs, tokenizer::PromptOptions{}, gopts,
+                                      "late-scope");
+  ASSERT_TRUE(r_queued);
+
+  const std::size_t q_len = q_enc->token_ids.size();
+  const std::array<StateOwnerCheckpoint, 2> q_owners = {
+      StateOwnerCheckpoint{.state_id = 0, .processed_position = q_len},
+      StateOwnerCheckpoint{.state_id = 1, .processed_position = q_len}};
+  auto pub_late = pool->publish_shared_prefix(
+      "late-scope", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = q_enc->token_ids,
+                          .processed_tokens = q_len,
+                          .has_next_token_logits = true,
+                          .retained_logits_slot = 55U,
+                          .state_owners = q_owners,
+                          .storage_generation = 30,
+                          .backing_id = 700});
+  ASSERT_TRUE(pub_late);
+
+  // Release ONLY r_surv's decode submission; r_surv completes and r_queued
+  // refreshes & completes on worker 1 while r_cancel is still held!
+  std::uint64_t surv_sub = 0;
+  {
+    const std::scoped_lock lk(hold_id_mu);
+    ASSERT_TRUE(surv_decode_sub_id.has_value());
+    surv_sub = *surv_decode_sub_id;
+  }
+  ASSERT_TRUE(exec->release_submission(surv_sub));
+  const auto& surv_res = r_surv->wait();
+  EXPECT_EQ(surv_res.finish_reason, FinishReason::kEosToken);
+
+  // Queued turn observes the newly published shared prefix after scope refresh
+  // (using retained logits so it executes concurrently while r_cancel holds
+  // prefill scratch).
+  const auto& q_res = r_queued->wait();
+  EXPECT_EQ(q_res.finish_reason, FinishReason::kEosToken);
+  EXPECT_TRUE(q_res.resume_plan.shared_prefix_hit);
+  EXPECT_EQ(q_res.resume_plan.source_handle_id, *pub_late);
+  EXPECT_TRUE(q_res.resume_plan.uses_retained_logits);
+  EXPECT_EQ(q_res.resume_plan.replay_tokens, 0U);
+
+  // Cancel held forked turn; pin must stay live until delayed completion fires.
+  r_cancel->cancel();
+  EXPECT_GE(pool->pin_count(*pub20), 1U);
+  exec->release_all_holds();
+
+  const auto& cancel_res = r_cancel->wait();
+  EXPECT_EQ(cancel_res.finish_reason, FinishReason::kCancelled);
+  EXPECT_EQ(pool->pin_count(*pub20), 0U);
+
+  // Freed capacity becomes usable for a subsequent turn.
+  auto r_after = (*engine)->generate(forked_msgs, tokenizer::PromptOptions{},
+                                     gopts, "cow-scope");
+  ASSERT_TRUE(r_after);
+  const auto& after_res = r_after->wait();
+  EXPECT_EQ(after_res.finish_reason, FinishReason::kEosToken);
+  EXPECT_TRUE(after_res.resume_plan.shared_prefix_hit);
+  EXPECT_EQ(after_res.resume_plan.resume_position, 20U);
+}
+
+// ---------------------------------------------------------------------------
+// 15. Table-driven shared KV block & retained-logits protection across
+// collisions, duplicate refs, concurrent forks, active-writer publication
+// rejection, atomic block-table completeness, and optional logits exhaustion.
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     SharedBlockAndRetainedLogitsProtectionAcrossCollisionsForksAndExhaustion) {
+  SchedulerTestFixture f(256);
+
+  struct CollisionCase {
+    const char* name;
+    std::array<std::uint32_t, 2> shared_blocks;
+    std::uint32_t shared_logits_slot;
+  };
+  constexpr std::array<CollisionCase, 4> kCases = {{
+      {.name = "original_ids",
+       .shared_blocks = {10U, 11U},
+       .shared_logits_slot = 42U},
+      {.name = "tail_collides_block_1_logits_slot_0",
+       .shared_blocks = {10U, 1U},
+       .shared_logits_slot = 0U},
+      {.name = "tail_collides_block_0_logits_slot_1",
+       .shared_blocks = {2U, 0U},
+       .shared_logits_slot = 1U},
+      {.name = "duplicate_block_refs_logits_slot_2",
+       .shared_blocks = {5U, 5U},
+       .shared_logits_slot = 2U},
+  }};
+
+  PromptMessage sys_msg;
+  sys_msg.role = MessageRole::kSystem;
+  sys_msg.content =
+      "shared-system-prefix-for-collision-and-concurrent-fork-validation-abc";
+  tokenizer::EncodingScratch scratch;
+  std::vector<std::uint32_t> sys_buf(256);
+  const std::array<PromptMessage, 1> sys_only = {sys_msg};
+  auto sys_enc = f.tokenizer->encode_prompt(
+      sys_only, tokenizer::PromptOptions{}, scratch, sys_buf);
+  ASSERT_TRUE(sys_enc);
+  ASSERT_GT(sys_enc->token_ids.size(), 20U);
+  const auto prefix20 = sys_enc->token_ids.first(20);
+
+  const std::array<PromptMessage, 1> exact_msgs = {
+      make_user_msg("exact-logits-collision-probe")};
+  std::vector<std::uint32_t> exact_buf(256);
+  auto exact_enc = f.tokenizer->encode_prompt(
+      exact_msgs, tokenizer::PromptOptions{}, scratch, exact_buf);
+  ASSERT_TRUE(exact_enc);
+  const std::size_t exact_len = exact_enc->token_ids.size();
+
+  for (const CollisionCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    auto exec =
+        std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+            .capabilities = {.max_in_flight_submissions = 4},
+            .default_tokens = {65, 66, 258}});
+    ScriptedBatchExecutor::ReleaseGuard rg(*exec);
+    auto pool = std::make_shared<SequenceCachePool>(16);
+
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.worker_limit = 2;
+    cfg.max_context_tokens = 256;
+    cfg.max_in_flight_requests = 4;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    std::vector<StateOwnerCheckpoint> owners20;
+    std::vector<StateOwnerCheckpoint> owners_exact;
+    for (const auto& st : f.model.state) {
+      if (!st.alias_of_state.has_value()) {
+        owners20.push_back(make_owner_checkpoint(st, 20));
+        owners_exact.push_back(make_owner_checkpoint(st, exact_len));
+      }
+    }
+
+    auto pub20 = pool->publish_shared_prefix(
+        "fork-scope", (*engine)->execution_identity(),
+        SequenceCacheUpdate{.cached_tokens = prefix20,
+                            .processed_tokens = 20,
+                            .has_next_token_logits = false,
+                            .state_owners = owners20,
+                            .storage_generation = 10,
+                            .backing_id = 500,
+                            .retained_block_ids = tc.shared_blocks});
+    ASSERT_TRUE(pub20) << pub20.error().detail;
+
+    auto pub_exact = pool->publish_shared_prefix(
+        "logits-scope", (*engine)->execution_identity(),
+        SequenceCacheUpdate{.cached_tokens = exact_enc->token_ids,
+                            .processed_tokens = exact_len,
+                            .has_next_token_logits = true,
+                            .retained_logits_slot = tc.shared_logits_slot,
+                            .state_owners = owners_exact,
+                            .storage_generation = 20,
+                            .backing_id = 600});
+    ASSERT_TRUE(pub_exact) << pub_exact.error().detail;
+
+    // Two concurrent forks from the SAME partial tail (20 = 16 + 4 rows):
+    // hold fork A in kDecode first (retaining its pin and full write block
+    // table), then submit fork B and hold its kPrefillChunk simultaneously so
+    // both forks are live in flight at once without prefill scratch contention.
+    exec->set_hold_predicate([](const ObservedSubmission& s) {
+      return s.phase == ExecutionPhase::kDecode;
+    });
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 8;
+    const std::array<PromptMessage, 2> fork_a = {
+        sys_msg, make_user_msg("branch-alpha-longer-suffix")};
+    const std::array<PromptMessage, 2> fork_b = {
+        sys_msg, make_user_msg("branch-beta-longer-suffix")};
+
+    auto ra = (*engine)->generate(fork_a, tokenizer::PromptOptions{}, gopts,
+                                  "fork-scope");
+    ASSERT_TRUE(ra);
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+
+    exec->set_hold_predicate([](const ObservedSubmission& s) {
+      return s.phase == ExecutionPhase::kPrefill;
+    });
+    auto rb = (*engine)->generate(fork_b, tokenizer::PromptOptions{}, gopts,
+                                  "fork-scope");
+    ASSERT_TRUE(rb);
+    ASSERT_TRUE(exec->wait_for_held_count(2));
+
+    const auto held_obs = exec->observed_submissions();
+    std::vector<ObservedBatchRow> fork_rows;
+    for (const auto& s : held_obs) {
+      for (const auto& r : s.rows) {
+        if (r.phase == BatchRowPhase::kPrefillChunk &&
+            r.base_cache_handle_id == *pub20) {
+          fork_rows.push_back(r);
+        }
+      }
+    }
+    ASSERT_EQ(fork_rows.size(), 2U);
+    std::set<std::uint32_t> all_writes;
+    for (const auto& row : fork_rows) {
+      ASSERT_EQ(row.read_prefix_blocks.size(), 1U);
+      EXPECT_EQ(row.read_prefix_blocks[0], tc.shared_blocks[0]);
+      // Complete block table (never short).
+      const std::size_t expected_blocks =
+          (row.start_position + row.valid_tokens + gopts.max_output_tokens +
+           row.kv_block_tokens - 1U) /
+          row.kv_block_tokens;
+      EXPECT_GE(row.read_prefix_blocks.size() + row.write_blocks.size(),
+                expected_blocks);
+      ASSERT_FALSE(row.write_blocks.empty());
+      for (const std::uint32_t wb : row.write_blocks) {
+        EXPECT_NE(wb, tc.shared_blocks[0]);
+        EXPECT_NE(wb, tc.shared_blocks[1]);
+        EXPECT_TRUE(all_writes.insert(wb).second)
+            << "concurrent forks aliased writable block " << wb;
+      }
+      ASSERT_EQ(row.pending_copies.size(), 1U);
+      EXPECT_EQ(row.pending_copies[0].kind,
+                BatchStateCopy::Kind::kPartialKvBlock);
+      EXPECT_EQ(row.pending_copies[0].src_block_or_slot, tc.shared_blocks[1]);
+      EXPECT_EQ(row.pending_copies[0].dst_block_or_slot, row.write_blocks[0]);
+      EXPECT_EQ(row.pending_copies[0].valid_rows, 4U);
+    }
+
+    // External shared publication colliding with an active writer's block
+    // MUST be rejected with kBusy rather than aliasing live writes.
+    const std::array<std::uint32_t, 1> busy_blk = {*all_writes.begin()};
+    auto busy_pub = pool->publish_shared_prefix(
+        "collide-scope", (*engine)->execution_identity(),
+        SequenceCacheUpdate{.cached_tokens = prefix20.first(16),
+                            .processed_tokens = 16,
+                            .has_next_token_logits = false,
+                            .state_owners = owners20,
+                            .storage_generation = 99,
+                            .backing_id = 999,
+                            .retained_block_ids = busy_blk});
+    ASSERT_FALSE(busy_pub.has_value());
+    EXPECT_EQ(busy_pub.error().code, ErrorCode::kBusy);
+
+    // Delayed cancel of fork_a keeps shared blocks pinned until release.
+    ra->cancel();
+    EXPECT_GE(pool->pin_count(*pub20), 2U);
+    exec->release_all_holds();
+    EXPECT_EQ(ra->wait().finish_reason, FinishReason::kCancelled);
+    EXPECT_EQ(rb->wait().finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(pool->pin_count(*pub20), 0U);
+
+    // Exact hit with retained logits: private destination must NEVER alias the
+    // live shared retained-logits slot (including slots 0, 1, 2, 42).
+    exec->set_hold_predicate(nullptr);
+    const std::size_t mark = exec->observed_submissions().size();
+    auto r_logits = (*engine)->generate(exact_msgs, tokenizer::PromptOptions{},
+                                        gopts, "logits-scope");
+    ASSERT_TRUE(r_logits);
+    const auto& lres = r_logits->wait();
+    EXPECT_EQ(lres.finish_reason, FinishReason::kEosToken);
+    EXPECT_TRUE(lres.resume_plan.uses_retained_logits);
+    EXPECT_EQ(lres.resume_plan.replay_tokens, 0U);
+    EXPECT_EQ(lres.resume_plan.retained_logits_slot,
+              std::optional<std::uint32_t>(tc.shared_logits_slot));
+
+    bool saw_proj = false;
+    const auto obs = exec->observed_submissions();
+    for (std::size_t i = mark; i < obs.size(); ++i) {
+      for (const auto& row : obs[i].rows) {
+        if (row.phase == BatchRowPhase::kProjectAndSample) {
+          saw_proj = true;
+          EXPECT_TRUE(row.uses_retained_logits);
+          EXPECT_EQ(row.base_retained_logits_slot,
+                    std::optional<std::uint32_t>(tc.shared_logits_slot));
+          if (row.private_retained_logits_slot.has_value()) {
+            EXPECT_NE(*row.private_retained_logits_slot, tc.shared_logits_slot);
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(saw_proj);
+
+    // Evict shared prefix and verify storage recycles cleanly under pressure.
+    EXPECT_TRUE(pool->evict_handle(*pub20));
+    auto r_after = (*engine)->generate(fork_a, tokenizer::PromptOptions{},
+                                       gopts, "fork-scope");
+    ASSERT_TRUE(r_after);
+    EXPECT_EQ(r_after->wait().finish_reason, FinishReason::kEosToken);
+  }
+
+  // Optional retained-logits exhaustion with a planned 1-slot pool: turn
+  // completes without overwriting the live prediction, preserves the shared
+  // snapshot for the next turn, and recycles slot 0 after eviction.
+  {
+    TestOnlyExecution::Options opt;
+    opt.retained_logits = runtime::RetainedLogitsRequirement{
+        .encoding = Encoding::kF16, .alignment = 256, .max_slots = 1};
+    ExecutionRegistry reg;
+    reg.add(std::make_shared<TestOnlyExecution>(opt));
+    WorkloadSettings ws;
+    ws.cache_budget_bytes = 64 * kMiB;
+    ws.worker_limit = 2;
+    ws.max_context_tokens = 256;
+    ws.max_batch_tokens = 64;
+    ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+    auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                    f.tokenizer->resources());
+    ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+    if (!assessed.plan.has_value()) {
+      GTEST_FAIL() << "expected assessed LoadPlan";
+    }
+    ASSERT_EQ(assessed.plan->retained_logits_pool().slot_count, 1U);
+
+    auto exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {79, 75, 258}});
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = *assessed.plan;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    std::vector<StateOwnerCheckpoint> exact_owners;
+    for (const auto& st : f.model.state) {
+      if (!st.alias_of_state.has_value()) {
+        exact_owners.push_back(make_owner_checkpoint(st, exact_len));
+      }
+    }
+    const auto one_slot_blocks = make_source_blocks(exact_len);
+    auto pub0 = pool->publish_shared_prefix(
+        "one-slot-scope", (*engine)->execution_identity(),
+        SequenceCacheUpdate{.cached_tokens = exact_enc->token_ids,
+                            .processed_tokens = exact_len,
+                            .has_next_token_logits = true,
+                            .retained_logits_slot = 0U,
+                            .state_owners = exact_owners,
+                            .storage_generation = 1,
+                            .retained_block_ids = one_slot_blocks});
+    ASSERT_TRUE(pub0);
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+    auto r1 = (*engine)->generate(exact_msgs, tokenizer::PromptOptions{}, gopts,
+                                  "one-slot-scope");
+    ASSERT_TRUE(r1);
+    const auto& res1 = r1->wait();
+    EXPECT_EQ(res1.finish_reason, FinishReason::kEosToken);
+    EXPECT_TRUE(res1.resume_plan.uses_retained_logits);
+    EXPECT_EQ(res1.resume_plan.replay_tokens, 0U);
+
+    // Every dispatched row of Turn 1 must have left
+    // private_retained_logits_slot unset (optional exhaustion) while binding
+    // physical base slot 0.
+    bool saw_base_binding = false;
+    for (const auto& s : exec->observed_submissions()) {
+      for (const auto& row : s.rows) {
+        EXPECT_FALSE(row.private_retained_logits_slot.has_value());
+        EXPECT_FALSE(row.private_retained_logits_binding.has_value());
+        if (row.phase == BatchRowPhase::kProjectAndSample) {
+          ASSERT_TRUE(row.base_retained_logits_binding.has_value());
+          EXPECT_EQ(row.base_retained_logits_binding->slot_id, 0U);
+          EXPECT_EQ(row.base_retained_logits_binding->buffer_index,
+                    assessed.plan->retained_logits_pool().buffer_index);
+          EXPECT_EQ(row.base_retained_logits_binding->offset,
+                    assessed.plan->retained_logits_pool().offset);
+          saw_base_binding = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_base_binding);
+
+    // Shared snapshot survived intact for Turn 2.
+    auto r2 = (*engine)->generate(exact_msgs, tokenizer::PromptOptions{}, gopts,
+                                  "one-slot-scope");
+    ASSERT_TRUE(r2);
+    EXPECT_TRUE(r2->wait().resume_plan.uses_retained_logits);
+
+    // After eviction, slot 0 is recycled to a fresh turn!
+    EXPECT_TRUE(pool->evict_handle(*pub0));
+    const std::size_t after_evict_mark = exec->observed_submissions().size();
+    auto r3 = (*engine)->generate(exact_msgs, tokenizer::PromptOptions{}, gopts,
+                                  "one-slot-scope");
+    ASSERT_TRUE(r3);
+    EXPECT_EQ(r3->wait().finish_reason, FinishReason::kEosToken);
+    bool recycled_slot_0 = false;
+    const auto obs_after = exec->observed_submissions();
+    for (std::size_t i = after_evict_mark; i < obs_after.size(); ++i) {
+      for (const auto& row : obs_after[i].rows) {
+        if (row.private_retained_logits_slot ==
+                std::optional<std::uint32_t>(0U) &&
+            row.private_retained_logits_binding.has_value() &&
+            row.private_retained_logits_binding->slot_id == 0U) {
+          recycled_slot_0 = true;
+        }
+      }
+    }
+    EXPECT_TRUE(recycled_slot_0);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 16. Missing retained-logits slot, sparse-checkpoint backup, and honest
+// capability/plan gating never yield zero replay without backed predictions.
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     MissingRetainedLogitsSlotAndCapabilityGatingNeverSkipRequiredReplay) {
+  SchedulerTestFixture f(256);
+
+  const PromptMessage msg = make_user_msg("missing-slot-and-capability-prompt");
+  const auto prompt_ids =
+      f.encode_single_user("missing-slot-and-capability-prompt");
+  const std::size_t prompt_len = prompt_ids.size();
+  ASSERT_GT(prompt_len, 8U);
+
+  std::vector<StateOwnerCheckpoint> full_owners;
+  for (const auto& st : f.model.state) {
+    if (!st.alias_of_state.has_value()) {
+      full_owners.push_back(make_owner_checkpoint(st, prompt_len));
+    }
+  }
+
+  // Case 1: shared snapshot with has_next_token_logits=true but NO slot ->
+  // must back up strictly before prompt_len and dispatch actual prefill.
+  {
+    auto exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {65, 66, 258}});
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.worker_limit = 1;
+    cfg.max_context_tokens = 256;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    ASSERT_TRUE(pool->publish_shared_prefix(
+        "no-slot-scope", (*engine)->execution_identity(),
+        SequenceCacheUpdate{.cached_tokens = prompt_ids,
+                            .processed_tokens = prompt_len,
+                            .has_next_token_logits = true,
+                            .retained_logits_slot = std::nullopt,
+                            .state_owners = full_owners,
+                            .storage_generation = 1}));
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+    auto req =
+        (*engine)->generate(std::span(&msg, 1), {}, gopts, "no-slot-scope");
+    ASSERT_TRUE(req);
+    const auto& res = req->wait();
+    EXPECT_EQ(res.finish_reason, FinishReason::kEosToken);
+    EXPECT_FALSE(res.resume_plan.uses_retained_logits);
+    EXPECT_FALSE(res.resume_plan.retained_logits_slot.has_value());
+    EXPECT_EQ(res.resume_plan.resume_position, prompt_len - 1U);
+    EXPECT_EQ(res.resume_plan.replay_tokens, 1U);
+
+    bool saw_prefill = false;
+    for (const auto& s : exec->observed_submissions()) {
+      for (const auto& r : s.rows) {
+        if (r.phase == BatchRowPhase::kPrefillChunk) {
+          saw_prefill = true;
+          EXPECT_EQ(r.start_position, prompt_len - 1U);
+          EXPECT_EQ(r.valid_tokens, 1U);
+        }
+        EXPECT_FALSE(r.uses_retained_logits);
+      }
+    }
+    EXPECT_TRUE(saw_prefill);
+
+    // Also verify private handle without retained_logits_slot backs up cleanly.
+    const auto h_priv = pool->store_private(
+        (*engine)->execution_identity(),
+        SequenceCacheUpdate{.cached_tokens = prompt_ids,
+                            .processed_tokens = prompt_len,
+                            .has_next_token_logits = true,
+                            .retained_logits_slot = std::nullopt,
+                            .state_owners = full_owners,
+                            .storage_generation = 2});
+    if (!h_priv.has_value()) {
+      GTEST_FAIL() << "expected private handle";
+    }
+    const auto sel = pool->select_and_pin(SequenceCachePool::SelectOptions{
+        .prompt_tokens = prompt_ids,
+        .expected_identity = &(*engine)->execution_identity(),
+        .private_handle_id = *h_priv,
+        .allow_retained_logits = true});
+    EXPECT_FALSE(sel.plan.uses_retained_logits);
+    EXPECT_FALSE(sel.plan.retained_logits_slot.has_value());
+    EXPECT_EQ(sel.plan.resume_position, prompt_len - 1U);
+    EXPECT_EQ(sel.plan.replay_tokens, 1U);
+  }
+
+  // Case 2: Sparse checkpoint model (Qwen4) with missing retained_logits_slot
+  // must back up to the latest joint sparse checkpoint strictly < prompt_len
+  // (replaying multiple tokens!).
+  {
+    auto q4 = models::AdapterRegistry::default_adapters().resolve(
+        testing::qwen4_full_schedule_description());
+    ASSERT_TRUE(q4);
+    const auto q4_layout = runtime::compile_prepared_state_layout(*q4);
+    SequenceCachePool q4_pool(
+        SequenceCachePool::Config{.max_entries = 8,
+                                  .max_tokens_per_entry = 64,
+                                  .max_state_owners = q4_layout.owners.size(),
+                                  .max_checkpoints_per_owner = 8,
+                                  .state_layout = q4_layout});
+    SequenceExecutionIdentity q4_id;
+    q4_id.artifact_id.hex = "q4-art";
+
+    const std::vector<std::uint32_t> toks(20, 42U);
+    const std::array<std::uint64_t, 2> sparse_cps = {12ULL, 20ULL};
+    std::vector<StateOwnerCheckpoint> q4_owners;
+    q4_owners.reserve(q4_layout.owners.size());
+    for (const auto& o : q4_layout.owners) {
+      q4_owners.push_back(StateOwnerCheckpoint{
+          .state_id = o.primary_state_id,
+          .processed_position = 20ULL,
+          .checkpoint_positions =
+              (o.restore_rule == runtime::StateRestoreRule::kSparseCheckpoint)
+                  ? std::span<const std::uint64_t>(sparse_cps)
+                  : std::span<const std::uint64_t>{}});
+    }
+    ASSERT_TRUE(q4_pool.publish_shared_prefix(
+        "q4-sparse", q4_id,
+        SequenceCacheUpdate{.cached_tokens = toks,
+                            .processed_tokens = 20ULL,
+                            .has_next_token_logits = true,
+                            .retained_logits_slot = std::nullopt,
+                            .state_owners = q4_owners,
+                            .storage_generation = 1}));
+    const auto sel = q4_pool.select_and_pin(
+        SequenceCachePool::SelectOptions{.prompt_tokens = toks,
+                                         .expected_identity = &q4_id,
+                                         .sharing_scope = "q4-sparse",
+                                         .allow_retained_logits = true});
+    EXPECT_FALSE(sel.plan.uses_retained_logits);
+    EXPECT_EQ(sel.plan.resume_position, 12U);
+    EXPECT_EQ(sel.plan.replay_tokens, 8U);
+  }
+
+  // Case 3: Honest backend capability & unbudgeted-plan gating (table-driven).
+  struct CapCase {
+    const char* name;
+    bool supports_retained_logits;
+    bool supports_block_table_state;
+    bool plan_has_logits_pool;
+    bool expect_uses_logits;
+    std::size_t expect_resume_pos;
+  };
+  const std::array<CapCase, 4> kCapCases = {{
+      {.name = "backed_and_supported_exact_hit",
+       .supports_retained_logits = true,
+       .supports_block_table_state = true,
+       .plan_has_logits_pool = true,
+       .expect_uses_logits = true,
+       .expect_resume_pos = prompt_len},
+      {.name = "backend_disables_retained_logits",
+       .supports_retained_logits = false,
+       .supports_block_table_state = true,
+       .plan_has_logits_pool = true,
+       .expect_uses_logits = false,
+       .expect_resume_pos = prompt_len - 1U},
+      {.name = "plan_omits_retained_logits_pool",
+       .supports_retained_logits = true,
+       .supports_block_table_state = true,
+       .plan_has_logits_pool = false,
+       .expect_uses_logits = false,
+       .expect_resume_pos = prompt_len - 1U},
+      {.name = "backend_disables_block_table_state",
+       .supports_retained_logits = false,
+       .supports_block_table_state = false,
+       .plan_has_logits_pool = false,
+       .expect_uses_logits = false,
+       .expect_resume_pos = 0U},
+  }};
+
+  for (const CapCase& cc : kCapCases) {
+    SCOPED_TRACE(cc.name);
+    TestOnlyExecution::Options opt;
+    if (cc.plan_has_logits_pool) {
+      opt.retained_logits = runtime::RetainedLogitsRequirement{
+          .encoding = Encoding::kF16, .alignment = 256, .max_slots = 4};
+    }
+    ExecutionRegistry reg;
+    reg.add(std::make_shared<TestOnlyExecution>(opt));
+    WorkloadSettings ws;
+    ws.cache_budget_bytes = 64 * kMiB;
+    ws.worker_limit = 1;
+    ws.max_context_tokens = 256;
+    ws.max_batch_tokens = 64;
+    ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+    auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                    f.tokenizer->resources());
+    ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+    if (!assessed.plan.has_value()) {
+      GTEST_FAIL() << "expected assessed LoadPlan";
+    }
+
+    auto exec =
+        std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+            .capabilities = {.supports_retained_logits =
+                                 cc.supports_retained_logits,
+                             .supports_block_table_state =
+                                 cc.supports_block_table_state},
+            .default_tokens = {65, 66, 67, 258}});
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = *assessed.plan;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    const auto cap_source_blocks = make_source_blocks(prompt_len);
+    ASSERT_TRUE(pool->publish_shared_prefix(
+        "cap-scope", (*engine)->execution_identity(),
+        SequenceCacheUpdate{.cached_tokens = prompt_ids,
+                            .processed_tokens = prompt_len,
+                            .has_next_token_logits = true,
+                            .retained_logits_slot = 0U,
+                            .state_owners = full_owners,
+                            .storage_generation = 7,
+                            .retained_block_ids = cap_source_blocks}));
+
+    // Verify new turn's own stop/max_output_tokens limit applies even on
+    // zero-replay exact hits!
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 2;
+    auto req = (*engine)->generate(std::span(&msg, 1), {}, gopts, "cap-scope");
+    ASSERT_TRUE(req);
+    const auto& res = req->wait();
+    EXPECT_EQ(res.finish_reason, FinishReason::kTokenLimit);
+    EXPECT_EQ(res.assistant_text, "AB");
+    EXPECT_EQ(res.resume_plan.uses_retained_logits, cc.expect_uses_logits);
+    EXPECT_EQ(res.resume_plan.resume_position, cc.expect_resume_pos);
+    EXPECT_EQ(res.resume_plan.replay_tokens, prompt_len - cc.expect_resume_pos);
+
+    if (cc.expect_resume_pos > 0) {
+      const std::size_t expected_full_blocks = cc.expect_resume_pos / 16U;
+      const std::uint32_t expected_tail_rows =
+          static_cast<std::uint32_t>(cc.expect_resume_pos % 16U);
+      const std::size_t expected_source_blocks =
+          expected_full_blocks + (expected_tail_rows > 0 ? 1U : 0U);
+      bool saw_first_row = false;
+      for (const auto& s : exec->observed_submissions()) {
+        if (s.rows.empty()) continue;
+        const auto& row = s.rows[0];
+        if ((cc.expect_uses_logits &&
+             row.phase == BatchRowPhase::kProjectAndSample) ||
+            (!cc.expect_uses_logits &&
+             row.phase == BatchRowPhase::kPrefillChunk)) {
+          saw_first_row = true;
+          ASSERT_EQ(row.read_prefix_blocks.size(), expected_full_blocks);
+          for (std::size_t b = 0; b < expected_full_blocks; ++b) {
+            EXPECT_EQ(row.read_prefix_blocks[b], cap_source_blocks[b]);
+          }
+          for (const std::uint32_t wb : row.write_blocks) {
+            for (std::size_t b = 0; b < expected_source_blocks; ++b) {
+              EXPECT_NE(wb, cap_source_blocks[b]);
+            }
+          }
+          if (expected_tail_rows > 0) {
+            ASSERT_FALSE(row.write_blocks.empty());
+            ASSERT_EQ(row.pending_copies.size(), 1U);
+            EXPECT_EQ(row.pending_copies[0].kind,
+                      BatchStateCopy::Kind::kPartialKvBlock);
+            EXPECT_EQ(row.pending_copies[0].src_block_or_slot,
+                      cap_source_blocks[expected_full_blocks]);
+            EXPECT_EQ(row.pending_copies[0].dst_block_or_slot,
+                      row.write_blocks[0]);
+            EXPECT_EQ(row.pending_copies[0].valid_rows, expected_tail_rows);
+          } else {
+            EXPECT_TRUE(row.pending_copies.empty());
+          }
+          break;
+        }
+      }
+      EXPECT_TRUE(saw_first_row);
+    }
+  }
+
+  // Case 4: Planned paged executor with full-history KV must reject missing,
+  // short (missing partial tail), or out-of-range source blocks before resume:
+  // fall back to another feasible candidate or cold replay (never substitute
+  // writable blocks for missing history or queue permanently), while
+  // respecting non-full-history (sliding-window / fixed-state) planned owners.
+  {
+    ASSERT_NE(prompt_len % 16U, 0U)
+        << "prompt must have a non-empty partial tail block";
+    const std::size_t full_blocks = prompt_len / 16U;
+
+    TestOnlyExecution::Options opt;
+    opt.retained_logits = runtime::RetainedLogitsRequirement{
+        .encoding = Encoding::kF16, .alignment = 256, .max_slots = 4};
+    ExecutionRegistry reg;
+    reg.add(std::make_shared<TestOnlyExecution>(opt));
+    WorkloadSettings ws;
+    ws.cache_budget_bytes = 64 * kMiB;
+    ws.worker_limit = 1;
+    ws.max_context_tokens = 256;
+    ws.max_batch_tokens = 64;
+    ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+    auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                    f.tokenizer->resources());
+    ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+    if (!assessed.plan.has_value()) {
+      GTEST_FAIL() << "expected assessed LoadPlan";
+    }
+
+    auto exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {65, 66, 258}});
+    auto pool = std::make_shared<SequenceCachePool>(16);
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = *assessed.plan;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 2;
+
+    const auto short_no_tail = make_source_blocks(full_blocks * 16U);
+    auto out_of_range = make_source_blocks(prompt_len);
+    out_of_range.back() = 9999U;
+    struct InvalidSource {
+      std::string_view scope;
+      std::span<const std::uint32_t> blocks;
+      std::optional<std::uint32_t> logits;
+    };
+    const std::array<InvalidSource, 3> sources{{
+        {"missing-blocks", {}, 0U},
+        {"missing-tail", short_no_tail, 1U},
+        {"out-of-range", out_of_range, std::nullopt},
+    }};
+    for (const auto& source : sources) {
+      SCOPED_TRACE(std::string(source.scope));
+      ASSERT_TRUE(pool->publish_shared_prefix(
+          source.scope, (*engine)->execution_identity(),
+          SequenceCacheUpdate{
+              .cached_tokens = prompt_ids,
+              .processed_tokens = prompt_len,
+              .has_next_token_logits = source.logits.has_value(),
+              .retained_logits_slot = source.logits,
+              .state_owners = full_owners,
+              .storage_generation = 10,
+              .retained_block_ids = source.blocks}));
+      const auto mark = exec->observed_submissions().size();
+      auto req =
+          (*engine)->generate(std::span(&msg, 1), {}, gopts, source.scope);
+      ASSERT_TRUE(req);
+      const auto& res = req->wait();
+      EXPECT_EQ(res.finish_reason, FinishReason::kTokenLimit);
+      EXPECT_TRUE(res.resume_plan.full_recompute);
+      EXPECT_FALSE(res.resume_plan.uses_retained_logits);
+      EXPECT_EQ(res.resume_plan.resume_position, 0U);
+      EXPECT_EQ(res.resume_plan.replay_tokens, prompt_len);
+      const auto obs = exec->observed_submissions();
+      const auto by_turn = collect_prefill_tokens_from(obs, mark);
+      EXPECT_TRUE(find_turn_by_tokens(by_turn, prompt_ids).has_value());
+      for (std::size_t i = mark; i < obs.size(); ++i) {
+        for (const auto& row : obs[i].rows) {
+          EXPECT_TRUE(row.read_prefix_blocks.empty());
+          EXPECT_TRUE(row.pending_copies.empty());
+        }
+      }
+    }
+
+    // Short winning candidate + feasible shorter candidate in same scope ->
+    // falls back to the feasible candidate with verified read bindings & CoW.
+    constexpr std::size_t kFeasibleLen = 20U;
+    std::vector<StateOwnerCheckpoint> feasible_owners;
+    for (const auto& st : f.model.state) {
+      if (!st.alias_of_state.has_value()) {
+        feasible_owners.push_back(make_owner_checkpoint(st, kFeasibleLen));
+      }
+    }
+    const std::array<std::uint32_t, 2> feasible_blocks = {4U, 5U};
+    auto pub_feasible = pool->publish_shared_prefix(
+        "planned-fallback-scope", (*engine)->execution_identity(),
+        SequenceCacheUpdate{
+            .cached_tokens = std::span(prompt_ids.data(), kFeasibleLen),
+            .processed_tokens = kFeasibleLen,
+            .has_next_token_logits = false,
+            .state_owners = feasible_owners,
+            .storage_generation = 13,
+            .backing_id = 300,
+            .retained_block_ids = feasible_blocks});
+    ASSERT_TRUE(pub_feasible);
+    ASSERT_TRUE(pool->publish_shared_prefix(
+        "planned-fallback-scope", (*engine)->execution_identity(),
+        SequenceCacheUpdate{.cached_tokens = prompt_ids,
+                            .processed_tokens = prompt_len,
+                            .has_next_token_logits = true,
+                            .retained_logits_slot = 2U,
+                            .state_owners = full_owners,
+                            .storage_generation = 14,
+                            .retained_block_ids = short_no_tail}));
+    {
+      const std::size_t mark = exec->observed_submissions().size();
+      auto req = (*engine)->generate(std::span(&msg, 1), {}, gopts,
+                                     "planned-fallback-scope");
+      ASSERT_TRUE(req);
+      const auto& res = req->wait();
+      EXPECT_EQ(res.finish_reason, FinishReason::kTokenLimit);
+      EXPECT_FALSE(res.resume_plan.full_recompute);
+      EXPECT_TRUE(res.resume_plan.shared_prefix_hit);
+      EXPECT_EQ(res.resume_plan.source_handle_id, *pub_feasible);
+      EXPECT_EQ(res.resume_plan.resume_position, kFeasibleLen);
+      EXPECT_EQ(res.resume_plan.replay_tokens, prompt_len - kFeasibleLen);
+
+      bool saw_fallback_prefill = false;
+      const auto obs = exec->observed_submissions();
+      for (std::size_t i = mark; i < obs.size(); ++i) {
+        for (const auto& r : obs[i].rows) {
+          if (r.phase == BatchRowPhase::kPrefillChunk &&
+              r.start_position == kFeasibleLen) {
+            saw_fallback_prefill = true;
+            ASSERT_EQ(r.read_prefix_blocks.size(), 1U);
+            EXPECT_EQ(r.read_prefix_blocks[0], 4U);
+            ASSERT_FALSE(r.write_blocks.empty());
+            for (const std::uint32_t wb : r.write_blocks) {
+              EXPECT_NE(wb, 4U);
+              EXPECT_NE(wb, 5U);
+            }
+            ASSERT_EQ(r.pending_copies.size(), 1U);
+            EXPECT_EQ(r.pending_copies[0].kind,
+                      BatchStateCopy::Kind::kPartialKvBlock);
+            EXPECT_EQ(r.pending_copies[0].src_block_or_slot, 5U);
+            EXPECT_EQ(r.pending_copies[0].dst_block_or_slot, r.write_blocks[0]);
+            EXPECT_EQ(r.pending_copies[0].valid_rows, 4U);
+          }
+        }
+      }
+      EXPECT_TRUE(saw_fallback_prefill);
+    }
+
+    // Planned fixed-only owners (no full-history KV) still resume cleanly
+    // at saved sparse checkpoints without requiring KV source blocks.
+    {
+      ResolvedModel fixed_model = f.model;
+      for (auto& st : fixed_model.state) {
+        st.role = models::StateRole::kRecurrentMatrix;
+        st.geometry = models::FixedTensorState{
+            .shape = {4, 4}, .preferred_encoding = Encoding::kF16};
+        st.alias_of_state = std::nullopt;
+      }
+      auto fixed_assessed = runtime::assess(fixed_model, f.device, reg, ws,
+                                            ledger, f.tokenizer->resources());
+      ASSERT_EQ(fixed_assessed.status, runtime::Assessment::Status::kEligible);
+      if (!fixed_assessed.plan.has_value()) {
+        GTEST_FAIL() << "expected assessed fixed-only LoadPlan";
+      }
+
+      auto fixed_exec = std::make_shared<ScriptedBatchExecutor>(
+          ScriptedBatchExecutor::Config{.default_tokens = {65, 258}});
+      auto fixed_pool = std::make_shared<SequenceCachePool>(8);
+      EngineConfig fcfg;
+      fcfg.model = fixed_model;
+      fcfg.tokenizer = f.tokenizer;
+      fcfg.load_plan = *fixed_assessed.plan;
+      fcfg.cache_pool = fixed_pool;
+      fcfg.batch_executor = fixed_exec;
+      auto fixed_eng = InferenceEngine::create(std::move(fcfg));
+      ASSERT_TRUE(fixed_eng) << fixed_eng.error().detail;
+
+      const std::array<std::uint64_t, 1> cps = {20ULL};
+      std::vector<StateOwnerCheckpoint> fixed_owners;
+      fixed_owners.reserve(fixed_model.state.size());
+      for (const auto& st : fixed_model.state) {
+        fixed_owners.push_back(
+            StateOwnerCheckpoint{.state_id = st.id,
+                                 .processed_position = prompt_len,
+                                 .checkpoint_positions = cps});
+      }
+      ASSERT_TRUE(fixed_pool->publish_shared_prefix(
+          "fixed-only-scope", (*fixed_eng)->execution_identity(),
+          SequenceCacheUpdate{.cached_tokens = prompt_ids,
+                              .processed_tokens = prompt_len,
+                              .has_next_token_logits = false,
+                              .state_owners = fixed_owners,
+                              .storage_generation = 1,
+                              .backing_id = 400}));
+      auto freq =
+          (*fixed_eng)
+              ->generate(std::span(&msg, 1), {}, gopts, "fixed-only-scope");
+      ASSERT_TRUE(freq);
+      const auto& fres = freq->wait();
+      EXPECT_EQ(fres.finish_reason, FinishReason::kEosToken);
+      EXPECT_FALSE(fres.resume_plan.full_recompute);
+      EXPECT_EQ(fres.resume_plan.resume_position, 20U);
+      bool saw_fixed_copy = false;
+      for (const auto& s : fixed_exec->observed_submissions()) {
+        for (const auto& r : s.rows) {
+          for (const auto& c : r.pending_copies) {
+            if (c.kind == BatchStateCopy::Kind::kFixedCheckpoint) {
+              saw_fixed_copy = true;
+            }
+          }
+        }
+      }
+      EXPECT_TRUE(saw_fixed_copy);
+    }
+
+    // Planned sliding-window KV still needs a source for the retained window.
+    {
+      ResolvedModel sliding_model = f.model;
+      for (auto& st : sliding_model.state) {
+        st.geometry = models::SlidingWindowKvState{.key_value_heads = 2,
+                                                   .key_dimension = 16,
+                                                   .value_dimension = 16,
+                                                   .window_tokens = 48};
+        st.alias_of_state = std::nullopt;
+      }
+      WorkloadSettings sws = ws;
+      sws.worker_limit = 2;
+      auto slide_assessed = runtime::assess(sliding_model, f.device, reg, sws,
+                                            ledger, f.tokenizer->resources());
+      ASSERT_EQ(slide_assessed.status, runtime::Assessment::Status::kEligible);
+      if (!slide_assessed.plan.has_value()) {
+        GTEST_FAIL() << "expected assessed sliding-only LoadPlan";
+      }
+
+      auto slide_exec = std::make_shared<ScriptedBatchExecutor>(
+          ScriptedBatchExecutor::Config{.default_tokens = {65, 258}});
+      auto slide_pool = std::make_shared<SequenceCachePool>(8);
+      EngineConfig scfg;
+      scfg.model = sliding_model;
+      scfg.tokenizer = f.tokenizer;
+      scfg.load_plan = *slide_assessed.plan;
+      scfg.cache_pool = slide_pool;
+      scfg.batch_executor = slide_exec;
+      auto slide_eng = InferenceEngine::create(std::move(scfg));
+      ASSERT_TRUE(slide_eng) << slide_eng.error().detail;
+
+      const std::uint64_t earliest =
+          prompt_len > 49U ? (prompt_len - 49U) : 0ULL;
+      std::vector<StateOwnerCheckpoint> slide_owners;
+      slide_owners.reserve(sliding_model.state.size());
+      for (const auto& st : sliding_model.state) {
+        slide_owners.push_back(
+            StateOwnerCheckpoint{.state_id = st.id,
+                                 .processed_position = prompt_len,
+                                 .earliest_retained_position = earliest});
+      }
+      for (const bool backed : {false, true}) {
+        const std::string scope = backed ? "window" : "missing-window";
+        SCOPED_TRACE(scope);
+        const auto blocks = make_source_blocks(backed ? prompt_len : 0U);
+        ASSERT_TRUE(slide_pool->publish_shared_prefix(
+            scope, (*slide_eng)->execution_identity(),
+            SequenceCacheUpdate{.cached_tokens = prompt_ids,
+                                .processed_tokens = prompt_len,
+                                .has_next_token_logits = false,
+                                .state_owners = slide_owners,
+                                .storage_generation = 1,
+                                .retained_block_ids = blocks}));
+        auto sreq =
+            (*slide_eng)->generate(std::span(&msg, 1), {}, gopts, scope);
+        ASSERT_TRUE(sreq);
+        const auto& sres = sreq->wait();
+        EXPECT_EQ(sres.finish_reason, FinishReason::kEosToken);
+        EXPECT_EQ(sres.resume_plan.full_recompute, !backed);
+        EXPECT_EQ(sres.resume_plan.resume_position,
+                  backed ? prompt_len - 1U : 0U);
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 16b. Retained-logits confirmation on projection and decode requires both
+// reserved and explicitly returned slots equal with state_confirmed and
+// has_next_token_logits; optional retention failures never fail the turn or
+// keep an earlier row's prediction, while valid matching reuse is preserved.
+// ---------------------------------------------------------------------------
+TEST(
+    SchedulerContractTest,
+    RetainedLogitsConfirmationRequiresMatchingExplicitSlotOnProjectionAndDecode) {
+  SchedulerTestFixture f(256);
+
+  enum class ReturnMode : std::uint8_t {
+    kMatching,
+    kMissing,
+    kMismatched,
+    kUnconfirmedState,
+  };
+  struct Case {
+    const char* name;
+    BatchRowPhase target_phase;
+    ReturnMode mode;
+    bool expect_retained_logits;
+    bool expect_private_handle;
+  };
+  constexpr std::array<Case, 8> kCases = {{
+      {.name = "projection_matching_slot",
+       .target_phase = BatchRowPhase::kProjectAndSample,
+       .mode = ReturnMode::kMatching,
+       .expect_retained_logits = true,
+       .expect_private_handle = true},
+      {.name = "projection_missing_slot",
+       .target_phase = BatchRowPhase::kProjectAndSample,
+       .mode = ReturnMode::kMissing,
+       .expect_retained_logits = false,
+       .expect_private_handle = true},
+      {.name = "projection_mismatched_slot",
+       .target_phase = BatchRowPhase::kProjectAndSample,
+       .mode = ReturnMode::kMismatched,
+       .expect_retained_logits = false,
+       .expect_private_handle = true},
+      {.name = "projection_unconfirmed_state",
+       .target_phase = BatchRowPhase::kProjectAndSample,
+       .mode = ReturnMode::kUnconfirmedState,
+       .expect_retained_logits = false,
+       .expect_private_handle = true},
+      {.name = "decode_matching_slot",
+       .target_phase = BatchRowPhase::kDecodeStep,
+       .mode = ReturnMode::kMatching,
+       .expect_retained_logits = true,
+       .expect_private_handle = true},
+      {.name = "decode_missing_slot_clears_earlier_projection",
+       .target_phase = BatchRowPhase::kDecodeStep,
+       .mode = ReturnMode::kMissing,
+       .expect_retained_logits = false,
+       .expect_private_handle = true},
+      {.name = "decode_mismatched_slot_clears_earlier_projection",
+       .target_phase = BatchRowPhase::kDecodeStep,
+       .mode = ReturnMode::kMismatched,
+       .expect_retained_logits = false,
+       .expect_private_handle = true},
+      {.name = "decode_unconfirmed_state_clears_earlier_projection",
+       .target_phase = BatchRowPhase::kDecodeStep,
+       .mode = ReturnMode::kUnconfirmedState,
+       .expect_retained_logits = false,
+       .expect_private_handle = false},
+  }};
+
+  TestOnlyExecution::Options plan_opt;
+  plan_opt.retained_logits = runtime::RetainedLogitsRequirement{
+      .encoding = Encoding::kF16, .alignment = 256, .max_slots = 4};
+  ExecutionRegistry reg;
+  reg.add(std::make_shared<TestOnlyExecution>(plan_opt));
+  WorkloadSettings ws;
+  ws.cache_budget_bytes = 64 * kMiB;
+  ws.worker_limit = 2;
+  ws.max_context_tokens = 256;
+  ws.max_batch_tokens = 64;
+  ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+  auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                  f.tokenizer->resources());
+  ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+  if (!assessed.plan.has_value()) {
+    GTEST_FAIL() << "expected a load plan with persistent predictions";
+  }
+
+  for (const Case& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    auto exec =
+        std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+            .default_tokens = {65, 66, 258},
+            .report_next_token_logits_on_decode = true});
+    std::atomic<bool> saw_target_phase{false};
+    std::optional<std::uint32_t> observed_reserved_slot;
+    std::mutex slot_mu;
+    ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+    exec->set_outcome_hook([&](const ObservedSubmission& obs,
+                               std::size_t row_idx, BatchRowOutcome& out) {
+      const ObservedBatchRow& r = obs.rows[row_idx];
+      if (r.phase != tc.target_phase) {
+        return;
+      }
+      saw_target_phase.store(true, std::memory_order_release);
+      {
+        const std::scoped_lock lk(slot_mu);
+        observed_reserved_slot = r.private_retained_logits_slot;
+      }
+      out.has_next_token_logits = true;
+      switch (tc.mode) {
+        case ReturnMode::kMatching:
+          out.retained_logits_slot = r.private_retained_logits_slot;
+          break;
+        case ReturnMode::kMissing:
+          out.retained_logits_slot = std::nullopt;
+          break;
+        case ReturnMode::kMismatched:
+          out.retained_logits_slot =
+              r.private_retained_logits_slot.value_or(0U) + 1U;
+          break;
+        case ReturnMode::kUnconfirmedState:
+          out.state_confirmed = false;
+          out.retained_logits_slot = r.private_retained_logits_slot;
+          break;
+      }
+    });
+
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = *assessed.plan;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    auto opened = (*engine)->open_session({});
+    ASSERT_TRUE(opened) << opened.error().detail;
+    auto sess = *opened;
+    GenerationOptions gopts;
+    gopts.max_output_tokens =
+        (tc.target_phase == BatchRowPhase::kProjectAndSample) ? 1U : 4U;
+
+    auto r1 = sess->submit(make_user_msg("retained-logits-turn-one"), gopts);
+    ASSERT_TRUE(r1) << r1.error().detail;
+    const auto& res1 = r1->wait();
+    EXPECT_TRUE(saw_target_phase.load(std::memory_order_acquire));
+    EXPECT_FALSE(res1.has_error);
+    EXPECT_TRUE(res1.turn_committed);
+    if (tc.target_phase == BatchRowPhase::kProjectAndSample) {
+      EXPECT_EQ(res1.finish_reason, FinishReason::kTokenLimit);
+      EXPECT_EQ(res1.assistant_text, "A");
+    } else {
+      EXPECT_EQ(res1.finish_reason, FinishReason::kEosToken);
+      EXPECT_EQ(res1.assistant_text, "AB");
+    }
+
+    const auto hid = sess->cache_handle_id();
+    ASSERT_EQ(hid.has_value(), tc.expect_private_handle);
+    if (hid.has_value()) {
+      auto lease = pool->pin(*hid);
+      ASSERT_TRUE(lease);
+      std::optional<std::uint32_t> reserved_slot;
+      {
+        const std::scoped_lock lk(slot_mu);
+        reserved_slot = observed_reserved_slot;
+      }
+      ASSERT_TRUE(reserved_slot.has_value());
+      EXPECT_EQ(lease->has_next_token_logits, tc.expect_retained_logits);
+      if (tc.expect_retained_logits) {
+        EXPECT_EQ(lease->retained_logits_slot, reserved_slot);
+      } else {
+        EXPECT_FALSE(lease->retained_logits_slot.has_value());
+      }
+
+      const auto cached_len = static_cast<std::size_t>(lease->processed_tokens);
+      ASSERT_GT(cached_len, 1U);
+      const auto exact_sel =
+          pool->select_and_pin(SequenceCachePool::SelectOptions{
+              .prompt_tokens = lease->cached_tokens.first(cached_len),
+              .expected_identity = &(*engine)->execution_identity(),
+              .private_handle_id = *hid,
+              .allow_retained_logits = true});
+      EXPECT_EQ(exact_sel.plan.uses_retained_logits, tc.expect_retained_logits);
+      if (tc.expect_retained_logits) {
+        EXPECT_EQ(exact_sel.plan.retained_logits_slot, reserved_slot);
+        EXPECT_EQ(exact_sel.plan.resume_position, cached_len);
+        EXPECT_EQ(exact_sel.plan.replay_tokens, 0U);
+      } else {
+        EXPECT_FALSE(exact_sel.plan.retained_logits_slot.has_value());
+        EXPECT_EQ(exact_sel.plan.resume_position, cached_len - 1U);
+        EXPECT_EQ(exact_sel.plan.replay_tokens, 1U);
+      }
+    }
+
+    // Preserve valid private KV reuse on follow-up Turn 2 whenever Turn 1
+    // committed confirmed private state (even when optional retained-logits
+    // confirmation did not succeed), and replay cleanly when state was
+    // unconfirmed.
+    exec->set_outcome_hook(nullptr);
+    auto r2 = sess->submit(make_user_msg("retained-logits-turn-two"), gopts);
+    ASSERT_TRUE(r2) << r2.error().detail;
+    const auto& res2 = r2->wait();
+    EXPECT_TRUE(res2.turn_committed);
+    EXPECT_EQ(res2.resume_plan.full_recompute, !tc.expect_private_handle);
+    if (tc.expect_private_handle) {
+      EXPECT_GT(res2.resume_plan.resume_position, 0U);
+    } else {
+      EXPECT_EQ(res2.resume_plan.resume_position, 0U);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 17. Actual queued retry after failed sequence-capacity reservation with a
+// free worker available: oldest candidate fails post-selection reservation,
+// smaller later turn bypasses it (barrier), old candidate is unpinned/evicted
+// and replaced by a better authorized match, and unchanged-scope retry reuses
+// the saved live generation directly.
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     ActualQueuedRetryAfterFailedReservationBypassEvictionAndStableScope) {
+  SchedulerTestFixture f(256);
+
+  const std::string wait_text = "queued-retry-shared-prefix-prompt-long";
+  const auto wait_ids = f.encode_single_user(wait_text);
+  const std::size_t wait_len = wait_ids.size();
+  ASSERT_GT(wait_len, 16U);
+
+  const PromptMessage hold_msg = make_user_msg("hold-worker-0");
+  const PromptMessage wait_msg = make_user_msg(wait_text);
+  const PromptMessage bypass_msg = make_user_msg("tiny-bypass");
+  const PromptMessage cancel_msg = make_user_msg("cancel-queued");
+
+  const std::size_t hold_len = f.encode_single_user("hold-worker-0").size();
+  const std::size_t bypass_len = f.encode_single_user("tiny-bypass").size();
+
+  auto run_retry_case = [&](bool mutate_scope) {
+    SCOPED_TRACE(mutate_scope ? "changed_scope_evict_republish"
+                              : "unchanged_scope_direct_retry");
+    auto exec =
+        std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+            .capabilities = {.max_in_flight_submissions = 4},
+            .default_tokens = {79, 75, 258}});
+    ScriptedBatchExecutor::ReleaseGuard rg(*exec);
+    auto pool = std::make_shared<SequenceCachePool>(8);
+
+    // Budget chosen so:
+    //  - Worker 0 holds `hold_len + 120` tokens.
+    //  - Worker 1 is FREE!
+    //  - Oldest waiter (`wait_msg`, max_output_tokens=100) runs selection
+    //    against `pub_old` (8 tokens), needs `8 + (wait_len - 8) + 100 >
+    //    remaining`, so it FAILS reservation AFTER selection and stays queued.
+    //  - Smaller `bypass_msg` (max_output_tokens=0) fits in remaining budget,
+    //    bypasses onto FREE worker 1, and completes — deterministic barrier
+    //    proving `wait_msg` already ran selection and dropped its pin!
+    constexpr std::uint32_t kHoldOut = 120;
+    constexpr std::uint32_t kWaitOut = 100;
+    const std::uint64_t hold_need = hold_len + kHoldOut;
+    const std::uint64_t budget = hold_need + bypass_len + 16ULL;
+    ASSERT_GT(hold_need + wait_len + kWaitOut, budget);
+    ASSERT_LE(wait_len + kWaitOut, budget);
+
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.worker_limit = 2;
+    cfg.max_context_tokens = 256;
+    cfg.max_active_sequence_tokens = budget;
+    cfg.max_in_flight_requests = 6;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    std::vector<StateOwnerCheckpoint> old_owners;
+    for (const auto& st : f.model.state) {
+      if (!st.alias_of_state.has_value()) {
+        old_owners.push_back(make_owner_checkpoint(st, 8));
+      }
+    }
+    auto pub_old = pool->publish_shared_prefix(
+        "retry-scope", (*engine)->execution_identity(),
+        SequenceCacheUpdate{.cached_tokens = std::span(wait_ids.data(), 8),
+                            .processed_tokens = 8,
+                            .has_next_token_logits = false,
+                            .state_owners = old_owners,
+                            .storage_generation = 10,
+                            .backing_id = 100});
+    ASSERT_TRUE(pub_old);
+
+    // Hold ONLY Turn A's projection on worker 0; worker 1 stays free!
+    std::atomic<bool> held_a{false};
+    exec->set_hold_predicate([&](const ObservedSubmission& s) {
+      return s.phase == ExecutionPhase::kProjectAndSample &&
+             !held_a.exchange(true);
+    });
+
+    GenerationOptions hold_opts;
+    hold_opts.max_output_tokens = kHoldOut;
+    auto req_a = (*engine)->generate(std::span(&hold_msg, 1), {}, hold_opts);
+    ASSERT_TRUE(req_a) << req_a.error().detail;
+    ASSERT_TRUE(exec->wait_for_held_count(1));
+    EXPECT_EQ((*engine)->active_workers(), 1U);
+
+    // Enqueue Turn B (oldest waiter): worker 1 is free, so admission runs
+    // selection on `retry-scope` (finding `pub_old`), fails token reservation,
+    // releases its provisional pin, and leaves Turn B queued.
+    GenerationOptions wait_opts;
+    wait_opts.max_output_tokens = kWaitOut;
+    auto req_b = (*engine)->generate(std::span(&wait_msg, 1), {}, wait_opts,
+                                     "retry-scope");
+    ASSERT_TRUE(req_b) << req_b.error().detail;
+
+    // Enqueue smaller Turn C: bypasses Turn B onto FREE worker 1 and completes
+    // cleanly while Turn A is still held — proving Turn B already attempted
+    // admission and failed reservation!
+    GenerationOptions bypass_opts;
+    bypass_opts.max_output_tokens = 0;
+    auto req_c =
+        (*engine)->generate(std::span(&bypass_msg, 1), {}, bypass_opts);
+    ASSERT_TRUE(req_c) << req_c.error().detail;
+    EXPECT_EQ(req_c->wait().finish_reason, FinishReason::kTokenLimit);
+
+    // Also enqueue and immediately cancel a queued request while waiting.
+    auto req_canc = (*engine)->generate(std::span(&cancel_msg, 1), {},
+                                        wait_opts, "retry-scope");
+    ASSERT_TRUE(req_canc);
+    req_canc->cancel();
+    EXPECT_EQ(req_canc->wait().finish_reason, FinishReason::kCancelled);
+
+    std::uint64_t expected_handle = *pub_old;
+    std::size_t expected_resume = 8U;
+    bool expected_logits = false;
+    if (mutate_scope) {
+      // Prove Turn B holds NO cache pin while queued by evicting `pub_old`,
+      // then reuse storage to publish a better authorized match in the same
+      // scope!
+      EXPECT_TRUE(pool->evict_handle(*pub_old));
+      EXPECT_FALSE(pool->is_live(*pub_old));
+
+      std::vector<StateOwnerCheckpoint> new_owners;
+      for (const auto& st : f.model.state) {
+        if (!st.alias_of_state.has_value()) {
+          new_owners.push_back(make_owner_checkpoint(st, wait_len));
+        }
+      }
+      auto pub_new = pool->publish_shared_prefix(
+          "retry-scope", (*engine)->execution_identity(),
+          SequenceCacheUpdate{.cached_tokens = wait_ids,
+                              .processed_tokens = wait_len,
+                              .has_next_token_logits = true,
+                              .retained_logits_slot = 3U,
+                              .state_owners = new_owners,
+                              .storage_generation = 20,
+                              .backing_id = 200});
+      ASSERT_TRUE(pub_new);
+      expected_handle = *pub_new;
+      expected_resume = wait_len;
+      expected_logits = true;
+    } else {
+      // Unchanged scope: `pub_old` stays live and unpinned while waiting.
+      EXPECT_TRUE(pool->is_live(*pub_old));
+      EXPECT_EQ(pool->pin_count(*pub_old), 0U);
+    }
+
+    // Restore capacity by releasing Turn A; Turn B retries and completes!
+    exec->release_all_holds();
+    EXPECT_EQ(req_a->wait().finish_reason, FinishReason::kEosToken);
+
+    const auto& res_b = req_b->wait();
+    EXPECT_EQ(res_b.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(res_b.assistant_text, "OK");
+    EXPECT_TRUE(res_b.resume_plan.shared_prefix_hit);
+    EXPECT_EQ(res_b.resume_plan.source_handle_id, expected_handle);
+    EXPECT_EQ(res_b.resume_plan.resume_position, expected_resume);
+    EXPECT_EQ(res_b.resume_plan.replay_tokens, wait_len - expected_resume);
+    EXPECT_EQ(res_b.resume_plan.uses_retained_logits, expected_logits);
+  };
+
+  run_retry_case(/*mutate_scope=*/true);
+  run_retry_case(/*mutate_scope=*/false);
 }
 
 }  // namespace

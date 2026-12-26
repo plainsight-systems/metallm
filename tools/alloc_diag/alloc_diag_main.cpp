@@ -8,7 +8,7 @@
 //   - PreparedTokenizer::encode_ordinary / encode_prompt /
 //     encode_prompt_append / decode_all
 //   - SequenceCachePool::publish_shared_prefix / store_private /
-//     find_shared_prefix / pin / TurnExecutionSink::on_state_update /
+//     select_and_pin / pin_for_resume / TurnExecutionSink::on_state_update /
 //     TurnCancellation
 //
 // Every steady-state scenario MUST report 0 metallm heap allocations and pass
@@ -66,11 +66,11 @@ using metallm::inference::BatchRow;
 using metallm::inference::BatchRowOutcome;
 using metallm::inference::BatchRowPhase;
 using metallm::inference::BatchSubmission;
+using metallm::inference::CacheCandidate;
 using metallm::inference::EngineConfig;
 using metallm::inference::FinishReason;
 using metallm::inference::GenerationOptions;
 using metallm::inference::InferenceEngine;
-using metallm::inference::ResumeWorkspace;
 using metallm::inference::SequenceCachePool;
 using metallm::inference::SequenceCacheUpdate;
 using metallm::inference::SessionOptions;
@@ -769,10 +769,8 @@ void run_cache_pressure_and_cancel_suite(
     p1 = SequenceCachePool::Lease{};
     p2 = SequenceCachePool::Lease{};
 
-    // Shared prefix publish + lookup + pin (zero alloc).
+    // Shared prefix publish + single-op select_and_pin (zero alloc).
     {
-      ResumeWorkspace ws;
-      ws.reserve(std::max<std::size_t>(exec->state_owner_ids.size(), 16), 8);
       std::array<StateOwnerCheckpoint, 128> owners{};
       const std::size_t n =
           std::min(exec->state_owner_ids.size(), owners.size());
@@ -794,10 +792,12 @@ void run_cache_pressure_and_cancel_suite(
             "shared-scope", tiny->execution_identity(), upd);
         if (pub) {
           sh_id = *pub;
-          auto lease = tiny_pool->find_shared_prefix(
-              tiny->model(), "shared-scope", prefix, tiny->execution_identity(),
-              ws);
-          ok = static_cast<bool>(lease) && lease.handle_id() == sh_id;
+          auto res = tiny_pool->select_and_pin(
+              {.prompt_tokens = prefix,
+               .expected_identity = &tiny->execution_identity(),
+               .sharing_scope = "shared-scope"});
+          ok = static_cast<bool>(res.lease) && res.lease.handle_id() == sh_id &&
+               res.plan.resume_position == 3U && res.plan.replay_tokens == 1U;
         }
       });
       hs.report(std::string(tag) + "_shared_prefix_publish_and_pin", snap, true,
@@ -1348,9 +1348,11 @@ class ZeroAllocAsyncBatchExecutor final : public BatchExecutor {
     reset_multirow_state_locked();
   }
 
-  void arm_gate_hold() noexcept {
+  void arm_gate_hold(bool on_project = false) noexcept {
     const std::scoped_lock lock(mutex_);
-    hold_gate_prefill_ = true;
+    hold_gate_prefill_ = !on_project;
+    hold_gate_project_ = on_project;
+    turn_id_gate_ = 0;
     gate_held_ = false;
     gate_released_ = false;
   }
@@ -1373,8 +1375,10 @@ class ZeroAllocAsyncBatchExecutor final : public BatchExecutor {
     {
       const std::scoped_lock lock(mutex_);
       hold_gate_prefill_ = false;
+      hold_gate_project_ = false;
       gate_released_ = true;
     }
+    cv_.notify_one();
     state_cv_.notify_all();
   }
 
@@ -1429,9 +1433,23 @@ class ZeroAllocAsyncBatchExecutor final : public BatchExecutor {
           } else if (!expected_ids_b_.empty() &&
                      std::ranges::equal(r.input_tokens, expected_ids_b_)) {
             turn_id_b_ = r.turn_id;
-          } else if (hold_gate_prefill_ && !expected_ids_gate_.empty() &&
+          } else if ((hold_gate_prefill_ || hold_gate_project_) &&
+                     !expected_ids_gate_.empty() &&
                      std::ranges::equal(r.input_tokens, expected_ids_gate_)) {
+            turn_id_gate_ = r.turn_id;
+            if (hold_gate_prefill_) {
+              hold_this = true;
+            }
+          }
+        }
+      }
+      if (hold_gate_project_ && turn_id_gate_ != 0 &&
+          submission.phase ==
+              metallm::runtime::ExecutionPhase::kProjectAndSample) {
+        for (const BatchRow& r : submission.rows) {
+          if (r.turn_id == turn_id_gate_) {
             hold_this = true;
+            break;
           }
         }
       }
@@ -1475,11 +1493,14 @@ class ZeroAllocAsyncBatchExecutor final : public BatchExecutor {
   void reset_multirow_state_locked() noexcept {
     turn_id_a_ = 0;
     turn_id_b_ = 0;
+    turn_id_gate_ = 0;
     decode_steps_a_ = 0;
     decode_steps_b_ = 0;
     hold_gate_prefill_ = false;
+    hold_gate_project_ = false;
     gate_held_ = false;
     gate_released_ = false;
+    has_held_gate_sub_ = false;
     observed_multirow_decode_ = false;
     injected_multirow_count_.store(0U, std::memory_order_release);
   }
@@ -1513,24 +1534,33 @@ class ZeroAllocAsyncBatchExecutor final : public BatchExecutor {
       std::uint64_t snap_tid_b = 0;
       {
         std::unique_lock lock(mutex_);
-        cv_.wait(lock, [&] { return shutting_down_ || count_ > 0; });
-        if (shutting_down_ && count_ == 0) {
-          return;
-        }
-        local.completion = std::move(ring_[head_].completion);
-        local.rows = ring_[head_].rows;
-        local.row_count = ring_[head_].row_count;
-        local.inject_failure = ring_[head_].inject_failure;
-        local.inject_multirow_distinct = ring_[head_].inject_multirow_distinct;
-        local.hold_until_released = ring_[head_].hold_until_released;
-        head_ = (head_ + 1) % kRingCap;
-        --count_;
-        if (local.hold_until_released) {
-          gate_held_ = true;
-          state_cv_.notify_all();
-          state_cv_.wait(lock,
-                         [&] { return gate_released_ || shutting_down_; });
+        cv_.wait(lock, [&] {
+          return shutting_down_ || count_ > 0 ||
+                 (has_held_gate_sub_ && gate_released_);
+        });
+        if (has_held_gate_sub_ && (gate_released_ || shutting_down_)) {
+          local = std::move(held_gate_sub_);
+          has_held_gate_sub_ = false;
           gate_held_ = false;
+        } else if (count_ > 0) {
+          local.completion = std::move(ring_[head_].completion);
+          local.rows = ring_[head_].rows;
+          local.row_count = ring_[head_].row_count;
+          local.inject_failure = ring_[head_].inject_failure;
+          local.inject_multirow_distinct =
+              ring_[head_].inject_multirow_distinct;
+          local.hold_until_released = ring_[head_].hold_until_released;
+          head_ = (head_ + 1) % kRingCap;
+          --count_;
+          if (local.hold_until_released && !gate_released_ && !shutting_down_) {
+            held_gate_sub_ = std::move(local);
+            has_held_gate_sub_ = true;
+            gate_held_ = true;
+            state_cv_.notify_all();
+            continue;
+          }
+        } else {
+          return;
         }
         snap_tid_a = turn_id_a_;
         snap_tid_b = turn_id_b_;
@@ -1598,30 +1628,19 @@ class ZeroAllocAsyncBatchExecutor final : public BatchExecutor {
         outcomes[i].turn_id = r.turn_id;
         outcomes[i].slot_index = r.slot_index;
         outcomes[i].storage_generation = r.storage_generation;
-        const std::uint64_t confirmed_pos =
-            (r.phase == BatchRowPhase::kPrefillChunk)
-                ? (r.start_position + r.valid_tokens)
-            : (r.phase == BatchRowPhase::kProjectAndSample)
-                ? r.start_position
-                : (r.start_position + 1);
-        outcomes[i].processed_position = confirmed_pos;
+        const std::uint32_t consumed =
+            (r.phase == BatchRowPhase::kPrefillChunk)       ? r.valid_tokens
+            : (r.phase == BatchRowPhase::kProjectAndSample) ? 0U
+                                                            : 1U;
+        outcomes[i].consumed_tokens = consumed;
+        outcomes[i].state_confirmed = true;
+        outcomes[i].owner_delta_count = 0;
         if (r.phase == BatchRowPhase::kPrefillChunk) {
           outcomes[i].produced_token = false;
         } else {
           outcomes[i].produced_token = true;
           outcomes[i].sampled_token_id = next_token(r.turn_id);
           outcomes[i].sampled_token_processed = false;
-        }
-        for (auto& owner_out : outcomes[i].state_owners) {
-          owner_out.processed_position = confirmed_pos;
-          owner_out.earliest_retained_position = 0;
-          if (!owner_out.checkpoint_positions.empty()) {
-            owner_out.checkpoint_positions[0] = confirmed_pos;
-            owner_out.checkpoint_count = 1;
-          } else {
-            owner_out.checkpoint_count = 0;
-          }
-          owner_out.populated = true;
         }
       }
       local.completion.complete(BatchCompletionStatus{});
@@ -1648,11 +1667,15 @@ class ZeroAllocAsyncBatchExecutor final : public BatchExecutor {
   std::span<const std::uint32_t> expected_ids_gate_;
   mutable std::uint64_t turn_id_a_ = 0;
   mutable std::uint64_t turn_id_b_ = 0;
+  mutable std::uint64_t turn_id_gate_ = 0;
   mutable std::uint32_t decode_steps_a_ = 0;
   mutable std::uint32_t decode_steps_b_ = 0;
   mutable bool hold_gate_prefill_ = false;
+  mutable bool hold_gate_project_ = false;
   mutable bool gate_held_ = false;
   mutable bool gate_released_ = false;
+  mutable bool has_held_gate_sub_ = false;
+  mutable PendingSub held_gate_sub_{};
   mutable bool observed_multirow_decode_ = false;
   mutable std::atomic<std::uint32_t> injected_multirow_count_{0};
   std::thread completion_thread_;
@@ -1989,6 +2012,232 @@ void run_scheduler_suite(HarnessState& hs, std::string_view tag,
                                " retained=" + std::to_string(retained_ok);
     hs.report(std::string(tag) + "_scheduler_multirow_errors_and_retained",
               snap, true, ok, detail);
+  }
+
+  // 8. Sequence cache integrated paths: radix branch mutation (>64 entries,
+  //    splits, merges, duplicate keys, nested prefixes, LRU eviction), queued
+  //    retry + scope epoch refresh, queued cancellation, completion & release.
+  {
+    const auto layout =
+        metallm::runtime::compile_prepared_state_layout(lm.model);
+    const std::size_t owner_cnt = layout.owners.size();
+    SequenceCachePool radix_pool(SequenceCachePool::Config{
+        .max_entries = 96,
+        .max_tokens_per_entry = 512,
+        .max_state_owners = std::max<std::size_t>(owner_cnt, 1U),
+        .max_checkpoints_per_owner = 8});
+    radix_pool.bind_state_layout(layout);
+    const auto id = metallm::inference::make_execution_identity(
+        lm.model, lm.tokenizer.get());
+
+    std::vector<std::uint32_t> tok_buf(256);
+    std::vector<std::uint64_t> cp_buf(std::max<std::size_t>(owner_cnt, 1U), 0);
+    std::vector<StateOwnerCheckpoint> owner_buf(owner_cnt);
+    std::array<CacheCandidate, 8> cands{};
+
+    bool radix_ok = true;
+    std::size_t hits = 0;
+    auto snap = measure_scenario([&] {
+      // Insert 110 mixed-length entries into a 96-entry pool to force splits,
+      // duplicate keys, nested prefixes, LRU evictions, and edge merges.
+      for (std::uint32_t i = 0; i < 110; ++i) {
+        const std::size_t len = 24U + (i % 8U) * 24U;
+        for (std::size_t t = 0; t < len; ++t) {
+          if (t < 16U) {
+            tok_buf[t] = static_cast<std::uint32_t>(100U + t);
+          } else if (i % 5U == 0 && t < 32U) {
+            tok_buf[t] = static_cast<std::uint32_t>(200U + t);  // nested/dup
+          } else {
+            tok_buf[t] = static_cast<std::uint32_t>(10000U + i * 256U + t);
+          }
+        }
+        for (std::size_t o = 0; o < owner_cnt; ++o) {
+          cp_buf[o] = len;
+          owner_buf[o] = StateOwnerCheckpoint{
+              .state_id = layout.owners[o].primary_state_id,
+              .processed_position = len,
+              .checkpoint_positions =
+                  (layout.owners[o].restore_rule ==
+                   metallm::runtime::StateRestoreRule::kSparseCheckpoint)
+                      ? std::span<const std::uint64_t>(&cp_buf[o], 1)
+                      : std::span<const std::uint64_t>{}};
+        }
+        auto pub = radix_pool.publish_shared_prefix(
+            "bench-scope", id,
+            SequenceCacheUpdate{
+                .cached_tokens = std::span(tok_buf.data(), len),
+                .processed_tokens = len,
+                .has_next_token_logits = (i % 3U == 0),
+                .retained_logits_slot =
+                    (i % 3U == 0) ? std::optional<std::uint32_t>(i % 4U)
+                                  : std::nullopt,
+                .state_owners = owner_buf,
+                .storage_generation = static_cast<std::uint64_t>(i + 1U)});
+        if (!pub) {
+          radix_ok = false;
+        }
+        std::size_t cand_n = 0;
+        std::uint64_t epoch = 0;
+        auto sel = radix_pool.select_and_pin(
+            {.prompt_tokens = std::span(tok_buf.data(), len),
+             .expected_identity = &id,
+             .sharing_scope = "bench-scope",
+             .out_candidates = cands,
+             .out_candidate_count = &cand_n,
+             .out_scope_epoch = &epoch});
+        if (sel.lease && sel.plan.resume_position > 0) {
+          ++hits;
+        }
+      }
+      // Evict remaining idle entries to exercise full radix teardown/merge.
+      (void)radix_pool.evict_idle();
+    });
+    hs.report(std::string(tag) + "_seqcache_radix_branch_mutation_evict", snap,
+              true, radix_ok && hits >= 100U && radix_pool.live_count() == 0U,
+              "hits=" + std::to_string(hits));
+  }
+
+  // 9. Integrated actual queued retry (free worker available, failed
+  //    post-selection reservation, smaller bypass barrier, unpinned eviction +
+  //    better match republication, queued cancellation, and zero-alloc retry).
+  {
+    const auto m_wait =
+        message(MessageRole::kUser, "diag-queued-waiter-long-prefix-prompt");
+    const auto m_bypass = message(MessageRole::kUser, "tiny-bypass");
+    const auto m_cancel_q = message(MessageRole::kUser, "diag-queued-cancel");
+    const auto m_gate_q = message(MessageRole::kUser, "diag-queued-gate");
+
+    auto encode_one = [&](const PromptMessage& pm) {
+      metallm::tokenizer::EncodingScratch enc_scratch;
+      std::vector<std::uint32_t> buf(256);
+      auto res = lm.tokenizer->encode_prompt(std::span(&pm, 1), {}, enc_scratch,
+                                             std::span<std::uint32_t>(buf));
+      buf.resize(res ? res->token_ids.size() : 0U);
+      return buf;
+    };
+    const std::vector<std::uint32_t> wait_ids = encode_one(m_wait);
+    const std::vector<std::uint32_t> bypass_ids = encode_one(m_bypass);
+    const std::vector<std::uint32_t> gate_ids = encode_one(m_gate_q);
+    const std::size_t old_len =
+        wait_ids.size() > 6U ? (wait_ids.size() / 2U) : 1U;
+
+    const std::uint32_t kWaitOut =
+        static_cast<std::uint32_t>(bypass_ids.size() + 64U);
+    const std::uint32_t kGateOut = kWaitOut + 20U;
+    const std::uint64_t gate_need = gate_ids.size() + kGateOut;
+    const std::uint64_t tight_budget =
+        gate_need + old_len + bypass_ids.size() + 8ULL;
+
+    auto q_pool = std::make_shared<SequenceCachePool>(16);
+    auto q_exec =
+        std::make_shared<ZeroAllocAsyncBatchExecutor>(short_reply, eos_id);
+    q_exec->max_in_flight_subs = 2;
+    q_exec->configure_multirow_targets({}, {}, gate_ids);
+
+    EngineConfig qcfg;
+    qcfg.model = lm.model;
+    qcfg.tokenizer = lm.tokenizer;
+    qcfg.worker_limit = 2;
+    qcfg.max_context_tokens =
+        std::min<std::uint64_t>(lm.model.max_context, 32768);
+    qcfg.max_active_sequence_tokens = tight_budget;
+    qcfg.max_batch_tokens = 64;
+    qcfg.max_in_flight_requests = 6;
+    qcfg.cache_pool = q_pool;
+    qcfg.batch_executor = q_exec;
+    auto q_eng = InferenceEngine::create(std::move(qcfg)).value();
+
+    const auto q_layout =
+        metallm::runtime::compile_prepared_state_layout(lm.model);
+    std::vector<StateOwnerCheckpoint> old_owners(q_layout.owners.size());
+    std::vector<std::uint64_t> old_cps(q_layout.owners.size(), old_len);
+    std::vector<StateOwnerCheckpoint> wait_owners(q_layout.owners.size());
+    std::vector<std::uint64_t> wait_cps(q_layout.owners.size(),
+                                        wait_ids.size());
+    for (std::size_t i = 0; i < q_layout.owners.size(); ++i) {
+      const bool sparse =
+          (q_layout.owners[i].restore_rule ==
+           metallm::runtime::StateRestoreRule::kSparseCheckpoint);
+      old_owners[i] = StateOwnerCheckpoint{
+          .state_id = q_layout.owners[i].primary_state_id,
+          .processed_position = old_len,
+          .checkpoint_positions =
+              sparse ? std::span<const std::uint64_t>(&old_cps[i], 1)
+                     : std::span<const std::uint64_t>{}};
+      wait_owners[i] = StateOwnerCheckpoint{
+          .state_id = q_layout.owners[i].primary_state_id,
+          .processed_position = wait_ids.size(),
+          .checkpoint_positions =
+              sparse ? std::span<const std::uint64_t>(&wait_cps[i], 1)
+                     : std::span<const std::uint64_t>{}};
+    }
+    GenerationOptions gate_opts{};
+    gate_opts.max_output_tokens = kGateOut;
+    GenerationOptions wait_opts{};
+    wait_opts.max_output_tokens = kWaitOut;
+    GenerationOptions bypass_opts{};
+    bypass_opts.max_output_tokens = 0;
+
+    bool ok = false;
+    auto snap = measure_scenario([&] {
+      auto pub_old = q_pool->publish_shared_prefix(
+          "q-scope", q_eng->execution_identity(),
+          SequenceCacheUpdate{
+              .cached_tokens = std::span(wait_ids.data(), old_len),
+              .processed_tokens = old_len,
+              .has_next_token_logits = false,
+              .state_owners = old_owners,
+              .storage_generation = 40});
+      q_exec->arm_gate_hold(/*on_project=*/true);
+      auto h_gate =
+          q_eng->generate(std::span(&m_gate_q, 1), {}, gate_opts).value();
+      const bool held = q_exec->wait_until_gate_held(std::chrono::seconds(5));
+      // Worker 1 is FREE, so `h_wait` runs selection against `pub_old`, fails
+      // token reservation after selection, drops its pin, and stays queued.
+      auto h_wait =
+          q_eng->generate(std::span(&m_wait, 1), {}, wait_opts, "q-scope")
+              .value();
+      // Smaller `h_bypass` bypasses `h_wait` onto free worker 1 and completes
+      // cleanly — deterministic barrier proving `h_wait` already attempted
+      // admission!
+      auto h_bypass =
+          q_eng->generate(std::span(&m_bypass, 1), {}, bypass_opts).value();
+      const auto& rb = h_bypass.wait();
+
+      auto h_canc =
+          q_eng->generate(std::span(&m_cancel_q, 1), {}, wait_opts, "q-scope")
+              .value();
+      h_canc.cancel();
+      const auto& rc = h_canc.wait();
+
+      // Prove `pub_old` is unpinned by evicting it, then publish a better
+      // match.
+      const bool evicted_old =
+          pub_old.has_value() && q_pool->evict_handle(*pub_old);
+      auto pub_new = q_pool->publish_shared_prefix(
+          "q-scope", q_eng->execution_identity(),
+          SequenceCacheUpdate{.cached_tokens = wait_ids,
+                              .processed_tokens = wait_ids.size(),
+                              .has_next_token_logits = true,
+                              .retained_logits_slot = 10U,
+                              .state_owners = wait_owners,
+                              .storage_generation = 44});
+      q_exec->release_gate();
+      (void)h_gate.wait();
+      while (h_wait.next_output(read_buf)) {
+      }
+      const auto& rw = h_wait.wait();
+      ok = held && pub_old.has_value() && evicted_old && pub_new.has_value() &&
+           rb.finish_reason == FinishReason::kTokenLimit &&
+           rc.finish_reason == FinishReason::kCancelled &&
+           rw.finish_reason == FinishReason::kEosToken &&
+           rw.resume_plan.shared_prefix_hit &&
+           rw.resume_plan.source_handle_id == *pub_new &&
+           rw.resume_plan.uses_retained_logits &&
+           rw.resume_plan.replay_tokens == 0U;
+    });
+    hs.report(std::string(tag) + "_seqcache_queued_retry_refresh_cancel", snap,
+              true, ok, "ok=" + std::to_string(ok));
   }
 }
 

@@ -343,6 +343,7 @@ struct GenerationRequest::Slot {
   std::array<char, kStatelessScopeCap> stateless_scope_buf{};
   std::size_t stateless_scope_len = 0;
   std::uint64_t private_cache_candidate_id = 0;
+  std::optional<std::size_t> private_known_match;
   std::string_view shared_prefix_scope_view;
   std::vector<std::uint32_t> generated_tokens;
   std::vector<char> assistant_text;
@@ -351,18 +352,20 @@ struct GenerationRequest::Slot {
   std::vector<std::string_view> stop_string_views;
   std::size_t active_stop_strings = 0;
 
-  // Per-turn cache handoff & reusable resume workspace.
-  ResumeWorkspace resume_workspace;
+  // Per-turn cache handoff.
   ResumePlan resume_plan;
   SequenceCachePool::Lease base_cache_lease;
 
   // Preallocated staging for zero-alloc on_state_update().
   bool has_staged_state = false;
+  bool staged_matches_prompt_prefix = false;
   std::vector<std::uint32_t> staged_cache_tokens;
   std::uint64_t staged_processed_tokens = 0;
   bool staged_has_next_token_logits = false;
+  std::optional<std::uint32_t> staged_retained_logits_slot;
   std::uint64_t staged_storage_generation = 0;
   std::uint64_t staged_backing_id = 0;
+  std::vector<std::uint32_t> staged_retained_blocks;
   std::vector<std::vector<std::uint64_t>> staged_checkpoints;
   std::vector<StateOwnerCheckpoint> staged_owners;
 
@@ -401,9 +404,12 @@ struct GenerationRequest::Slot {
     s.reserve(spec.max_stop_string_bytes);
   }
   stop_string_views.reserve(spec.max_stop_strings);
-  resume_workspace.reserve(std::max<std::size_t>(spec.max_state_owners, 16),
-                           spec.max_checkpoints_per_owner);
   staged_cache_tokens.reserve(spec.max_context_tokens);
+  const std::uint32_t block_tokens =
+      std::max<std::uint32_t>(1U, spec.kv_block_tokens);
+  const std::size_t max_blocks_per_seq = static_cast<std::size_t>(
+      (spec.max_context_tokens + block_tokens - 1ULL) / block_tokens);
+  staged_retained_blocks.reserve(max_blocks_per_seq);
   staged_checkpoints.resize(spec.max_state_owners);
   for (auto& cp : staged_checkpoints) {
     cp.reserve(spec.max_checkpoints_per_owner);
@@ -542,6 +548,7 @@ struct GenerationRequest::Pool {
     slot->stateless_prompt_len = 0;
     slot->stateless_scope_len = 0;
     slot->private_cache_candidate_id = 0;
+    slot->private_known_match.reset();
     slot->shared_prefix_scope_view = {};
     slot->generated_tokens.clear();
     slot->assistant_text.clear();
@@ -551,11 +558,14 @@ struct GenerationRequest::Pool {
     slot->resume_plan = ResumePlan{};
     slot->base_cache_lease = SequenceCachePool::Lease{};
     slot->has_staged_state = false;
+    slot->staged_matches_prompt_prefix = false;
     slot->staged_cache_tokens.clear();
     slot->staged_processed_tokens = 0;
     slot->staged_has_next_token_logits = false;
+    slot->staged_retained_logits_slot.reset();
     slot->staged_storage_generation = 0;
     slot->staged_backing_id = 0;
+    slot->staged_retained_blocks.clear();
     slot->staged_owners.clear();
     slot->max_output_tokens = 0;
     slot->effective_max_output_text_bytes = 0;
@@ -651,6 +661,7 @@ struct InferenceEngine::State : GenerationRequest::EngineOwner {
   std::shared_ptr<const tokenizer::PreparedTokenizer> tokenizer;
   std::shared_ptr<const runtime::PreparedModel> prepared_model;
   std::optional<runtime::LoadPlan> load_plan;
+  runtime::PreparedStateLayout state_layout;
   // Declared before `workers` so worker threads always join before unbinding.
   EngineBinding engine_binding;
   SequenceExecutionIdentity execution_identity;
@@ -735,6 +746,11 @@ struct InferenceEngine::State : GenerationRequest::EngineOwner {
         tokenizer(std::move(cfg.tokenizer)),
         prepared_model(std::move(cfg.prepared_model)),
         load_plan(std::move(cfg.load_plan)),
+        state_layout(
+            prepared_model
+                ? prepared_model->plan().state_layout()
+                : (load_plan ? load_plan->state_layout()
+                             : runtime::compile_prepared_state_layout(model))),
         engine_binding(std::move(binding)),
         execution_identity(make_execution_identity(model, tokenizer.get(),
                                                    prepared_model.get())),
@@ -757,7 +773,8 @@ struct InferenceEngine::State : GenerationRequest::EngineOwner {
                           static_cast<std::size_t>(spec.max_context_tokens),
                       .max_state_owners = spec.max_state_owners,
                       .max_checkpoints_per_owner =
-                          spec.max_checkpoints_per_owner})),
+                          spec.max_checkpoints_per_owner,
+                      .kv_block_tokens = spec.kv_block_tokens})),
         executor(cfg.batch_executor
                      ? nullptr
                      : (cfg.executor ? std::move(cfg.executor)
@@ -778,16 +795,21 @@ struct InferenceEngine::State : GenerationRequest::EngineOwner {
                           .total_session_bytes
                 : 0ULL) {
     this->state = this;
-    // Ensure externally-provided cache pools also pre-reserve storage at init.
+    execution_identity.state_layout_digest = state_layout.layout_digest;
+    // Ensure externally-provided cache pools also pre-reserve storage and bind
+    // the prepared state layout at init (zero steady-state allocations).
     cache_pool->reserve_storage(
         static_cast<std::size_t>(spec.max_context_tokens),
-        spec.max_state_owners, spec.max_checkpoints_per_owner);
+        spec.max_state_owners, spec.max_checkpoints_per_owner,
+        spec.kv_block_tokens);
+    cache_pool->bind_state_layout(state_layout);
 
     scheduler = std::make_unique<scheduler_internal::HostScheduler>(
         scheduler_internal::HostScheduler::Config{
             .model = &model,
             .prepared_model = prepared_model.get(),
             .load_plan = load_plan ? &*load_plan : nullptr,
+            .state_layout = &state_layout,
             .cache_pool = cache_pool.get(),
             .execution_identity = &execution_identity,
             .batch_executor = batch_executor,
@@ -945,6 +967,10 @@ struct Session::State {
   // pool slots stay unpinned and can always be evicted/reused in place under
   // cache pressure with zero heap allocations.
   std::uint64_t cache_handle_id = 0;
+  // True when `cache_handle_id`'s cached_tokens is verified to be a prefix of
+  // the committed `prompt.token_ids`, allowing `PromptFormatter`'s
+  // `reused_prefix_tokens` to skip comparing unchanged prefix tokens.
+  bool cache_handle_matches_committed_prefix = false;
   GenerationRequest::Slot* active_slot = nullptr;
 
   State(std::shared_ptr<InferenceEngine::State> eng, SessionBackingClaim claim,
@@ -1096,15 +1122,10 @@ HostStorageRequirements compute_host_storage_requirements(
   req.worker_decoder_bytes =
       per_worker_decoder * std::max<std::uint32_t>(1, spec.worker_limit);
 
-  const std::size_t ws_owners =
-      std::max<std::size_t>(spec.max_state_owners, 16);
-  const std::size_t ws_candidates = std::max<std::size_t>(
-      16, ws_owners * std::max<std::size_t>(1, spec.max_checkpoints_per_owner));
-  const std::uint64_t resume_workspace_bytes =
-      static_cast<std::uint64_t>(ws_owners) *
-          (sizeof(const models::StateSpec*) +
-           sizeof(std::pair<std::uint32_t, const StateOwnerCheckpoint*>)) +
-      static_cast<std::uint64_t>(ws_candidates) * sizeof(std::uint64_t);
+  const std::uint32_t block_tokens =
+      std::max<std::uint32_t>(1U, spec.kv_block_tokens);
+  const std::uint64_t max_blocks_per_seq =
+      (spec.max_context_tokens + block_tokens - 1ULL) / block_tokens;
 
   const std::uint64_t slot_ring = spec.max_output_queue_bytes;
   const std::uint64_t slot_prompt_tokens =
@@ -1120,13 +1141,13 @@ HostStorageRequirements compute_host_storage_requirements(
            spec.max_stop_string_bytes);
   const std::uint64_t slot_state_staging =
       spec.max_context_tokens * sizeof(std::uint32_t) +
+      max_blocks_per_seq * sizeof(std::uint32_t) +
       static_cast<std::uint64_t>(spec.max_state_owners) *
           (sizeof(std::vector<std::uint64_t>) + sizeof(StateOwnerCheckpoint) +
            spec.max_checkpoints_per_owner * sizeof(std::uint64_t));
   req.request_slot_bytes = sizeof(GenerationRequest::Slot) + slot_ring +
                            slot_prompt_tokens + slot_gen_tokens + slot_text +
-                           slot_stops + resume_workspace_bytes +
-                           slot_state_staging;
+                           slot_stops + slot_state_staging;
   const std::size_t slot_count =
       std::max<std::size_t>(1, spec.max_in_flight_requests);
   req.request_pool_bytes =
@@ -1135,18 +1156,40 @@ HostStorageRequirements compute_host_storage_requirements(
           (sizeof(std::unique_ptr<GenerationRequest::Slot>) +
            sizeof(std::uint32_t) + sizeof(GenerationRequest::Slot*));
 
+  const std::size_t cache_entries =
+      std::max<std::size_t>(1, spec.max_cache_entries);
   const std::size_t cache_cp_cap =
       std::max<std::size_t>(spec.max_checkpoints_per_owner, 8);
+  const std::size_t summary_cp_cap =
+      std::max<std::size_t>(cache_cp_cap * 2U, 16U);
   const std::uint64_t cache_entry_bytes =
       sizeof(SequenceCacheHandle) + sizeof(SequenceExecutionIdentity) +
       spec.max_context_tokens * sizeof(std::uint32_t) +
+      max_blocks_per_seq * sizeof(std::uint32_t) +
+      static_cast<std::uint64_t>(summary_cp_cap) * sizeof(std::uint64_t) +
       static_cast<std::uint64_t>(spec.max_state_owners) *
           (sizeof(StateOwnerCheckpoint) + sizeof(std::vector<std::uint64_t>) +
            cache_cp_cap * sizeof(std::uint64_t)) +
       128ULL +  // sharing_scope
       512ULL;   // execution_identity reserved strings
-  req.sequence_cache_bytes =
-      cache_entry_bytes * std::max<std::size_t>(1, spec.max_cache_entries);
+  // Scoped radix index: up to `cache_entries` scope partitions,
+  // `3 * cache_entries + 1` compressed radix nodes, and
+  // `cache_entries * summary_cp_cap` discrete edge checkpoint nodes.
+  const std::uint64_t radix_partition_bytes =
+      static_cast<std::uint64_t>(cache_entries) *
+      (sizeof(SequenceExecutionIdentity) + 128ULL + 512ULL + 48ULL);
+  const std::uint64_t radix_node_bytes =
+      static_cast<std::uint64_t>(cache_entries * 3U + 1U) * 64ULL;
+  const std::uint64_t radix_cp_bytes =
+      static_cast<std::uint64_t>(cache_entries) *
+      static_cast<std::uint64_t>(summary_cp_cap) * 24ULL;
+  const std::uint64_t publish_scratch_bytes =
+      static_cast<std::uint64_t>(
+          std::max<std::size_t>(spec.max_state_owners, 1)) *
+      (sizeof(void*) + (cache_cp_cap + 1U) * sizeof(std::uint64_t));
+  req.sequence_cache_bytes = cache_entry_bytes * cache_entries +
+                             radix_partition_bytes + radix_node_bytes +
+                             radix_cp_bytes + publish_scratch_bytes;
   req.scheduler_bytes = scheduler_internal::compute_scheduler_host_bytes(spec);
 
   req.steady_state_pool_bytes =
@@ -1315,15 +1358,20 @@ class LiveTurnSink final : public TurnExecutionSink {
 
   void on_state_update(const SequenceCacheUpdate& update) override {
     if (update.cached_tokens.size() > slot_.staged_cache_tokens.capacity() ||
-        update.state_owners.size() > slot_.staged_checkpoints.size()) {
+        update.state_owners.size() > slot_.staged_checkpoints.size() ||
+        update.retained_block_ids.size() >
+            slot_.staged_retained_blocks.capacity()) {
       return;  // Exceeds reserved staging capacity; skip update safely.
     }
     slot_.staged_cache_tokens.assign(update.cached_tokens.begin(),
                                      update.cached_tokens.end());
     slot_.staged_processed_tokens = update.processed_tokens;
     slot_.staged_has_next_token_logits = update.has_next_token_logits;
+    slot_.staged_retained_logits_slot = update.retained_logits_slot;
     slot_.staged_storage_generation = update.storage_generation;
     slot_.staged_backing_id = update.backing_id;
+    slot_.staged_retained_blocks.assign(update.retained_block_ids.begin(),
+                                        update.retained_block_ids.end());
     slot_.staged_owners.clear();
     for (std::size_t i = 0; i < update.state_owners.size(); ++i) {
       const auto& src = update.state_owners[i];
@@ -1340,6 +1388,7 @@ class LiveTurnSink final : public TurnExecutionSink {
           .checkpoint_positions = cp_buf,
           .earliest_retained_position = src.earliest_retained_position});
     }
+    slot_.staged_matches_prompt_prefix = false;
     slot_.has_staged_state = true;
   }
 
@@ -1460,6 +1509,7 @@ class LiveTurnSink final : public TurnExecutionSink {
 struct SessionFinalizeOutcome {
   bool turn_committed = false;
   bool cache_stored = false;
+  bool retained_logits_stored = false;
 };
 
 // Commits or rolls back session state on turn completion (zero allocations).
@@ -1472,9 +1522,9 @@ SessionFinalizeOutcome finalize_session_slot(GenerationRequest::Slot& slot,
   }
   auto& sess = *slot.session;
 
+  std::uint64_t prev_private_id = 0;
   std::optional<std::uint64_t> new_private_id;
   if (should_commit && slot.has_staged_state) {
-    std::uint64_t prev_private_id = 0;
     {
       const std::scoped_lock lock(sess.mutex);
       prev_private_id = sess.cache_handle_id;
@@ -1483,15 +1533,21 @@ SessionFinalizeOutcome finalize_session_slot(GenerationRequest::Slot& slot,
         .cached_tokens = slot.staged_cache_tokens,
         .processed_tokens = slot.staged_processed_tokens,
         .has_next_token_logits = slot.staged_has_next_token_logits,
+        .retained_logits_slot = slot.staged_retained_logits_slot,
         .state_owners = slot.staged_owners,
         .storage_generation = slot.staged_storage_generation,
-        .backing_id = slot.staged_backing_id};
+        .backing_id = slot.staged_backing_id,
+        .retained_block_ids = slot.staged_retained_blocks};
     new_private_id = engine.cache_pool->store_private(engine.execution_identity,
                                                       update, prev_private_id);
+  } else if (should_commit) {
+    const std::scoped_lock lock(sess.mutex);
+    prev_private_id = sess.cache_handle_id;
   }
 
   bool did_commit = false;
   bool cache_stored = false;
+  bool retained_logits_stored = false;
   {
     const std::scoped_lock lock(sess.mutex);
     if (should_commit && !sess.closed) {
@@ -1516,7 +1572,27 @@ SessionFinalizeOutcome finalize_session_slot(GenerationRequest::Slot& slot,
                                        gen_ids.begin(), gen_ids.end());
           if (new_private_id.has_value()) {
             sess.cache_handle_id = *new_private_id;
+            if (slot.staged_matches_prompt_prefix) {
+              sess.cache_handle_matches_committed_prefix = true;
+            } else {
+              const auto& committed = sess.prompt.token_ids;
+              const auto& cached = slot.staged_cache_tokens;
+              sess.cache_handle_matches_committed_prefix =
+                  cached.size() <= committed.size() &&
+                  (cached.empty() ||
+                   std::memcmp(cached.data(), committed.data(),
+                               cached.size() * sizeof(std::uint32_t)) == 0);
+            }
             cache_stored = true;
+            retained_logits_stored =
+                slot.staged_has_next_token_logits &&
+                slot.staged_retained_logits_slot.has_value();
+          } else {
+            // Committed history advanced beyond any superseded private state.
+            // Clear the private handle association rather than leaving a
+            // superseded entry attached to the session.
+            sess.cache_handle_id = 0;
+            sess.cache_handle_matches_committed_prefix = false;
           }
           sess.has_active_undo = false;
           sess.has_staged_turn = false;
@@ -1540,9 +1616,18 @@ SessionFinalizeOutcome finalize_session_slot(GenerationRequest::Slot& slot,
   }
   if (!did_commit && new_private_id.has_value()) {
     (void)engine.cache_pool->evict_handle(*new_private_id);
+  } else if (did_commit && prev_private_id != 0 &&
+             (!new_private_id.has_value() ||
+              prev_private_id != *new_private_id)) {
+    // Retire superseded unpinned private snapshot immediately so its backing
+    // slice, private KV blocks, and retained-logits slot return to the unified
+    // O(1) free lists without waiting for pool saturation.
+    (void)engine.cache_pool->evict_handle(prev_private_id);
   }
-  return SessionFinalizeOutcome{.turn_committed = did_commit,
-                                .cache_stored = cache_stored};
+  return SessionFinalizeOutcome{
+      .turn_committed = did_commit,
+      .cache_stored = cache_stored,
+      .retained_logits_stored = retained_logits_stored};
 }
 
 void cancel_slot(InferenceEngine::State& eng, GenerationRequest::Slot* slot) {
@@ -1617,7 +1702,8 @@ void stage_batch_state_update(
     return;
   }
   if (!scheduler.copy_confirmed_state_owners(worker_idx, slot.staged_owners,
-                                             slot.staged_checkpoints)) {
+                                             slot.staged_checkpoints,
+                                             &slot.staged_retained_blocks)) {
     slot.has_staged_state = false;
     return;
   }
@@ -1632,8 +1718,10 @@ void stage_batch_state_update(
   }
   slot.staged_processed_tokens = static_cast<std::uint64_t>(total_toks);
   slot.staged_has_next_token_logits = terminal_ev.final_has_next_token_logits;
+  slot.staged_retained_logits_slot = terminal_ev.final_retained_logits_slot;
   slot.staged_storage_generation = terminal_ev.final_storage_generation;
   slot.staged_backing_id = terminal_ev.final_backing_id;
+  slot.staged_matches_prompt_prefix = true;
   slot.has_staged_state = true;
 }
 
@@ -1658,8 +1746,8 @@ void InferenceEngine::State::enqueue_slot(GenerationRequest::Slot* slot) {
       .prompt_tokens = prompt_tokens,
       .max_output_tokens = slot->max_output_tokens,
       .private_cache_candidate_id = slot->private_cache_candidate_id,
+      .private_known_match = slot->private_known_match,
       .shared_prefix_scope = slot->shared_prefix_scope_view,
-      .resume_workspace = &slot->resume_workspace,
       .resume_plan_out = &slot->resume_plan,
       .base_cache_lease_out = &slot->base_cache_lease});
 }
@@ -1702,7 +1790,8 @@ void InferenceEngine::State::worker_loop(std::uint32_t worker_idx) {
       prepared_active_use = prepared_model->acquire_active_use();
     }
 
-    auto finish_worker_accounting = [&](bool committed_to_cache) {
+    auto finish_worker_accounting = [&](bool committed_to_cache,
+                                        bool committed_retained_logits) {
       // Clear slot->session and release active turn capacity BEFORE publishing
       // completion while the caller's GenerationRequest still pins
       // InferenceEngine::State, guaranteeing no self-join and immediate
@@ -1711,7 +1800,8 @@ void InferenceEngine::State::worker_loop(std::uint32_t worker_idx) {
       slot->session.reset();
       prepared_active_use.release();
       slot->exec_phase = SlotExecPhase::kDone;
-      scheduler->release_turn(worker_idx, committed_to_cache);
+      scheduler->release_turn(worker_idx, committed_to_cache,
+                              committed_retained_logits);
       request_pool->publish_completion_and_release_ref(slot);
     };
 
@@ -1745,7 +1835,8 @@ void InferenceEngine::State::worker_loop(std::uint32_t worker_idx) {
       slot->result.turn_committed =
           finalize_session_slot(*slot, *this, /*should_commit=*/false)
               .turn_committed;
-      finish_worker_accounting(/*committed_to_cache=*/false);
+      finish_worker_accounting(/*committed_to_cache=*/false,
+                               /*committed_retained_logits=*/false);
       continue;
     }
 
@@ -1836,7 +1927,7 @@ void InferenceEngine::State::worker_loop(std::uint32_t worker_idx) {
         finalize_session_slot(*slot, *this, should_commit);
     slot->result.turn_committed = fin.turn_committed;
 
-    finish_worker_accounting(fin.cache_stored);
+    finish_worker_accounting(fin.cache_stored, fin.retained_logits_stored);
   }
 }
 
@@ -1999,6 +2090,7 @@ Result<GenerationRequest> Session::submit(tokenizer::PromptMessage user_message,
       std::min<std::uint64_t>(spec.max_output_text_bytes, raw_reply_bound));
 
   std::uint64_t private_cache_id = 0;
+  bool private_matches_prefix = false;
   std::string_view shared_scope;
   std::size_t max_queue_bytes = 64U << 10U;
   GenerationRequest::Slot* slot = nullptr;
@@ -2058,6 +2150,7 @@ Result<GenerationRequest> Session::submit(tokenizer::PromptMessage user_message,
     session->has_staged_turn = true;
     session->active_slot = slot;
     private_cache_id = session->cache_handle_id;
+    private_matches_prefix = session->cache_handle_matches_committed_prefix;
     shared_scope = session->shared_prefix_scope;
   }
 
@@ -2118,6 +2211,10 @@ Result<GenerationRequest> Session::submit(tokenizer::PromptMessage user_message,
   slot->resume_plan.replay_tokens = prompt_ids.size();
   slot->resume_plan.full_recompute = true;
   slot->private_cache_candidate_id = private_cache_id;
+  slot->private_known_match =
+      (private_cache_id != 0 && private_matches_prefix)
+          ? std::optional<std::size_t>(session->prompt.reused_prefix_tokens)
+          : std::nullopt;
   slot->shared_prefix_scope_view = shared_scope;
 
   METALLM_DIAG_PHASE(kSchedule);
@@ -2172,6 +2269,7 @@ void Session::close() {
       eng = state_->engine;
     }
     state_->cache_handle_id = 0;
+    state_->cache_handle_matches_committed_prefix = false;
   }
   if (active != nullptr && eng) {
     cancel_slot(*eng, active);
@@ -2545,7 +2643,12 @@ Result<std::shared_ptr<InferenceEngine>> InferenceEngine::create(
       .max_stop_tokens = eff_stop_tokens,
       .max_batch_tokens = eff_batch_tokens,
       .max_in_flight_submissions = eff_sub_slots,
-      .max_scratch_placements = eff_scratch_placements};
+      .max_scratch_placements = eff_scratch_placements,
+      .kv_block_tokens =
+          planned_host != nullptr ? planned_host->kv_block_tokens : 16U,
+      .max_retained_logits_slots = planned_host != nullptr
+                                       ? planned_host->max_retained_logits_slots
+                                       : 0U};
   const HostStorageRequirements reqs = compute_host_storage_requirements(spec);
   if (planned_load != nullptr &&
       reqs.total_host_bytes >
@@ -2838,6 +2941,7 @@ Result<GenerationRequest> InferenceEngine::generate(
   slot->resume_plan.replay_tokens = prompt_len;
   slot->resume_plan.full_recompute = true;
   slot->private_cache_candidate_id = 0;
+  slot->private_known_match.reset();
   slot->stateless_scope_len = shared_prefix_scope.size();
   if (slot->stateless_scope_len > 0) {
     std::memcpy(slot->stateless_scope_buf.data(), shared_prefix_scope.data(),

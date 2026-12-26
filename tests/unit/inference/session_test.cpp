@@ -518,13 +518,11 @@ TEST(SessionContractTest,
 
 TEST(ResumeSelectionTest,
      EnforcesModelSpecificStateRulesLogitReplayAndUnprocessedFinalToken) {
-  ResumeWorkspace ws;
-  ws.reserve(16, 16);
-
   // 1. Qwen3 full-history KV: truncates freely to common prefix, respects
   // processed_tokens < cached_tokens.size() and final-token logit replay rule.
   {
     ResolvedModel qwen3;
+    qwen3.family = "qwen3";
     qwen3.state = {
         StateSpec{.id = 0,
                   .component = models::ComponentKind::kTextDecoder,
@@ -534,42 +532,73 @@ TEST(ResumeSelectionTest,
                   .reset_token_id = std::nullopt,
                   .geometry = models::FullHistoryKvState{8, 128, 128, true},
                   .alias_of_state = std::nullopt}};
+    SequenceCachePool pool(
+        SequenceCachePool::Config{.max_entries = 8,
+                                  .max_tokens_per_entry = 64,
+                                  .max_state_owners = 4,
+                                  .max_checkpoints_per_owner = 8});
+    pool.bind_state_layout(runtime::compile_prepared_state_layout(qwen3));
+    const SequenceExecutionIdentity id = make_execution_identity(qwen3);
+
     const std::array<std::uint32_t, 5> cached_toks = {10, 20, 30, 40, 50};
     const std::array<StateOwnerCheckpoint, 1> owners = {StateOwnerCheckpoint{
         .state_id = 0, .processed_position = 4, .checkpoint_positions = {}}};
-    SequenceCacheHandle cache;
-    cache.handle_id = 1;
-    cache.cached_tokens = cached_toks;
-    cache.processed_tokens = 4;
-    cache.has_next_token_logits = false;
-    cache.state_owners = owners;
+    SequenceCacheUpdate upd{.cached_tokens = cached_toks,
+                            .processed_tokens = 4,
+                            .has_next_token_logits = false,
+                            .state_owners = owners,
+                            .storage_generation = 1};
+    const auto h_no_logits = pool.store_private(id, upd);
+    ASSERT_TRUE(h_no_logits.has_value());
+    const std::uint64_t h_no_logits_id = h_no_logits.value_or(0);
 
     // Unprocessed 5th token cannot be treated as cached state.
     const std::array<std::uint32_t, 6> p1 = {10, 20, 30, 40, 50, 60};
-    const ResumePlan rp1 = select_resume_position(qwen3, p1, &cache, ws);
-    EXPECT_EQ(rp1.common_prefix_tokens, 4U);
-    EXPECT_EQ(rp1.resume_position, 4U);
-    EXPECT_EQ(rp1.replay_tokens, 2U);
+    const auto rp1 = pool.select_and_pin({.prompt_tokens = p1,
+                                          .expected_identity = &id,
+                                          .private_handle_id = h_no_logits_id});
+    EXPECT_TRUE(rp1.lease);
+    EXPECT_EQ(rp1.plan.common_prefix_tokens, 4U);
+    EXPECT_EQ(rp1.plan.resume_position, 4U);
+    EXPECT_EQ(rp1.plan.replay_tokens, 2U);
+    EXPECT_FALSE(rp1.plan.uses_retained_logits);
 
     // Exact full hit without retained logits must replay at least the final
     // token!
     const std::array<std::uint32_t, 4> p2 = {10, 20, 30, 40};
-    const ResumePlan rp2 = select_resume_position(qwen3, p2, &cache, ws);
-    EXPECT_EQ(rp2.common_prefix_tokens, 4U);
-    EXPECT_EQ(rp2.resume_position, 3U);
-    EXPECT_EQ(rp2.replay_tokens, 1U);
+    const auto rp2 = pool.select_and_pin({.prompt_tokens = p2,
+                                          .expected_identity = &id,
+                                          .private_handle_id = h_no_logits_id});
+    EXPECT_TRUE(rp2.lease);
+    EXPECT_EQ(rp2.plan.common_prefix_tokens, 4U);
+    EXPECT_EQ(rp2.plan.resume_position, 3U);
+    EXPECT_EQ(rp2.plan.replay_tokens, 1U);
+    EXPECT_FALSE(rp2.plan.uses_retained_logits);
 
-    // With retained logits, full hit resumes at 4 with 0 replay.
-    cache.has_next_token_logits = true;
-    const ResumePlan rp3 = select_resume_position(qwen3, p2, &cache, ws);
-    EXPECT_EQ(rp3.resume_position, 4U);
-    EXPECT_EQ(rp3.replay_tokens, 0U);
+    // With retained logits (and independent slot ID), full hit resumes at 4
+    // with 0 replay.
+    upd.has_next_token_logits = true;
+    upd.retained_logits_slot = 3U;
+    const auto h_with_logits = pool.store_private(id, upd);
+    ASSERT_TRUE(h_with_logits.has_value());
+    const auto rp3 =
+        pool.select_and_pin({.prompt_tokens = p2,
+                             .expected_identity = &id,
+                             .private_handle_id = h_with_logits.value_or(0)});
+    EXPECT_TRUE(rp3.lease);
+    EXPECT_EQ(rp3.plan.resume_position, 4U);
+    EXPECT_EQ(rp3.plan.replay_tokens, 0U);
+    EXPECT_TRUE(rp3.plan.uses_retained_logits);
+    EXPECT_EQ(rp3.plan.retained_logits_slot, std::optional<std::uint32_t>(3U));
   }
 
-  // 2. Gemma 4 sliding-window + global KV: truncating back past the retained
-  // ring buffer window is rejected unless a checkpoint exists at that position.
+  // 2. Gemma 4 sliding-window + global KV + alias: truncating back past the
+  // retained ring buffer window is rejected unless a checkpoint exists at that
+  // position; alias layers inherit their primary owner without requiring a
+  // separate owner record.
   {
     ResolvedModel gemma4;
+    gemma4.family = "gemma4";
     gemma4.state = {
         StateSpec{
             .id = 0,
@@ -587,7 +616,22 @@ TEST(ResumeSelectionTest,
                   .reset = StateResetPolicy::kZeroFill,
                   .reset_token_id = std::nullopt,
                   .geometry = models::FullHistoryKvState{4, 256, 256, false},
-                  .alias_of_state = std::nullopt}};
+                  .alias_of_state = std::nullopt},
+        StateSpec{.id = 2,
+                  .component = models::ComponentKind::kTextDecoder,
+                  .layer = 2,
+                  .role = StateRole::kKeyValueCache,
+                  .reset = StateResetPolicy::kZeroFill,
+                  .reset_token_id = std::nullopt,
+                  .geometry = models::FullHistoryKvState{4, 256, 256, false},
+                  .alias_of_state = 1U}};
+    SequenceCachePool pool(
+        SequenceCachePool::Config{.max_entries = 8,
+                                  .max_tokens_per_entry = 64,
+                                  .max_state_owners = 4,
+                                  .max_checkpoints_per_owner = 8});
+    pool.bind_state_layout(runtime::compile_prepared_state_layout(gemma4));
+    const SequenceExecutionIdentity id = make_execution_identity(gemma4);
 
     const std::array<std::uint32_t, 8> cached_toks = {1, 2, 3, 4, 5, 6, 7, 8};
     std::array<StateOwnerCheckpoint, 2> owners = {
@@ -598,34 +642,57 @@ TEST(ResumeSelectionTest,
         StateOwnerCheckpoint{.state_id = 1,
                              .processed_position = 8,
                              .checkpoint_positions = {}}};
-    SequenceCacheHandle cache;
-    cache.handle_id = 2;
-    cache.cached_tokens = cached_toks;
-    cache.processed_tokens = 8;
-    cache.state_owners = owners;
+    SequenceCacheUpdate upd{.cached_tokens = cached_toks,
+                            .processed_tokens = 8,
+                            .has_next_token_logits = false,
+                            .state_owners = owners,
+                            .storage_generation = 1};
+    const auto h_no_cp = pool.store_private(id, upd);
+    ASSERT_TRUE(h_no_cp.has_value());
+    const std::uint64_t h_no_cp_id = h_no_cp.value_or(0);
 
     // Prompt diverges at token 6 (common prefix 6): sliding window at 6 needs
     // [2, 6), but earliest_retained_position is 4 -> cannot truncate!
     const std::array<std::uint32_t, 7> diverged = {1, 2, 3, 4, 5, 6, 99};
-    const ResumePlan rp_no_cp =
-        select_resume_position(gemma4, diverged, &cache, ws);
-    EXPECT_TRUE(rp_no_cp.full_recompute);
-    EXPECT_EQ(rp_no_cp.resume_position, 0U);
+    const auto rp_no_cp =
+        pool.select_and_pin({.prompt_tokens = diverged,
+                             .expected_identity = &id,
+                             .private_handle_id = h_no_cp_id});
+    EXPECT_FALSE(rp_no_cp.lease);
+    EXPECT_TRUE(rp_no_cp.plan.full_recompute);
+    EXPECT_EQ(rp_no_cp.plan.resume_position, 0U);
+
+    // Prompt extending past 8 (match 8): sliding window at 8 needs [4, 8),
+    // which is retained -> resumes at 8 cleanly!
+    const std::array<std::uint32_t, 9> extended = {1, 2, 3, 4, 5, 6, 7, 8, 99};
+    const auto rp_win_ok =
+        pool.select_and_pin({.prompt_tokens = extended,
+                             .expected_identity = &id,
+                             .private_handle_id = h_no_cp_id});
+    EXPECT_TRUE(rp_win_ok.lease);
+    EXPECT_EQ(rp_win_ok.plan.resume_position, 8U);
+    EXPECT_EQ(rp_win_ok.plan.replay_tokens, 1U);
 
     // If an explicit checkpoint was saved at 5, resumes cleanly at 5!
     const std::array<std::uint64_t, 1> cp5 = {5};
     owners[0].checkpoint_positions = cp5;
-    const ResumePlan rp_cp =
-        select_resume_position(gemma4, diverged, &cache, ws);
-    EXPECT_FALSE(rp_cp.full_recompute);
-    EXPECT_EQ(rp_cp.resume_position, 5U);
-    EXPECT_EQ(rp_cp.replay_tokens, 2U);
+    const auto h_cp = pool.store_private(id, upd);
+    ASSERT_TRUE(h_cp.has_value());
+    const auto rp_cp =
+        pool.select_and_pin({.prompt_tokens = diverged,
+                             .expected_identity = &id,
+                             .private_handle_id = h_cp.value_or(0)});
+    EXPECT_TRUE(rp_cp.lease);
+    EXPECT_FALSE(rp_cp.plan.full_recompute);
+    EXPECT_EQ(rp_cp.plan.resume_position, 5U);
+    EXPECT_EQ(rp_cp.plan.replay_tokens, 2U);
   }
 
   // 3. Qwen4 hybrid linear recurrent/conv/PLE + QSA KV: fixed-size states
   // NEVER truncate arbitrarily and resume only at mutually-agreed checkpoints.
   {
     ResolvedModel qwen4;
+    qwen4.family = "qwen4";
     qwen4.state = {
         StateSpec{.id = 0,
                   .component = models::ComponentKind::kTextDecoder,
@@ -651,6 +718,13 @@ TEST(ResumeSelectionTest,
                   .reset_token_id = std::nullopt,
                   .geometry = models::FullHistoryKvState{4, 128, 128, true},
                   .alias_of_state = std::nullopt}};
+    SequenceCachePool pool(
+        SequenceCachePool::Config{.max_entries = 8,
+                                  .max_tokens_per_entry = 64,
+                                  .max_state_owners = 4,
+                                  .max_checkpoints_per_owner = 8});
+    pool.bind_state_layout(runtime::compile_prepared_state_layout(qwen4));
+    const SequenceExecutionIdentity id = make_execution_identity(qwen4);
 
     const std::array<std::uint32_t, 10> cached_toks = {1, 2, 3, 4, 5,
                                                        6, 7, 8, 9, 10};
@@ -666,19 +740,24 @@ TEST(ResumeSelectionTest,
         StateOwnerCheckpoint{.state_id = 2,
                              .processed_position = 10,
                              .checkpoint_positions = {}}};
-    SequenceCacheHandle cache;
-    cache.handle_id = 3;
-    cache.cached_tokens = cached_toks;
-    cache.processed_tokens = 10;
-    cache.state_owners = owners;
+    const auto h = pool.store_private(
+        id, SequenceCacheUpdate{.cached_tokens = cached_toks,
+                                .processed_tokens = 10,
+                                .has_next_token_logits = false,
+                                .state_owners = owners,
+                                .storage_generation = 1});
+    ASSERT_TRUE(h.has_value());
 
     // Common prefix is 8: owner 1 has checkpoint at 7, owner 0 only has 4 and
     // 10 -> mutually agreed resume position MUST be 4!
     const std::array<std::uint32_t, 9> prompt = {1, 2, 3, 4, 5, 6, 7, 8, 99};
-    const ResumePlan rp = select_resume_position(qwen4, prompt, &cache, ws);
-    EXPECT_EQ(rp.common_prefix_tokens, 8U);
-    EXPECT_EQ(rp.resume_position, 4U);
-    EXPECT_EQ(rp.replay_tokens, 5U);
+    const auto rp = pool.select_and_pin({.prompt_tokens = prompt,
+                                         .expected_identity = &id,
+                                         .private_handle_id = h.value_or(0)});
+    EXPECT_TRUE(rp.lease);
+    EXPECT_EQ(rp.plan.common_prefix_tokens, 8U);
+    EXPECT_EQ(rp.plan.resume_position, 4U);
+    EXPECT_EQ(rp.plan.replay_tokens, 5U);
   }
 }
 
@@ -787,9 +866,6 @@ TEST(SessionCacheHandoffTest,
 
 TEST(ResumeSelectionTest,
      ShorterPromptDoesNotReuseLogitsFromLongerPositionAndEnforcesIdentity) {
-  ResumeWorkspace ws;
-  ws.reserve(16, 16);
-
   ResolvedModel qwen3;
   qwen3.artifact.manifest.id.hex = std::string(64, 'a');
   qwen3.family = "qwen3";
@@ -806,31 +882,15 @@ TEST(ResumeSelectionTest,
   const std::array<std::uint32_t, 7> cached_toks = {10, 20, 30, 40, 50, 60, 70};
   const std::array<StateOwnerCheckpoint, 1> owners = {StateOwnerCheckpoint{
       .state_id = 0, .processed_position = 7, .checkpoint_positions = {}}};
-  SequenceCacheHandle cache;
-  cache.handle_id = 10;
-  cache.cached_tokens = cached_toks;
-  cache.processed_tokens = 7;
-  cache.has_next_token_logits = true;
-  cache.state_owners = owners;
+  const auto layout = runtime::compile_prepared_state_layout(qwen3);
 
-  // Shorter 6-token prompt matches cached prefix, but retained logits belong to
-  // position 7, NOT position 6 -> must back up to 5 and replay 1 token.
-  const std::array<std::uint32_t, 6> shorter = {10, 20, 30, 40, 50, 60};
-  const ResumePlan rp_short =
-      select_resume_position(qwen3, shorter, &cache, ws);
-  EXPECT_EQ(rp_short.common_prefix_tokens, 6U);
-  EXPECT_EQ(rp_short.resume_position, 5U);
-  EXPECT_EQ(rp_short.replay_tokens, 1U);
-  EXPECT_FALSE(rp_short.full_recompute);
+  SequenceCachePool pool(
+      SequenceCachePool::Config{.max_entries = 16,
+                                .max_tokens_per_entry = 64,
+                                .max_state_owners = 4,
+                                .max_checkpoints_per_owner = 8});
+  pool.bind_state_layout(layout);
 
-  // Exact 7-token match at processed_tokens retains zero-replay hit.
-  const ResumePlan rp_exact =
-      select_resume_position(qwen3, cache.cached_tokens, &cache, ws);
-  EXPECT_EQ(rp_exact.resume_position, 7U);
-  EXPECT_EQ(rp_exact.replay_tokens, 0U);
-
-  // Pool shared prefix matching enforces compatible execution identity.
-  SequenceCachePool pool;
   const SequenceExecutionIdentity id_a{
       .artifact_id = qwen3.artifact.manifest.id,
       .selection = qwen3.selection,
@@ -838,49 +898,88 @@ TEST(ResumeSelectionTest,
       .tokenizer_derived_id = "tok-v1",
       .implementation_id = "metal.qwen3",
       .implementation_version = 1,
-      .device_registry_id = 42};
+      .device_registry_id = 42,
+      .state_layout_digest = layout.layout_digest};
   const SequenceCacheUpdate upd{.cached_tokens = cached_toks,
                                 .processed_tokens = 7,
                                 .has_next_token_logits = true,
+                                .retained_logits_slot = 0U,
                                 .state_owners = owners,
                                 .storage_generation = 1};
   auto pub_bound = pool.publish_shared_prefix("project", id_a, upd);
   ASSERT_TRUE(pub_bound);
+
+  // Shorter 6-token prompt matches cached prefix, but retained logits belong to
+  // position 7, NOT position 6 -> must back up to 5 and replay 1 token.
+  const std::array<std::uint32_t, 6> shorter = {10, 20, 30, 40, 50, 60};
+  const auto rp_short = pool.select_and_pin({.prompt_tokens = shorter,
+                                             .expected_identity = &id_a,
+                                             .sharing_scope = "project"});
+  ASSERT_TRUE(rp_short.lease);
+  EXPECT_EQ(rp_short.lease.handle_id(), *pub_bound);
+  EXPECT_EQ(rp_short.plan.common_prefix_tokens, 6U);
+  EXPECT_EQ(rp_short.plan.resume_position, 5U);
+  EXPECT_EQ(rp_short.plan.replay_tokens, 1U);
+  EXPECT_FALSE(rp_short.plan.full_recompute);
+  EXPECT_FALSE(rp_short.plan.uses_retained_logits);
+
+  // Exact 7-token match at processed_tokens retains zero-replay hit.
+  const auto rp_exact = pool.select_and_pin({.prompt_tokens = cached_toks,
+                                             .expected_identity = &id_a,
+                                             .sharing_scope = "project"});
+  ASSERT_TRUE(rp_exact.lease);
+  EXPECT_EQ(rp_exact.plan.resume_position, 7U);
+  EXPECT_EQ(rp_exact.plan.replay_tokens, 0U);
+  EXPECT_TRUE(rp_exact.plan.uses_retained_logits);
+  EXPECT_EQ(rp_exact.plan.retained_logits_slot,
+            std::optional<std::uint32_t>(0U));
+
   // Unbound entry (empty execution identity) must never satisfy shared lookups.
   const SequenceExecutionIdentity empty_id{};
   auto pub_unbound = pool.publish_shared_prefix("unbound-scope", empty_id, upd);
   ASSERT_TRUE(pub_unbound);
-  EXPECT_FALSE(
-      pool.find_shared_prefix(qwen3, "unbound-scope", shorter, id_a, ws));
-
-  // Exact compatible model & identity hits.
-  auto hit = pool.find_shared_prefix(qwen3, "project", shorter, id_a, ws);
-  EXPECT_TRUE(hit);
-  EXPECT_EQ(hit.handle_id(), *pub_bound);
+  EXPECT_FALSE(pool.select_and_pin({.prompt_tokens = shorter,
+                                    .expected_identity = &id_a,
+                                    .sharing_scope = "unbound-scope"})
+                   .lease);
 
   // Different artifact ID with identical state topology misses.
-  ResolvedModel other_artifact = qwen3;
-  other_artifact.artifact.manifest.id.hex = std::string(64, 'b');
   SequenceExecutionIdentity other_id = id_a;
-  other_id.artifact_id = other_artifact.artifact.manifest.id;
-  EXPECT_FALSE(pool.find_shared_prefix(other_artifact, "project", shorter,
-                                       other_id, ws));
+  other_id.artifact_id.hex = std::string(64, 'b');
+  EXPECT_FALSE(pool.select_and_pin({.prompt_tokens = shorter,
+                                    .expected_identity = &other_id,
+                                    .sharing_scope = "project"})
+                   .lease);
 
-  // Different tokenizer derived ID, implementation or device misses.
+  // Different tokenizer derived ID, implementation, device, or state layout
+  // digest misses.
   SequenceExecutionIdentity diff_tok = id_a;
   diff_tok.tokenizer_derived_id = "tok-v2";
-  EXPECT_FALSE(
-      pool.find_shared_prefix(qwen3, "project", shorter, diff_tok, ws));
+  EXPECT_FALSE(pool.select_and_pin({.prompt_tokens = shorter,
+                                    .expected_identity = &diff_tok,
+                                    .sharing_scope = "project"})
+                   .lease);
 
   SequenceExecutionIdentity diff_impl = id_a;
   diff_impl.implementation_version = 2;
-  EXPECT_FALSE(
-      pool.find_shared_prefix(qwen3, "project", shorter, diff_impl, ws));
+  EXPECT_FALSE(pool.select_and_pin({.prompt_tokens = shorter,
+                                    .expected_identity = &diff_impl,
+                                    .sharing_scope = "project"})
+                   .lease);
 
   SequenceExecutionIdentity diff_dev = id_a;
   diff_dev.device_registry_id = 99;
-  EXPECT_FALSE(
-      pool.find_shared_prefix(qwen3, "project", shorter, diff_dev, ws));
+  EXPECT_FALSE(pool.select_and_pin({.prompt_tokens = shorter,
+                                    .expected_identity = &diff_dev,
+                                    .sharing_scope = "project"})
+                   .lease);
+
+  SequenceExecutionIdentity diff_layout = id_a;
+  diff_layout.state_layout_digest ^= 1ULL;
+  EXPECT_FALSE(pool.select_and_pin({.prompt_tokens = shorter,
+                                    .expected_identity = &diff_layout,
+                                    .sharing_scope = "project"})
+                   .lease);
 }
 
 TEST(SessionContractTest,
@@ -2303,6 +2402,358 @@ TEST(SessionContractTest,
   EXPECT_TRUE(std::ranges::equal(exec->seen_prompts[0], enc_long->token_ids));
   EXPECT_TRUE(std::ranges::equal(exec->seen_prompts[1], enc_short->token_ids));
   EXPECT_TRUE(std::ranges::equal(exec->seen_prompts[2], enc_short->token_ids));
+}
+
+TEST(
+    ResumeSelectionTest,
+    SharedRadixSelectsBestSparseCheckpointAndHandlesMixedDuplicateNestedAndLargePools) {
+  // 1. 4,096-token prompt with sparse-checkpoint matches at 3,584 (cp=2,048)
+  //    and 3,200 (cp=3,072): must choose 3,072 (replay 1,024); removing that
+  //    snapshot must fall back to 2,048 (replay 2,048).
+  {
+    ResolvedModel hybrid;
+    hybrid.artifact.manifest.id.hex = std::string(64, 'c');
+    hybrid.family = "qwen4";
+    hybrid.state = {
+        StateSpec{.id = 0,
+                  .component = models::ComponentKind::kTextDecoder,
+                  .layer = 0,
+                  .role = StateRole::kRecurrentMatrix,
+                  .reset = StateResetPolicy::kZeroFill,
+                  .reset_token_id = std::nullopt,
+                  .geometry = models::FixedTensorState{{16, 64, 64}, {}},
+                  .alias_of_state = std::nullopt},
+        StateSpec{.id = 1,
+                  .component = models::ComponentKind::kTextDecoder,
+                  .layer = 3,
+                  .role = StateRole::kKeyValueCache,
+                  .reset = StateResetPolicy::kZeroFill,
+                  .reset_token_id = std::nullopt,
+                  .geometry = models::FullHistoryKvState{4, 128, 128, true},
+                  .alias_of_state = std::nullopt}};
+    const auto layout = runtime::compile_prepared_state_layout(hybrid);
+    SequenceCachePool pool(
+        SequenceCachePool::Config{.max_entries = 16,
+                                  .max_tokens_per_entry = 4096,
+                                  .max_state_owners = 4,
+                                  .max_checkpoints_per_owner = 8});
+    pool.bind_state_layout(layout);
+    const SequenceExecutionIdentity id = make_execution_identity(hybrid);
+
+    std::vector<std::uint32_t> prompt(4096);
+    for (std::size_t i = 0; i < prompt.size(); ++i) {
+      prompt[i] = static_cast<std::uint32_t>(100U + i);
+    }
+
+    // Snapshot A: matches 3,584 tokens, checkpoint at 2,048 (and 3,800 beyond
+    // mismatch).
+    std::vector<std::uint32_t> toks_a = prompt;
+    for (std::size_t i = 3584; i < 3800; ++i) {
+      toks_a[i] = static_cast<std::uint32_t>(90000U + i);
+    }
+    toks_a.resize(3800);
+    const std::array<std::uint64_t, 2> cp_a = {2048U, 3800U};
+    const std::array<StateOwnerCheckpoint, 2> owners_a = {
+        StateOwnerCheckpoint{.state_id = 0,
+                             .processed_position = 3800U,
+                             .checkpoint_positions = cp_a},
+        StateOwnerCheckpoint{.state_id = 1,
+                             .processed_position = 3800U,
+                             .checkpoint_positions = {}}};
+    auto ha = pool.publish_shared_prefix(
+        "hybrid-scope", id,
+        SequenceCacheUpdate{.cached_tokens = toks_a,
+                            .processed_tokens = 3800U,
+                            .has_next_token_logits = false,
+                            .state_owners = owners_a,
+                            .storage_generation = 1});
+    ASSERT_TRUE(ha);
+
+    // Snapshot B: matches 3,200 tokens, checkpoint at 3,072.
+    std::vector<std::uint32_t> toks_b = prompt;
+    for (std::size_t i = 3200; i < 3400; ++i) {
+      toks_b[i] = static_cast<std::uint32_t>(70000U + i);
+    }
+    toks_b.resize(3400);
+    const std::array<std::uint64_t, 2> cp_b = {3072U, 3400U};
+    const std::array<StateOwnerCheckpoint, 2> owners_b = {
+        StateOwnerCheckpoint{.state_id = 0,
+                             .processed_position = 3400U,
+                             .checkpoint_positions = cp_b},
+        StateOwnerCheckpoint{.state_id = 1,
+                             .processed_position = 3400U,
+                             .checkpoint_positions = {}}};
+    auto hb = pool.publish_shared_prefix(
+        "hybrid-scope", id,
+        SequenceCacheUpdate{.cached_tokens = toks_b,
+                            .processed_tokens = 3400U,
+                            .has_next_token_logits = false,
+                            .state_owners = owners_b,
+                            .storage_generation = 2});
+    ASSERT_TRUE(hb);
+
+    {
+      const auto pick1 = pool.select_and_pin({.prompt_tokens = prompt,
+                                              .expected_identity = &id,
+                                              .sharing_scope = "hybrid-scope"});
+      ASSERT_TRUE(pick1.lease);
+      EXPECT_EQ(pick1.lease.handle_id(), *hb);
+      EXPECT_EQ(pick1.plan.resume_position, 3072U);
+      EXPECT_EQ(pick1.plan.replay_tokens, 1024U);
+      EXPECT_TRUE(pick1.plan.shared_prefix_hit);
+    }
+
+    // Evicting B leaves A selectable at 2,048.
+    ASSERT_TRUE(pool.evict_handle(*hb));
+    {
+      const auto pick2 = pool.select_and_pin({.prompt_tokens = prompt,
+                                              .expected_identity = &id,
+                                              .sharing_scope = "hybrid-scope"});
+      ASSERT_TRUE(pick2.lease);
+      EXPECT_EQ(pick2.lease.handle_id(), *ha);
+      EXPECT_EQ(pick2.plan.resume_position, 2048U);
+      EXPECT_EQ(pick2.plan.replay_tokens, 2048U);
+    }
+  }
+
+  // 2. Private vs shared competition, duplicate keys, nested prefixes, and
+  //    >64-entry pools with mixed lengths (no 64-bit mask limit).
+  {
+    ResolvedModel kv_model;
+    kv_model.artifact.manifest.id.hex = std::string(64, 'd');
+    kv_model.family = "qwen3";
+    kv_model.state = make_single_kv_state();
+    const auto layout = runtime::compile_prepared_state_layout(kv_model);
+
+    constexpr std::size_t kPoolCap = 96;
+    SequenceCachePool pool(
+        SequenceCachePool::Config{.max_entries = kPoolCap,
+                                  .max_tokens_per_entry = 512,
+                                  .max_state_owners = 2,
+                                  .max_checkpoints_per_owner = 8});
+    pool.bind_state_layout(layout);
+    const SequenceExecutionIdentity id = make_execution_identity(kv_model);
+
+    std::vector<std::uint32_t> base(256);
+    for (std::size_t i = 0; i < base.size(); ++i) {
+      base[i] = static_cast<std::uint32_t>(1000U + i);
+    }
+    auto publish_shared_len = [&](std::span<const std::uint32_t> toks,
+                                  bool with_logits,
+                                  std::optional<std::uint32_t> logits_slot,
+                                  std::uint64_t gen) {
+      const std::array<StateOwnerCheckpoint, 1> owners = {StateOwnerCheckpoint{
+          .state_id = 0, .processed_position = toks.size()}};
+      return pool.publish_shared_prefix(
+          "multi", id,
+          SequenceCacheUpdate{.cached_tokens = toks,
+                              .processed_tokens = toks.size(),
+                              .has_next_token_logits = with_logits,
+                              .retained_logits_slot = logits_slot,
+                              .state_owners = owners,
+                              .storage_generation = gen});
+    };
+
+    // Nested prefixes on the same branch: 32, 96, 160, plus duplicate key
+    // at 96.
+    auto h32 =
+        publish_shared_len(std::span(base).first(32), false, std::nullopt, 1);
+    auto h96_a =
+        publish_shared_len(std::span(base).first(96), false, std::nullopt, 2);
+    auto h96_b = publish_shared_len(std::span(base).first(96), true, 1U, 3);
+    auto h160 =
+        publish_shared_len(std::span(base).first(160), false, std::nullopt, 4);
+    ASSERT_TRUE(h32 && h96_a && h96_b && h160);
+
+    // Fill >64 additional mixed-length entries to exceed any 64-entry bitset.
+    std::vector<std::uint32_t> scratch_toks;
+    for (std::size_t idx = 0; idx < 72; ++idx) {
+      const std::size_t len = 16U + (idx % 12U) * 16U;
+      scratch_toks.resize(len);
+      for (std::size_t t = 0; t < len; ++t) {
+        scratch_toks[t] =
+            (t < 8U) ? base[t]
+                     : static_cast<std::uint32_t>(50000U + idx * 512U + t);
+      }
+      auto h =
+          publish_shared_len(scratch_toks, false, std::nullopt, 100U + idx);
+      ASSERT_TRUE(h) << h.error().detail;
+    }
+    EXPECT_EQ(pool.live_count(), 76U);
+
+    // Query at exact 96: h96_b (has logits) gives 96/0-replay; removing h96_b
+    // preserves h96_a and h160 (giving 95/1-replay).
+    {
+      const auto r =
+          pool.select_and_pin({.prompt_tokens = std::span(base).first(96),
+                               .expected_identity = &id,
+                               .sharing_scope = "multi"});
+      ASSERT_TRUE(r.lease);
+      EXPECT_EQ(r.lease.handle_id(), *h96_b);
+      EXPECT_EQ(r.plan.resume_position, 96U);
+      EXPECT_EQ(r.plan.replay_tokens, 0U);
+      EXPECT_TRUE(r.plan.uses_retained_logits);
+    }
+    ASSERT_TRUE(pool.evict_handle(*h96_b));
+    {
+      const auto r =
+          pool.select_and_pin({.prompt_tokens = std::span(base).first(120),
+                               .expected_identity = &id,
+                               .sharing_scope = "multi"});
+      ASSERT_TRUE(r.lease);
+      EXPECT_EQ(r.plan.resume_position, 120U - 1U);
+    }
+    ASSERT_TRUE(pool.evict_handle(*h160));
+    {
+      // With h160 and h96_b removed, duplicate h96_a still serves 96!
+      const auto r =
+          pool.select_and_pin({.prompt_tokens = std::span(base).first(120),
+                               .expected_identity = &id,
+                               .sharing_scope = "multi"});
+      ASSERT_TRUE(r.lease);
+      EXPECT_EQ(r.lease.handle_id(), *h96_a);
+      EXPECT_EQ(r.plan.resume_position, 96U);
+    }
+    ASSERT_TRUE(pool.evict_handle(*h96_a));
+    {
+      // With both 96 duplicates removed, nested shorter prefix h32 still serves
+      // 32!
+      const auto r =
+          pool.select_and_pin({.prompt_tokens = std::span(base).first(120),
+                               .expected_identity = &id,
+                               .sharing_scope = "multi"});
+      ASSERT_TRUE(r.lease);
+      EXPECT_EQ(r.lease.handle_id(), *h32);
+      EXPECT_EQ(r.plan.resume_position, 32U);
+    }
+
+    // Private vs shared competition: on a tie (both match 32), private wins;
+    // when private is a full exact hit with usable logits, private wins with
+    // zero replay even if a longer shared entry also exists.
+    const std::array<StateOwnerCheckpoint, 1> priv_owners_32 = {
+        StateOwnerCheckpoint{.state_id = 0, .processed_position = 32}};
+    const auto h_priv32 = pool.store_private(
+        id, SequenceCacheUpdate{.cached_tokens = std::span(base).first(32),
+                                .processed_tokens = 32,
+                                .has_next_token_logits = true,
+                                .retained_logits_slot = 2U,
+                                .state_owners = priv_owners_32,
+                                .storage_generation = 900});
+    ASSERT_TRUE(h_priv32.has_value());
+    const std::uint64_t h_priv32_id = h_priv32.value_or(0);
+    {
+      // Tie at 32 against h32 -> private wins!
+      const auto r =
+          pool.select_and_pin({.prompt_tokens = std::span(base).first(48),
+                               .expected_identity = &id,
+                               .private_handle_id = h_priv32_id,
+                               .private_known_match = 32U,
+                               .sharing_scope = "multi"});
+      ASSERT_TRUE(r.lease);
+      EXPECT_EQ(r.lease.handle_id(), h_priv32_id);
+      EXPECT_FALSE(r.plan.shared_prefix_hit);
+      EXPECT_EQ(r.plan.resume_position, 32U);
+    }
+    {
+      // Exact private hit with usable logits -> 32/0-replay wins directly.
+      const auto r =
+          pool.select_and_pin({.prompt_tokens = std::span(base).first(32),
+                               .expected_identity = &id,
+                               .private_handle_id = h_priv32_id,
+                               .private_known_match = 32U,
+                               .sharing_scope = "multi"});
+      ASSERT_TRUE(r.lease);
+      EXPECT_EQ(r.lease.handle_id(), h_priv32_id);
+      EXPECT_EQ(r.plan.resume_position, 32U);
+      EXPECT_EQ(r.plan.replay_tokens, 0U);
+      EXPECT_TRUE(r.plan.uses_retained_logits);
+      EXPECT_EQ(r.plan.retained_logits_slot, std::optional<std::uint32_t>(2U));
+    }
+  }
+}
+
+TEST(
+    SessionCacheHandoffTest,
+    FailedRetentionAfterCommitClearsSupersededHandleAndAllPinnedPressurePreservesHistory) {
+  const testing::TempDir dir;
+  auto store = ModelStore::open({.model_directory = dir.path(), .limits = {}});
+  ASSERT_TRUE(store);
+  auto [model, tok] =
+      make_session_test_model(*store, make_single_kv_state(), 256);
+
+  // Pool of size 1 so pinning the single slot forces Turn 2's private retention
+  // to fail at commit while Turn 2 still commits its conversation history.
+  auto exec = std::make_shared<ScriptedTurnExecutor>();
+  auto pool = std::make_shared<SequenceCachePool>(1);
+  EngineConfig cfg;
+  cfg.model = model;
+  cfg.tokenizer = tok;
+  cfg.worker_limit = 1;
+  cfg.max_context_tokens = 256;
+  cfg.cache_pool = pool;
+  cfg.executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine);
+
+  auto sess = (*engine)->open_session({});
+  ASSERT_TRUE(sess);
+
+  // Turn 1 commits and stores a private cache entry in the single pool slot.
+  exec->enqueue({.tokens = {'o', 'n', 'e'}});
+  auto r1 = (*sess)->submit(make_msg(MessageRole::kUser, "turn-one"),
+                            make_gen_opts(8));
+  ASSERT_TRUE(r1);
+  ASSERT_TRUE(r1->wait().turn_committed);
+  const auto h1 = (*sess)->cache_handle_id();
+  ASSERT_TRUE(h1.has_value());
+
+  // Pin Turn 1's slot externally so every slot in the pool is pinned.
+  auto external_pin = pool->pin(h1.value_or(0));
+  ASSERT_TRUE(external_pin);
+
+  // Explicit shared publication under all-pinned pressure MUST report capacity
+  // failure without evicting the pinned entry.
+  const std::array<std::uint32_t, 4> dummy_toks = {1, 2, 3, 4};
+  const std::array<StateOwnerCheckpoint, 1> dummy_owners = {
+      StateOwnerCheckpoint{.state_id = 0, .processed_position = 4}};
+  auto pub_fail = pool->publish_shared_prefix(
+      "team", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = dummy_toks,
+                          .processed_tokens = 4,
+                          .has_next_token_logits = false,
+                          .state_owners = dummy_owners,
+                          .storage_generation = 99});
+  ASSERT_FALSE(pub_fail.has_value());
+  EXPECT_EQ(pub_fail.error().code, ErrorCode::kLimitExceeded);
+
+  // Turn 2 commits its history cleanly even though private retention cannot
+  // allocate a cache slot; the superseded Turn 1 private handle MUST be
+  // cleared from the session instead of staying attached!
+  exec->enqueue({.tokens = {'t', 'w', 'o'}});
+  auto r2 = (*sess)->submit(make_msg(MessageRole::kUser, "turn-two"),
+                            make_gen_opts(8));
+  ASSERT_TRUE(r2);
+  const auto& res2 = r2->wait();
+  EXPECT_TRUE(res2.turn_committed);
+  EXPECT_EQ(res2.assistant_text, "two");
+  EXPECT_EQ((*sess)->message_count(), 4U);
+  EXPECT_FALSE((*sess)->cache_handle_id().has_value())
+      << "superseded private handle must be cleared when commit skips "
+         "retention";
+
+  // Turn 3 replays safely from committed token history rather than reusing the
+  // stale externally-pinned Turn 1 handle.
+  exec->enqueue({.tokens = {'t', 'h', 'r', 'e', 'e'}});
+  auto r3 = (*sess)->submit(make_msg(MessageRole::kUser, "turn-three"),
+                            make_gen_opts(8));
+  ASSERT_TRUE(r3);
+  const auto& res3 = r3->wait();
+  EXPECT_TRUE(res3.turn_committed);
+  EXPECT_TRUE(res3.resume_plan.full_recompute);
+  EXPECT_EQ(res3.resume_plan.resume_position, 0U);
+  EXPECT_EQ((*sess)->message_count(), 6U);
+
+  external_pin = SequenceCachePool::Lease{};
 }
 
 }  // namespace

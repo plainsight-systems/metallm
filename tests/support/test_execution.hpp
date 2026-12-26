@@ -55,6 +55,8 @@ class TestOnlyExecution final : public runtime::ExecutionImplementation {
     std::string missing_cost_reason;
     // Optional ANE prefill capability declaration.
     std::optional<runtime::AnePrefillCapability> ane_capability;
+    // Optional persistent retained-logits pool requirement.
+    std::optional<runtime::RetainedLogitsRequirement> retained_logits;
     // Optional custom scratch schedule builder.
     std::function<Result<runtime::ScratchScheduleSpec>(
         const models::ResolvedModel&, const runtime::ShapeEnvelope&,
@@ -264,6 +266,7 @@ class TestOnlyExecution final : public runtime::ExecutionImplementation {
       }
     }
 
+    requirements.retained_logits = options_.retained_logits;
     requirements.host_overhead_bytes = options_.host_overhead_bytes;
     requirements.transient_preparation_bytes = options_.transient_bytes;
     requirements.costs_complete = options_.costs_complete;

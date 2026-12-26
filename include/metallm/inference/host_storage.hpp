@@ -28,11 +28,15 @@ struct HostStorageSpec {
   std::size_t max_stop_string_bytes = 256;
   std::size_t max_stop_tokens = 64;
   // Bounded host scheduler tables: max input tokens per Metal batch, max
-  // concurrently tracked device submissions, and max physical scratch/handoff
-  // placements tracked in the coordinator's lease table.
+  // concurrently tracked device submissions, max physical scratch/handoff
+  // placements tracked in the coordinator's lease table, KV block granularity
+  // for block-table and copy-on-write tracking, and independent retained-logits
+  // slot capacity (0 derives `max_cache_entries + worker_limit`).
   std::uint32_t max_batch_tokens = 512;
   std::uint32_t max_in_flight_submissions = 4;
   std::size_t max_scratch_placements = 64;
+  std::uint32_t kv_block_tokens = 16;
+  std::size_t max_retained_logits_slots = 0;
   friend bool operator==(const HostStorageSpec&,
                          const HostStorageSpec&) = default;
 };
@@ -46,10 +50,15 @@ struct HostStorageRequirements {
   std::uint64_t worker_decoder_bytes = 0;
   std::uint64_t request_slot_bytes = 0;
   std::uint64_t request_pool_bytes = 0;
+  // Preallocated sequence-cache host storage: token runs, snapshot slots,
+  // published restore summaries, scoped radix nodes & scope partitions,
+  // discrete checkpoint list nodes, idle LRU metadata, and retained-logits
+  // slot tracking.
   std::uint64_t sequence_cache_bytes = 0;
-  // Coordinator-owned waiting/ready queues, active turn records, batch row
-  // maps, pending per-turn results, submission/completion records, and
-  // scratch/handoff lease tables.
+  // Coordinator-owned waiting/ready queues, bounded request admission
+  // candidates, active turn records, block tables, copy-on-write copy lists,
+  // retained-logits slot tables, batch row maps, submission/completion
+  // records, independent owner-delta buffers, and scratch/handoff lease tables.
   std::uint64_t scheduler_bytes = 0;
   std::uint64_t steady_state_pool_bytes = 0;
   std::uint64_t total_host_bytes = 0;

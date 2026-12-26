@@ -43,6 +43,9 @@ struct ObservedBatchRow {
   bool is_final_chunk = false;
   bool sample_next_token = false;
   bool uses_retained_logits = false;
+  std::optional<std::uint32_t> base_retained_logits_slot;
+  std::optional<inference::BatchRetainedLogitsBinding>
+      base_retained_logits_binding;
   bool uses_metal_fallback = false;
   std::uint64_t base_cache_handle_id = 0;
   std::uint64_t base_cache_backing_id = 0;
@@ -50,6 +53,13 @@ struct ObservedBatchRow {
   std::uint64_t private_backing_id = 0;
   std::uint64_t private_storage_generation = 0;
   std::uint64_t private_reserved_tokens = 0;
+  std::optional<std::uint32_t> private_retained_logits_slot;
+  std::optional<inference::BatchRetainedLogitsBinding>
+      private_retained_logits_binding;
+  std::uint32_t kv_block_tokens = 16;
+  std::vector<std::uint32_t> read_prefix_blocks;
+  std::vector<std::uint32_t> write_blocks;
+  std::vector<inference::BatchStateCopy> pending_copies;
   std::vector<inference::BatchStateOwnerBinding> private_owners;
   std::optional<inference::BatchScratchLease> handoff_lease;
 };
@@ -92,8 +102,8 @@ class ScriptedBatchExecutor final : public inference::BatchExecutor {
     // Default token sequence emitted per turn when no per-turn script matches.
     std::vector<std::uint32_t> default_tokens = {11, 12, 2};
     bool report_next_token_logits_on_decode = false;
-    // When true, omits populating `BatchRowOutcome::state_owners` and
-    // `storage_generation` to verify the host never invents state claims.
+    // When true, leaves `state_confirmed == false` and `storage_generation ==
+    // 0` to verify the host never invents state claims.
     bool omit_state_confirmation = false;
   };
 
@@ -142,7 +152,8 @@ class ScriptedBatchExecutor final : public inference::BatchExecutor {
       refusal_predicate_ = nullptr;
       failure_predicate_ = nullptr;
       row_failure_predicate_ = nullptr;
-      owner_outcome_hook_ = nullptr;
+      owner_delta_hook_ = nullptr;
+      outcome_hook_ = nullptr;
       completion_hook_ = nullptr;
       for (auto& item : pending_) {
         item.released = true;
@@ -224,14 +235,26 @@ class ScriptedBatchExecutor final : public inference::BatchExecutor {
   }
 
   // Optional customizer invoked on each successful row's preallocated
-  // `BatchStateOwnerOutcome` span right before `complete()`.
-  void set_owner_outcome_hook(
-      std::function<void(const ObservedSubmission&, std::size_t row_idx,
-                         std::uint64_t confirmed_pos,
-                         std::span<inference::BatchStateOwnerOutcome>)>
+  // `BatchStateOwnerDelta` span right before `complete()`. Returns the number
+  // of deltas written.
+  void set_owner_delta_hook(
+      std::function<std::size_t(const ObservedSubmission&, std::size_t row_idx,
+                                std::uint64_t confirmed_pos,
+                                std::span<inference::BatchStateOwnerDelta>)>
           hook) {
     const std::scoped_lock lock(mutex_);
-    owner_outcome_hook_ = std::move(hook);
+    owner_delta_hook_ = std::move(hook);
+  }
+
+  // Optional hook invoked on each successful row's `BatchRowOutcome` right
+  // before `complete()` (e.g., to simulate missing or mismatched optional
+  // retained-logits slots).
+  void set_outcome_hook(
+      std::function<void(const ObservedSubmission&, std::size_t row_idx,
+                         inference::BatchRowOutcome&)>
+          hook) {
+    const std::scoped_lock lock(mutex_);
+    outcome_hook_ = std::move(hook);
   }
 
   // Optional hook invoked right before `complete()` for each accepted
@@ -446,6 +469,8 @@ class ScriptedBatchExecutor final : public inference::BatchExecutor {
       orow.is_final_chunk = r.is_final_chunk;
       orow.sample_next_token = r.sample_next_token;
       orow.uses_retained_logits = r.uses_retained_logits;
+      orow.base_retained_logits_slot = r.base_retained_logits_slot;
+      orow.base_retained_logits_binding = r.base_retained_logits_binding;
       orow.uses_metal_fallback = r.uses_metal_fallback;
       if (r.base_cache != nullptr) {
         orow.base_cache_handle_id = r.base_cache->handle_id;
@@ -455,6 +480,16 @@ class ScriptedBatchExecutor final : public inference::BatchExecutor {
       orow.private_backing_id = r.private_state.backing_id;
       orow.private_storage_generation = r.private_state.storage_generation;
       orow.private_reserved_tokens = r.private_state.reserved_tokens;
+      orow.private_retained_logits_slot = r.private_state.retained_logits_slot;
+      orow.private_retained_logits_binding =
+          r.private_state.retained_logits_binding;
+      orow.kv_block_tokens = r.private_state.kv_block_tokens;
+      orow.read_prefix_blocks.assign(r.private_state.read_prefix_blocks.begin(),
+                                     r.private_state.read_prefix_blocks.end());
+      orow.write_blocks.assign(r.private_state.write_blocks.begin(),
+                               r.private_state.write_blocks.end());
+      orow.pending_copies.assign(r.private_state.pending_copies.begin(),
+                                 r.private_state.pending_copies.end());
       orow.private_owners.assign(r.private_state.owners.begin(),
                                  r.private_state.owners.end());
       orow.handoff_lease = r.handoff_lease;
@@ -481,39 +516,41 @@ class ScriptedBatchExecutor final : public inference::BatchExecutor {
     return seq[idx];
   }
 
-  static void fill_default_owner_outcomes(
+  static std::size_t fill_default_owner_deltas(
       const models::ResolvedModel* model, std::uint64_t confirmed_pos,
-      std::span<inference::BatchStateOwnerOutcome> dst) {
+      std::span<inference::BatchStateOwnerDelta> dst) {
     if (model == nullptr) {
-      return;
+      return 0;
     }
-    std::size_t owner_idx = 0;
+    // Uniform full-history and sliding-window KV owners advance from the
+    // single row `consumed_tokens` count and require zero per-owner deltas.
+    // Only sparse fixed-tensor owners emit checkpoint deltas.
+    std::size_t delta_count = 0;
     for (const models::StateSpec& st : model->state) {
       if (st.alias_of_state.has_value()) {
         continue;
       }
-      if (owner_idx >= dst.size()) {
+      if (!std::holds_alternative<models::FixedTensorState>(st.geometry)) {
+        continue;
+      }
+      if (delta_count >= dst.size()) {
         break;
       }
-      auto& out = dst[owner_idx++];
+      auto& out = dst[delta_count++];
+      out.owner_index = UINT32_MAX;
       out.state_id = st.id;
       out.processed_position = confirmed_pos;
       out.earliest_retained_position = 0;
+      out.has_explicit_position = false;
+      out.has_explicit_earliest = false;
+      out.has_checkpoints = true;
       out.checkpoint_count = 0;
-      if (const auto* win =
-              std::get_if<models::SlidingWindowKvState>(&st.geometry)) {
-        if (confirmed_pos > win->window_tokens) {
-          out.earliest_retained_position = confirmed_pos - win->window_tokens;
-        }
-      } else if (std::holds_alternative<models::FixedTensorState>(
-                     st.geometry)) {
-        if (!out.checkpoint_positions.empty()) {
-          out.checkpoint_positions[0] = confirmed_pos;
-          out.checkpoint_count = 1;
-        }
+      if (!out.checkpoint_positions.empty()) {
+        out.checkpoint_positions[0] = confirmed_pos;
+        out.checkpoint_count = 1;
       }
-      out.populated = true;
     }
+    return delta_count;
   }
 
   void publish_completion(
@@ -546,14 +583,19 @@ class ScriptedBatchExecutor final : public inference::BatchExecutor {
     std::function<std::optional<RowFailureScript>(const ObservedSubmission&,
                                                   std::size_t)>
         row_fail_pred;
-    std::function<void(const ObservedSubmission&, std::size_t, std::uint64_t,
-                       std::span<inference::BatchStateOwnerOutcome>)>
+    std::function<std::size_t(const ObservedSubmission&, std::size_t,
+                              std::uint64_t,
+                              std::span<inference::BatchStateOwnerDelta>)>
         owner_hook;
+    std::function<void(const ObservedSubmission&, std::size_t,
+                       inference::BatchRowOutcome&)>
+        outcome_hook;
     std::function<void(const ObservedSubmission&)> comp_hook;
     {
       const std::scoped_lock lock(mutex_);
       row_fail_pred = row_failure_predicate_;
-      owner_hook = owner_outcome_hook_;
+      owner_hook = owner_delta_hook_;
+      outcome_hook = outcome_hook_;
       comp_hook = completion_hook_;
     }
 
@@ -606,31 +648,46 @@ class ScriptedBatchExecutor final : public inference::BatchExecutor {
         }
       }
 
-      const std::uint64_t confirmed_pos =
-          (r.phase == inference::BatchRowPhase::kPrefillChunk)
-              ? (r.start_position + r.valid_tokens)
-          : (r.phase == inference::BatchRowPhase::kProjectAndSample)
-              ? r.start_position
-              : (r.start_position + 1);
-      outcomes[i].processed_position = confirmed_pos;
+      const std::uint32_t consumed =
+          (r.phase == inference::BatchRowPhase::kPrefillChunk) ? r.valid_tokens
+          : (r.phase == inference::BatchRowPhase::kProjectAndSample) ? 0U
+                                                                     : 1U;
+      const std::uint64_t confirmed_pos = r.start_position + consumed;
+      outcomes[i].consumed_tokens = consumed;
       if (r.phase == inference::BatchRowPhase::kPrefillChunk) {
         outcomes[i].produced_token = false;
         outcomes[i].has_next_token_logits = false;
+        outcomes[i].retained_logits_slot.reset();
       } else {  // kProjectAndSample or kDecodeStep
         outcomes[i].produced_token = true;
         outcomes[i].sampled_token_id = next_token_for_turn(r.turn_id);
         outcomes[i].sampled_token_processed = false;
         outcomes[i].has_next_token_logits =
             config_.report_next_token_logits_on_decode;
+        outcomes[i].retained_logits_slot =
+            config_.report_next_token_logits_on_decode
+                ? r.private_retained_logits_slot
+                : std::nullopt;
       }
 
       if (!config_.omit_state_confirmation) {
+        outcomes[i].state_confirmed = true;
         outcomes[i].storage_generation = r.private_storage_generation;
-        fill_default_owner_outcomes(model, confirmed_pos,
-                                    outcomes[i].state_owners);
         if (owner_hook) {
-          owner_hook(obs, i, confirmed_pos, outcomes[i].state_owners);
+          outcomes[i].owner_delta_count = static_cast<std::uint32_t>(
+              owner_hook(obs, i, confirmed_pos, outcomes[i].owner_deltas));
+        } else {
+          outcomes[i].owner_delta_count =
+              static_cast<std::uint32_t>(fill_default_owner_deltas(
+                  model, confirmed_pos, outcomes[i].owner_deltas));
         }
+      } else {
+        outcomes[i].state_confirmed = false;
+        outcomes[i].storage_generation = 0;
+        outcomes[i].owner_delta_count = 0;
+      }
+      if (outcome_hook) {
+        outcome_hook(obs, i, outcomes[i]);
       }
     }
     publish_completion(obs.submission_id, completion,
@@ -686,9 +743,13 @@ class ScriptedBatchExecutor final : public inference::BatchExecutor {
   std::function<std::optional<RowFailureScript>(const ObservedSubmission&,
                                                 std::size_t)>
       row_failure_predicate_;
-  std::function<void(const ObservedSubmission&, std::size_t, std::uint64_t,
-                     std::span<inference::BatchStateOwnerOutcome>)>
-      owner_outcome_hook_;
+  std::function<std::size_t(const ObservedSubmission&, std::size_t,
+                            std::uint64_t,
+                            std::span<inference::BatchStateOwnerDelta>)>
+      owner_delta_hook_;
+  std::function<void(const ObservedSubmission&, std::size_t,
+                     inference::BatchRowOutcome&)>
+      outcome_hook_;
   std::function<void(const ObservedSubmission&)> completion_hook_;
   mutable std::deque<PendingItem> pending_;
   mutable std::vector<std::uint64_t> active_submission_ids_;

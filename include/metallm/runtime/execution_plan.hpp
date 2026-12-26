@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -248,8 +249,18 @@ struct ScratchLayoutPlan {
 //  - `per_sequence_bytes` is the aligned per-sequence stride (including
 //    `fixed_metadata_bytes` and rounded up to `alignment`) so every sequence
 //    payload `offset + seq * per_sequence_bytes` satisfies `alignment`.
+//  - For paged KV / sliding-window KV owners, `block_tokens > 0`,
+//    `block_stride_bytes > 0`, and `block_count` gives the total physical
+//    blocks across `total_bytes` (`blocks_per_sequence *
+//    effective_max_sequences`); each live block ID `b < block_count` maps
+//    deterministically inside
+//    `[offset, offset + total_bytes)`.
+//  - For fixed-size state owners, `block_tokens == 0`,
+//    `block_stride_bytes == per_sequence_bytes`, and
+//    `block_count == effective_max_sequences`.
 //  - Combined physical state pool bytes across all buffers (including inter-
-//    owner alignment padding) never exceed `settings.cache_budget_bytes`.
+//    owner alignment padding and persistent retained-logits storage) never
+//    exceed `settings.cache_budget_bytes`.
 struct StateOwnerRange {
   std::uint32_t owner_id = 0;
   std::uint32_t primary_state_id = 0;
@@ -261,9 +272,105 @@ struct StateOwnerRange {
       0;  // per_sequence_bytes * effective_max_sequences
   std::uint64_t alignment = 1;
   Encoding encoding = Encoding::kF16;
+  std::uint32_t block_tokens = 0;
+  std::uint64_t block_stride_bytes = 0;
+  std::uint32_t block_count = 0;
   friend bool operator==(const StateOwnerRange&,
                          const StateOwnerRange&) = default;
 };
+
+// Persisted physical allocation range for persistent retained-logits rows in
+// the model's GPU state pool (independent of reusable projection scratch).
+// Budgeted from prepared vocabulary size, encoding, alignment, and remaining
+// `cache_budget_bytes`, and charged once across unified and Metal budgets in
+// `MemoryEstimate::state_bytes`.
+struct RetainedLogitsPoolSpec {
+  std::uint32_t buffer_index = 0;  // Dedicated state pool buffer index.
+  std::uint64_t offset = 0;        // Aligned byte offset within that buffer.
+  std::uint32_t slot_count = 0;    // 0 when unbudgeted / ineligible.
+  std::uint64_t vocab_size = 0;
+  std::uint64_t row_stride_bytes = 0;
+  std::uint64_t total_bytes = 0;
+  std::uint64_t alignment = 256;
+  Encoding encoding = Encoding::kF16;
+  friend bool operator==(const RetainedLogitsPoolSpec&,
+                         const RetainedLogitsPoolSpec&) = default;
+};
+
+// Restore eligibility rule compiled once at configuration for each physical
+// non-alias state owner in `models::ResolvedModel::state`.
+enum class StateRestoreRule : std::uint8_t {
+  // Full-history or compressed KV: any prefix position `<= processed_position`
+  // is jointly restorable.
+  kFullHistory,
+  // Sliding-window KV: restorable at `processed_position`, at an explicit saved
+  // checkpoint, or at any position `P <= processed_position` whose full window
+  // `[max(0, P - window_tokens), P)` remains retained (`earliest_retained <=
+  // max(0, P - window_tokens)`).
+  kSlidingWindow,
+  // Fixed-size recurrent, convolutional, or PLE n-gram state: restorable ONLY
+  // at explicit saved checkpoint positions (never arbitrary truncation).
+  kSparseCheckpoint,
+};
+
+// Prepared direct binding and compiled restore rule for one distinct physical
+// (non-alias) state owner. Semantic aliases are resolved once at configuration
+// into `alias_state_ids` and never re-discovered during admission or decode.
+struct PreparedStateOwner {
+  std::uint32_t owner_index = 0;       // Dense 0-based index in `owners`.
+  std::uint32_t owner_id = 0;          // Physical owner_id (matches range).
+  std::uint32_t primary_state_id = 0;  // Matches `models::StateSpec::id`.
+  std::vector<std::uint32_t> alias_state_ids;
+  models::StateRole role = models::StateRole::kKeyValueCache;
+  StateRestoreRule restore_rule = StateRestoreRule::kFullHistory;
+  std::uint64_t window_tokens = 0;  // Positive iff kSlidingWindow.
+  std::uint32_t progress_group = 0;
+  // True when a successful row step advances this owner uniformly by
+  // `consumed_tokens` (sliding-window earliest updates deterministically as
+  // `max(0, pos - window_tokens)` unless overridden by an explicit owner
+  // delta). Sparse fixed-state owners still advance their watermark with the
+  // row, while saved checkpoints are reported only as independent deltas.
+  bool advances_uniformly = true;
+  friend bool operator==(const PreparedStateOwner&,
+                         const PreparedStateOwner&) = default;
+};
+
+// Group of distinct state owners sharing identical restore semantics and
+// uniform progress behavior so decode advances them together with one row
+// update rather than per-owner loops.
+struct StateProgressGroup {
+  std::uint32_t group_id = 0;
+  StateRestoreRule restore_rule = StateRestoreRule::kFullHistory;
+  std::uint64_t window_tokens = 0;
+  std::vector<std::uint32_t> owner_indices;
+  friend bool operator==(const StateProgressGroup&,
+                         const StateProgressGroup&) = default;
+};
+
+// Immutable compiled state-owner layout, alias map, restore rules, and progress
+// groups persisted inside `ExecutionPlan` and bound into
+// `SequenceExecutionIdentity` and `SequenceCachePool` at load.
+struct PreparedStateLayout {
+  std::vector<PreparedStateOwner> owners;
+  std::vector<StateProgressGroup> groups;
+  std::uint32_t full_history_owner_count = 0;
+  std::uint32_t sliding_window_owner_count = 0;
+  std::uint32_t sparse_checkpoint_owner_count = 0;
+  bool all_uniform_full_history = true;
+  // Deterministic 64-bit digest over canonical owners, aliases, restore rules,
+  // window widths, and progress groups. Bound into `SequenceExecutionIdentity`
+  // so incompatible layouts never match cached snapshots.
+  std::uint64_t layout_digest = 0;
+  friend bool operator==(const PreparedStateLayout&,
+                         const PreparedStateLayout&) = default;
+};
+
+// Compiles a canonical `PreparedStateLayout` from `model.state` (and optional
+// planned `StateOwnerRange` physical IDs), resolving aliases, direct dense
+// owner indices, restore rules, progress groups, and `layout_digest` once.
+PreparedStateLayout compile_prepared_state_layout(
+    const models::ResolvedModel& model,
+    std::span<const StateOwnerRange> ranges = {});
 
 // One ordered scheduled operation inside a compiled prefill or decode phase
 // schedule, referencing logical graph op IDs, weight bindings, physical state
@@ -389,6 +496,8 @@ class ExecutionPlan {
   const std::vector<std::string>& program_assets() const;
   const ExecutionRequirements& requirements() const;
   const std::vector<StateOwnerRange>& state_owner_ranges() const;
+  const RetainedLogitsPoolSpec& retained_logits_pool() const;
+  const PreparedStateLayout& state_layout() const;
   const PhaseSchedule& prefill_schedule() const;
   const PhaseSchedule& resumed_prefill_schedule() const;
   // Compiled Metal prefill schedule when Metal is selected for fresh/resumed

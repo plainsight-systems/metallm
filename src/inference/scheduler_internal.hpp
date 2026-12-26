@@ -18,15 +18,19 @@
 #include "metallm/inference/host_storage.hpp"
 #include "metallm/inference/scheduler.hpp"
 #include "metallm/inference/session.hpp"
+#include "metallm/runtime/execution_plan.hpp"
 
 namespace metallm::inference::scheduler_internal {
 
 inline constexpr std::size_t kSchedulerErrorDetailCap = 256;
+inline constexpr std::size_t kMaxSavedAdmissionCandidates = 8;
 
 // Computes exact host bytes for the preallocated coordinator tables (waiting
-// queue, active turn records, round-robin tracking, submission/completion
-// records, per-row error buffers, per-owner outcome/checkpoint storage,
-// sequence backing slot tables, and scratch lease tables).
+// queue + saved admission candidates, active turn records, KV block pool and
+// per-turn block tables, copy-on-write copy lists, retained-logits slot table,
+// round-robin tracking, submission/completion records, per-row error buffers,
+// independent owner-delta buffers, sequence backing slot tables, and scratch
+// lease tables).
 std::uint64_t compute_scheduler_host_bytes(
     const HostStorageSpec& spec) noexcept;
 
@@ -39,8 +43,10 @@ struct QueuedTurnInput {
   std::span<const std::uint32_t> prompt_tokens;
   std::uint32_t max_output_tokens = 0;
   std::uint64_t private_cache_candidate_id = 0;
+  // Exact known prefix match against `private_cache_candidate_id` computed by
+  // incremental prompt formatting (avoids recomparing unchanged prefix tokens).
+  std::optional<std::size_t> private_known_match;
   std::string_view shared_prefix_scope;
-  ResumeWorkspace* resume_workspace = nullptr;
   ResumePlan* resume_plan_out = nullptr;
   SequenceCachePool::Lease* base_cache_lease_out = nullptr;
 };
@@ -51,6 +57,7 @@ struct TurnWorkerEvent {
   std::uint64_t final_processed_position = 0;
   std::uint64_t final_storage_generation = 0;
   std::uint64_t final_backing_id = 0;
+  std::optional<std::uint32_t> final_retained_logits_slot;
   std::size_t error_detail_len = 0;
 
   std::uint32_t token_id = 0;
@@ -85,21 +92,23 @@ struct BatchCompletionFactory {
 
 // Per-engine host scheduler & admission coordinator.
 // - In TurnExecutor mode (`batch_executor == nullptr`), manages the waiting
-//   queue, admission-time prefix reselection, idle cache reclamation, oldest-
-//   fitting + first-claim-after-bypass admission, and queued cancellation
-//   without spawning a coordinator thread.
+//   queue, single-operation admission selection/pinning, idle cache
+//   reclamation, oldest-fitting + first-claim-after-bypass admission, and
+//   queued cancellation without spawning a coordinator thread.
 // - In BatchExecutor mode (`batch_executor != nullptr`), also runs one
 //   prestarted CPU coordinator thread owning ready queues, round-robin decode/
 //   first-token rotation, bounded prompt chunks, physical scratch/handoff
-//   range leasing, exclusive writable sequence-state bindings, asynchronous
-//   submission dispatch, completion retirement, fallback, and clean shutdown
-//   draining.
+//   range leasing, exclusive writable sequence-state bindings, block tables,
+//   copy-on-write copy descriptors, independent retained-logits slots,
+//   asynchronous submission dispatch, uniform row-advance completion
+//   retirement, fallback, and clean shutdown draining.
 class HostScheduler {
  public:
   struct Config {
     const models::ResolvedModel* model = nullptr;
     const runtime::PreparedModel* prepared_model = nullptr;
     const runtime::LoadPlan* load_plan = nullptr;
+    const runtime::PreparedStateLayout* state_layout = nullptr;
     SequenceCachePool* cache_pool = nullptr;
     const SequenceExecutionIdentity* execution_identity = nullptr;
     std::shared_ptr<const BatchExecutor> batch_executor;
@@ -167,22 +176,23 @@ class HostScheduler {
   void ack_token(std::uint32_t worker_idx, bool continue_decode,
                  std::uint32_t last_token_id) noexcept;
 
-  // Copies backend-confirmed per-owner checkpoints from `worker_idx`'s active
-  // turn into preallocated slot staging buffers (zero heap allocations). Must
-  // be called after receiving `ev.terminal` and before `release_turn()`.
-  // Returns true iff every non-alias state owner was confirmed.
+  // Synthesizes per-owner confirmed state snapshots (once at turn commit, NOT
+  // per token) from the prepared state layout, confirmed uniform row progress,
+  // and any independent owner deltas, plus copies retained prefix/write block
+  // IDs into caller-owned preallocated buffers (zero heap allocations).
+  // Returns true iff every required owner in the prepared layout is confirmed.
   bool copy_confirmed_state_owners(
       std::uint32_t worker_idx, std::vector<StateOwnerCheckpoint>& out_owners,
-      std::vector<std::vector<std::uint64_t>>& out_checkpoints) const;
+      std::vector<std::vector<std::uint64_t>>& out_checkpoints,
+      std::vector<std::uint32_t>* out_retained_blocks = nullptr) const;
 
   // --- Shared worker release & operational metrics -------------------------
 
-  // Releases `worker_idx`'s active turn slot, sequence token reservation, and
-  // private backing slot after commit/rollback completes, waking admission for
-  // waiting turns. When `committed_to_cache` is true, transfers ownership of
-  // the backing slot to `SequenceCachePool`; otherwise frees it for reuse.
-  void release_turn(std::uint32_t worker_idx,
-                    bool committed_to_cache = false) noexcept;
+  // Releases `worker_idx`'s active turn slot, sequence token reservation,
+  // retained-logits slot, block references, and private backing slot after
+  // commit/rollback completes, waking admission for waiting turns.
+  void release_turn(std::uint32_t worker_idx, bool committed_to_cache = false,
+                    bool committed_retained_logits = false) noexcept;
 
   std::uint32_t active_workers() const noexcept;
 
@@ -196,12 +206,6 @@ class HostScheduler {
     kInFlight,
     kWaitingWorkerAck,
     kTerminal,
-  };
-
-  enum class BackingState : std::uint8_t {
-    kFree,
-    kActive,
-    kCommittedToCache,
   };
 
   struct TrackedPlacement {
@@ -224,21 +228,48 @@ class HostScheduler {
     }
   };
 
-  struct ConfirmedOwnerState {
-    std::uint64_t processed_position = 0;
-    std::uint64_t earliest_retained_position = 0;
-    std::uint32_t owner_id = 0;
-    std::uint32_t state_id = 0;
+  // Per-owner independent override state (only populated when a backend
+  // reports an explicit `BatchStateOwnerDelta` or inherited sparse checkpoints
+  // on resume; normal uniform KV steps never touch this).
+  struct OwnerOverrideState {
+    std::uint64_t explicit_position = 0;
+    std::uint64_t explicit_earliest = 0;
     std::uint32_t checkpoint_count = 0;
-    bool populated = false;
+    bool has_explicit_position = false;
+    bool has_explicit_earliest = false;
+    bool has_checkpoints = false;
   };
 
-  // Preallocated physical/logical sequence state backing slice.
+  template <typename T>
+  struct FixedCapacityList {
+    std::vector<T> storage;
+    std::size_t count = 0;
+
+    void allocate(std::size_t cap) {
+      storage.resize(cap);
+      count = 0;
+    }
+    void clear() noexcept { count = 0; }
+    bool empty() const noexcept { return count == 0; }
+    std::size_t size() const noexcept { return count; }
+    std::size_t capacity() const noexcept { return storage.size(); }
+    void push_back(const T& v) noexcept {
+      if (count < storage.size()) {
+        storage[count++] = v;
+      }
+    }
+    T pop_back() noexcept { return storage[--count]; }
+    std::span<const T> view() const noexcept {
+      return std::span<const T>(storage.data(), count);
+    }
+    const T* begin() const noexcept { return storage.data(); }
+    const T* end() const noexcept { return storage.data() + count; }
+  };
+
+  // Preallocated physical/logical sequence state backing slice bindings.
+  // Lifetime ownership is managed in O(1) by `SequenceCachePool`.
   struct BackingSlot {
-    std::uint64_t backing_id = 0;
-    std::uint64_t owner_turn_id = 0;
     std::vector<BatchStateOwnerBinding> owners;
-    BackingState state = BackingState::kFree;
   };
 
   static constexpr std::size_t kMaxRowHandoffLeases = 4;
@@ -264,10 +295,13 @@ class HostScheduler {
     std::uint64_t prefill_completed_position = 0;
     std::size_t error_detail_len = 0;
     std::span<const std::uint32_t> prompt_tokens;
-    std::vector<ConfirmedOwnerState> confirmed_owners;
-    // Flat preallocated checkpoint storage: `owner_idx *
-    // max_checkpoints_per_owner`.
-    std::vector<std::uint64_t> confirmed_checkpoints;
+    // Independent per-owner overrides + flat preallocated checkpoint buffer.
+    std::vector<OwnerOverrideState> owner_overrides;
+    std::vector<std::uint64_t> owner_override_checkpoints;
+    // Direct-indexed block table + copy-on-write pending copy list.
+    FixedCapacityList<std::uint32_t> read_prefix_blocks;
+    FixedCapacityList<std::uint32_t> write_blocks;
+    FixedCapacityList<BatchStateCopy> pending_copies;
     std::condition_variable worker_cv;
 
     std::uint32_t worker_slot = 0;
@@ -275,6 +309,10 @@ class HostScheduler {
     std::uint32_t next_decode_token = 0;
     std::uint32_t pending_token_id = 0;
     std::optional<std::uint32_t> backing_slot_idx;
+    std::optional<std::uint32_t> cow_source_block;
+    std::optional<std::uint32_t> private_retained_logits_slot;
+    std::optional<std::uint32_t> confirmed_retained_logits_slot;
+    std::optional<std::uint32_t> base_retained_logits_slot;
     std::array<std::uint32_t, kMaxRowHandoffLeases> held_handoff_placements{};
     std::uint32_t held_handoff_count = 0;
     std::optional<std::uint32_t> held_output_handoff_placement;
@@ -287,6 +325,7 @@ class HostScheduler {
     bool prefill_notified = false;
     bool last_has_next_token_logits = false;
     bool has_confirmed_owners = false;
+    bool any_owner_override = false;
     TurnStage stage = TurnStage::kIdle;
     bool worker_assigned = false;
     bool prefill_complete_pending = false;
@@ -307,15 +346,12 @@ class HostScheduler {
     std::vector<std::uint32_t> row_turn_indices;
     std::vector<BatchRowOutcome> outcomes;
     std::vector<RowErrorBuffer> row_error_buffers;
-    // Flat preallocated per-row owner outcomes (`workers * owner_count`) and
-    // per-owner checkpoint buffers (`workers * owner_count * cp_cap`).
-    std::vector<BatchStateOwnerOutcome> row_outcome_owners;
-    std::vector<std::uint64_t> row_outcome_checkpoints;
+    // Preallocated independent owner-delta buffers (bound once at init; zero
+    // per-submission initialization).
+    std::vector<BatchStateOwnerDelta> row_owner_deltas;
+    std::vector<std::uint64_t> row_owner_delta_checkpoints;
     std::vector<BatchScratchLease> scratch_leases;
     std::vector<std::uint32_t> scratch_lease_indices;
-    // Placements reserved for handoff/transfer per row (retained placements
-    // transfer to `turn.held_handoff_placements` on final prefill completion,
-    // while prefill-only transfer placements release with the submission).
     std::vector<ReservedRowHandoffs> row_reserved_handoffs;
     runtime::PreparedModel::ActiveUse active_use;
     std::size_t error_detail_len = 0;
@@ -326,8 +362,6 @@ class HostScheduler {
     runtime::ExecutionTarget target = runtime::ExecutionTarget::kMetal;
     runtime::ExecutionPhase phase = runtime::ExecutionPhase::kDecode;
     bool in_use = false;
-    // Completion fields written by `publish_completion()` before pushing to
-    // `completed_ring_`.
     bool completed_ok = true;
     bool fallback_eligible = false;
     ErrorCode completion_error_code = ErrorCode::kInvalidArgument;
@@ -338,11 +372,23 @@ class HostScheduler {
   struct WaitingEntry {
     QueuedTurnInput input;
     std::uint64_t enqueue_seq = 0;
+    // Value-only cached candidates for queued retry (no pins or tree pointers).
+    std::array<CacheCandidate, kMaxSavedAdmissionCandidates> saved_candidates{};
+    std::size_t saved_candidate_count = 0;
+    std::uint64_t saved_scope_epoch = 0;
+    bool has_saved_candidates = false;
   };
 
   struct AdmissionPrepared {
     std::uint64_t needed_tokens = 0;
     std::optional<std::uint32_t> backing_slot_idx;
+    std::uint64_t backing_id = 0;
+    std::size_t read_block_count = 0;
+    std::size_t write_block_count = 0;
+    std::optional<std::uint32_t> cow_source_block;
+    std::optional<std::uint32_t> private_logits_slot;
+    std::optional<std::uint32_t> base_logits_slot;
+    bool resources_acquired = false;
   };
 
   static void publish_completion_trampoline(
@@ -354,23 +400,15 @@ class HostScheduler {
 
   void coordinator_loop();
 
-  void sweep_reclaimed_backings_locked() noexcept;
-  std::optional<std::uint32_t> try_acquire_backing_slot_locked(
-      std::uint64_t pinned_base_backing_id = 0) noexcept;
+  void release_prepared_admission_locked(AdmissionPrepared& prep) noexcept;
+  std::optional<BatchRetainedLogitsBinding> make_logits_binding(
+      std::optional<std::uint32_t> slot_id) const noexcept;
 
-  // Evaluates live prefix candidates, reclaims idle cache entries if needed,
-  // and checks worker, sequence token, and writable backing capacity together.
-  // Treats prefix reuse as an optimization: if retaining a candidate prevents
-  // progress while a feasible resume or cold replay fits, drops provisional
-  // claims and selects the feasible path. On true, keeps `base_cache_lease_out`
-  // pinned (when reusing a base) and fills `out_prepared`. On false, leaves
-  // `base_cache_lease_out` empty so waiters hold no pins or partial
-  // reservations.
-  bool try_prepare_admission_locked(const WaitingEntry& entry,
+  // Single-operation select-and-pin admission with queued candidate reuse and
+  // fallback to earlier feasible candidates, then cold replay at zero.
+  bool try_prepare_admission_locked(WaitingEntry& entry,
                                     AdmissionPrepared& out_prepared) noexcept;
 
-  // Admits waiting turns into free `turns_` slots following oldest-fitting +
-  // first-claim-after-bypass rules. Returns number of turns admitted.
   std::uint32_t admit_waiting_locked(bool for_turn_executor,
                                      std::optional<std::uint32_t> target_worker,
                                      void** out_slot_cookie = nullptr) noexcept;
@@ -384,11 +422,10 @@ class HostScheduler {
   bool try_build_decode_or_project_locked(std::uint32_t sub_slot);
   bool try_build_prefill_locked(std::uint32_t sub_slot);
 
-  void attach_row_outcome_owners_locked(SubmissionRecord& sub,
-                                        std::size_t row_idx,
-                                        const ActiveTurn& turn) noexcept;
-  bool capture_confirmed_owners_locked(ActiveTurn& turn,
-                                       const BatchRowOutcome& out) noexcept;
+  void apply_owner_deltas_locked(ActiveTurn& turn,
+                                 const BatchRowOutcome& out) noexcept;
+  std::span<BatchStateOwnerDelta> row_deltas_span_locked(
+      SubmissionRecord& sub, std::size_t row_idx) noexcept;
 
   // Physical scratch/handoff lease helpers (zero heap allocation).
   bool placement_range_free_locked(std::uint32_t placement_idx,
@@ -436,9 +473,15 @@ class HostScheduler {
   const SequenceExecutionIdentity* execution_identity_ = nullptr;
   std::shared_ptr<const BatchExecutor> batch_executor_;
   HostStorageSpec spec_{};
+  runtime::PreparedStateLayout state_layout_;
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> state_id_to_owner_idx_;
   std::uint64_t max_active_sequence_tokens_ = 0;
   std::size_t state_owner_count_ = 0;
   std::size_t checkpoints_per_owner_cap_ = 8;
+  std::uint32_t kv_block_tokens_ = 16;
+  std::size_t max_blocks_per_seq_ = 1;
+  // Zero for logical and fixed-state-only executors.
+  std::size_t planned_kv_blocks_ = 0;
 
   mutable std::mutex mutex_;
   std::condition_variable coord_cv_;
@@ -450,14 +493,17 @@ class HostScheduler {
   std::uint64_t next_enqueue_seq_ = 1;
   std::uint64_t first_claim_enqueue_seq_ = 0;
 
-  // Active turns (`worker_limit` slots) & writable sequence backing pool.
+  // Active turns (`worker_limit` slots) and precomputed per-slice owner
+  // bindings (physical slice/block/logits ownership lives in
+  // `SequenceCachePool`).
   std::vector<std::unique_ptr<ActiveTurn>> turns_;
   std::vector<BackingSlot> backing_slots_;
+  runtime::RetainedLogitsPoolSpec retained_logits_pool_spec_{};
+  std::uint32_t retained_logits_buffer_index_ = 0;
   std::uint64_t reserved_seq_tokens_ = 0;
   std::uint64_t next_turn_id_ = 1;
   std::uint64_t next_submission_id_ = 1;
   std::uint64_t next_lease_tag_ = 1;
-  std::uint64_t next_backing_id_ = 1;
   std::uint64_t next_storage_generation_ = 1;
 
   // Round-robin dispatch state.
@@ -477,6 +523,8 @@ class HostScheduler {
   std::vector<std::uint32_t> scratch_turn_indices_;
   std::vector<std::uint32_t> scratch_lease_indices_;
   std::vector<BatchScratchLease> scratch_leases_;
+  std::vector<std::uint32_t> scratch_read_blocks_;
+  std::vector<std::uint32_t> scratch_write_blocks_;
 
   std::thread coordinator_thread_;
 
@@ -488,6 +536,9 @@ class HostScheduler {
   std::uint32_t prefill_rr_cursor_ = 0;
   std::uint32_t in_flight_submissions_ = 0;
 
+  bool retained_logits_pool_backed_ = false;
+  bool retained_logits_eligible_ = false;
+  bool block_table_eligible_ = true;
   bool track_idle_cache_tokens_ = false;
   bool shutting_down_ = false;
   bool coordinator_started_ = false;

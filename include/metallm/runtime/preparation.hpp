@@ -66,6 +66,23 @@ struct PreparedStateOwnerRange {
   std::uint64_t total_bytes = 0;
   std::uint64_t alignment = 1;
   Encoding encoding = Encoding::kF16;
+  std::uint32_t block_tokens = 0;
+  std::uint64_t block_stride_bytes = 0;
+  std::uint32_t block_count = 0;
+};
+
+// Persistent Metal device buffer range holding independent retained next-token
+// logits rows across turns (disjoint from reusable projection scratch arenas
+// and retained through the PreparedModel's final ActiveUse).
+struct PreparedRetainedLogitsPool {
+  std::uint32_t buffer = 0;  // Real Metal device buffer index in PreparedModel.
+  std::uint64_t offset = 0;  // Aligned byte offset within `buffer`.
+  std::uint32_t slot_count = 0;
+  std::uint64_t vocab_size = 0;
+  std::uint64_t row_stride_bytes = 0;
+  std::uint64_t total_bytes = 0;
+  std::uint64_t alignment = 256;
+  Encoding encoding = Encoding::kF16;
 };
 
 // A model ready for admission. Owns, for its whole lifetime: the artifact
@@ -106,6 +123,7 @@ class PreparedModel : public std::enable_shared_from_this<PreparedModel> {
   const std::vector<PreparedWeight>& weights() const;
   const std::vector<PreparedScratchArena>& scratch_arenas() const;
   const std::vector<PreparedStateOwnerRange>& state_owner_ranges() const;
+  const PreparedRetainedLogitsPool& retained_logits_pool() const;
   const std::vector<std::shared_ptr<const PreparedProgramAsset>>&
   bound_programs() const;
   std::uint32_t state_pool_buffer_count() const;

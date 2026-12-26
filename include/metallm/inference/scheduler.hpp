@@ -73,13 +73,77 @@ struct BatchStateOwnerBinding {
   std::uint64_t size_bytes = 0;
   std::uint64_t alignment = 1;
   Encoding encoding = Encoding::kF16;
+  std::uint32_t block_tokens = 0;
+  std::uint64_t block_stride_bytes = 0;
+  std::uint32_t block_count = 0;
   friend bool operator==(const BatchStateOwnerBinding&,
                          const BatchStateOwnerBinding&) = default;
+};
+
+// Resolved physical device range for one persistent retained-logits row
+// (disjoint from all reusable projection scratch arenas and all other live
+// retained predictions).
+struct BatchRetainedLogitsBinding {
+  std::uint32_t slot_id = 0;
+  std::uint32_t buffer_index = 0;
+  std::uint64_t offset = 0;
+  std::uint64_t size_bytes = 0;
+  std::uint64_t alignment = 256;
+  Encoding encoding = Encoding::kF16;
+  friend bool operator==(const BatchRetainedLogitsBinding&,
+                         const BatchRetainedLogitsBinding&) = default;
+};
+
+// One copy-on-write transfer required before a forked continuation writes into
+// a shared partial KV block or mutable fixed-state checkpoint.
+// Invariants:
+//  - Shared immutable prefix blocks are read in place and never copied.
+//  - Only the partial tail block (when `resume_position % kv_block_tokens !=
+//  0`)
+//    or a mutable fixed-state checkpoint slot is listed here before the first
+//    write step; once confirmed by the backend, `pending_copies` is cleared.
+struct BatchStateCopy {
+  enum class Kind : std::uint8_t {
+    kPartialKvBlock,
+    kFixedCheckpoint,
+  };
+
+  Kind kind = Kind::kPartialKvBlock;
+  std::uint32_t owner_id = 0;
+  std::uint32_t src_block_or_slot = 0;
+  std::uint32_t dst_block_or_slot = 0;
+  std::uint32_t valid_rows = 0;
+  std::uint64_t src_backing_id = 0;
+  std::uint64_t dst_backing_id = 0;
+  friend bool operator==(const BatchStateCopy&,
+                         const BatchStateCopy&) = default;
 };
 
 // Exclusive private sequence state destination bound to one admitted turn.
 // Distinct from `GenerationRequest` pool slots (which may outlive the turn
 // while retained by a caller) and from read-only `BatchRow::base_cache`.
+// Invariants:
+//  - `read_prefix_blocks` lists immutable prefix block IDs shared read-only
+//    from `base_cache` (held pinned and refcounted through final device
+//    completion). For planned paged full-history KV execution, resuming at
+//    `resume_position > 0` requires valid in-pool source blocks covering all
+//    full prefix blocks plus any partial tail block; missing or short source
+//    tables fall back to another feasible candidate or cold replay rather than
+//    substituting writable blocks for missing history.
+//  - `write_blocks` lists a complete set of private writable block IDs owned
+//    exclusively by this continuation for suffix/decode writes and any copied
+//    partial tail, strictly disjoint from all live shared/private snapshot
+//    blocks (including partial tail sources) and all other active turns.
+//    Capacity shortage fails reservation atomically and rolls back all
+//    provisional acquisitions; a short block table is never dispatched.
+//  - `pending_copies` lists only the copy-on-write partial-tail or mutable
+//    checkpoint copies needed before the first write; empty once confirmed.
+//  - `retained_logits_slot` (and `retained_logits_binding` when backed by a
+//    planned GPU pool), when present, names an independent retained GPU logits
+//    slot strictly disjoint from all live retained predictions and reusable
+//    projection scratch. When optional retention capacity is exhausted, these
+//    fields are unset and the turn completes without overwriting live
+//    predictions.
 struct BatchPrivateStateBinding {
   // Unique non-zero reservation identity for this turn's writable sequence
   // backing. Never reused while any accepted submission referencing it is in
@@ -90,10 +154,16 @@ struct BatchPrivateStateBinding {
   std::uint64_t storage_generation = 0;
   // Reserved writable token capacity for this turn's sequence state.
   std::uint64_t reserved_tokens = 0;
+  std::uint32_t kv_block_tokens = 16;
   // One writable range per non-alias state owner in `ResolvedModel::state`.
   // Points into coordinator-owned preallocated storage valid through
   // submission completion.
   std::span<const BatchStateOwnerBinding> owners;
+  std::span<const std::uint32_t> read_prefix_blocks;
+  std::span<const std::uint32_t> write_blocks;
+  std::span<const BatchStateCopy> pending_copies;
+  std::optional<std::uint32_t> retained_logits_slot;
+  std::optional<BatchRetainedLogitsBinding> retained_logits_binding;
 };
 
 // Stable per-row execution descriptor inside a BatchSubmission.
@@ -133,27 +203,31 @@ struct BatchRow {
   // Handoff/hidden-row lease carried from final prefill to Metal projection
   // (reserved ahead of production and disjoint from projection writes).
   std::optional<BatchScratchLease> handoff_lease;
+  // When `uses_retained_logits` is true, identifies the pinned snapshot's
+  // independent retained-logits slot (and resolved GPU range when planned),
+  // strictly distinct from projection scratch and `private_state`'s slot.
+  std::optional<std::uint32_t> base_retained_logits_slot;
+  std::optional<BatchRetainedLogitsBinding> base_retained_logits_binding;
 };
 
-// Preallocated per-owner confirmed state progress written by the backend
-// before calling `BatchCompletion::complete()`.
-// Invariants:
-//  - One entry per non-alias state owner in `ResolvedModel::state`, pre-filled
-//    with `owner_id`, `state_id`, and a preallocated writable
-//    `checkpoint_positions` buffer.
-//  - The backend writes exact saved checkpoints into
-//    `checkpoint_positions[0 .. checkpoint_count)` and sets `populated = true`.
-//  - The runtime publishes ONLY confirmed progress, generations, and
-//    checkpoints reported by successful completions (never inventing
-//    generations or unsupported checkpoint claims).
-struct BatchStateOwnerOutcome {
+// Independent state-owner change reported by a backend ONLY when an owner
+// diverges from the row's uniform advance (for example, saving a sparse
+// recurrent/convolution/PLE checkpoint, overriding a sliding-window earliest
+// retained position, or advancing an owner to a distinct confirmed position).
+// Normal uniform KV/decode steps report zero owner deltas.
+struct BatchStateOwnerDelta {
+  // Dense 0-based owner index matching `PreparedStateLayout::owners` (or
+  // resolved by `state_id` if `owner_index == UINT32_MAX`).
+  std::uint32_t owner_index = UINT32_MAX;
   std::uint32_t owner_id = 0;
   std::uint32_t state_id = 0;
   std::uint64_t processed_position = 0;
   std::uint64_t earliest_retained_position = 0;
   std::span<std::uint64_t> checkpoint_positions;
   std::uint32_t checkpoint_count = 0;
-  bool populated = false;
+  bool has_explicit_position = false;
+  bool has_explicit_earliest = false;
+  bool has_checkpoints = false;
 };
 
 // Preallocated per-row result destination written by the backend before
@@ -163,14 +237,30 @@ struct BatchStateOwnerOutcome {
 //    `BatchCompletion::complete()` is called.
 //  - Written exclusively by the backend before `complete()` and read by the
 //    coordinator only after observing publication (release/acquire handoff).
+//  - Progress contract:
+//      * `kPrefillChunk`: `consumed_tokens` in `[1, row.valid_tokens]` (0 only
+//        when `row.valid_tokens == 0`).
+//      * `kProjectAndSample`: fixed input progress is 0 (derived from phase;
+//        `consumed_tokens` consistency is audited only in diagnostic builds).
+//      * `kDecodeStep`: fixed input progress is 1 (derived from phase;
+//        `consumed_tokens` consistency is audited only in diagnostic builds).
+//  - When `state_confirmed` is true (and `storage_generation != 0`), all
+//    uniform state owners in `PreparedStateLayout` inherit the confirmed row
+//    advance (`row.start_position + consumed_tokens`), with ONLY independent
+//    changes supplied in `owner_deltas[0 .. owner_delta_count)`.
+//  - When `state_confirmed` is false, the turn still completes normally (if
+//    `!has_error`), but its state is not published as reusable cache state.
 //  - `error_detail`, when non-empty on failure, is copied per-row into bounded
 //    coordinator storage inside `complete()` before returning to the backend.
 struct BatchRowOutcome {
   std::uint64_t turn_id = 0;
   std::uint32_t slot_index = 0;
-  // Confirmed valid sequence position reached by this step (never counts
-  // padding tokens or unconsumed sampled IDs).
-  std::uint64_t processed_position = 0;
+  // Valid inputs consumed by this step (never counts padding or an unconsumed
+  // sampled token ID). Projection alone consumes 0 inputs.
+  std::uint32_t consumed_tokens = 0;
+  // True iff every required state owner in the prepared layout confirmed the
+  // row advance (modulo independent entries in `owner_deltas`).
+  bool state_confirmed = false;
   bool produced_token = false;
   std::uint32_t sampled_token_id = 0;
   // True only if `sampled_token_id` was already fed into sequence state;
@@ -186,10 +276,15 @@ struct BatchRowOutcome {
   Retryability error_retryability = Retryability::kPermanent;
   std::string_view error_detail;
   bool has_next_token_logits = false;
+  // Independent retained-logits slot holding next-token logits when
+  // `has_next_token_logits` is true (outlives reusable projection scratch).
+  std::optional<std::uint32_t> retained_logits_slot;
   std::uint64_t storage_generation = 0;
-  // Preallocated per-owner confirmed state progress (1:1 with
-  // `BatchRow::private_state.owners`). Valid until `complete()` is called.
-  std::span<BatchStateOwnerOutcome> state_owners;
+  // Preallocated buffer for independent owner deltas (bound once at scheduler
+  // init; zero per-submission initialization). Backends write only changed
+  // owners into `owner_deltas[0 .. owner_delta_count)`.
+  std::span<BatchStateOwnerDelta> owner_deltas;
+  std::uint32_t owner_delta_count = 0;
 };
 
 // Terminal status published once for an accepted batch submission.
@@ -236,6 +331,14 @@ struct BatchCapabilities {
   // together inside `max_batch_tokens`. Default false: prefill and decode are
   // dispatched as separate submissions.
   bool supports_mixed_prefill_decode_batch = false;
+  // True when the backend can produce and consume persistent retained
+  // next-token logits rows across turns. When false, the scheduler keeps
+  // retained-logits zero-replay reuse ineligible and replays safely instead.
+  bool supports_retained_logits = true;
+  // True when the backend consumes paged KV block tables and copy-on-write
+  // partial-tail descriptors. When false, block-table sharing/CoW stays
+  // ineligible and turns replay safely.
+  bool supports_block_table_state = true;
   // Optional compatibility identity distinguishing prepared batch variants.
   std::uint64_t variant_compatibility_key = 0;
 };

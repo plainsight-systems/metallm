@@ -1603,16 +1603,12 @@ class HandoffStandInExecutor final : public inference::BatchExecutor {
         }
         outcomes[i].turn_id = row.turn_id;
         outcomes[i].slot_index = row.slot_index;
-        outcomes[i].processed_position = row.start_position + row.valid_tokens;
+        outcomes[i].consumed_tokens = row.valid_tokens;
         outcomes[i].produced_token = false;
         outcomes[i].has_next_token_logits = false;
+        outcomes[i].state_confirmed = true;
         outcomes[i].storage_generation = row.private_state.storage_generation;
-        for (inference::BatchStateOwnerOutcome& so : outcomes[i].state_owners) {
-          so.processed_position = outcomes[i].processed_position;
-          so.earliest_retained_position = 0;
-          so.checkpoint_count = 0;
-          so.populated = true;
-        }
+        outcomes[i].owner_delta_count = 0;
       }
       inference::BatchCompletionStatus ok_status;
       ok_status.ok = true;

@@ -3914,5 +3914,293 @@ TEST_F(PlannerTest, Metal4LinearSegmentPublicCostAndHandoffContracts) {
 }
 #endif  // METALLM_DIAGNOSTICS
 
+// Contract: compiled PreparedStateLayout (aliases, restore rules, progress
+// groups, digest) and block/retained-logits host sizing persist across reopen,
+// reject incompatible model state layouts without supplying stale bindings,
+// and recompute cleanly on capacity changes.
+TEST_F(PlannerTest,
+       PreparedStateLayoutPersistsAcrossReopenAndRejectsStateLayoutMismatch) {
+  const models::ArtifactId id = model_->artifact.manifest.id;
+  models::ModelCatalog catalog(store_,
+                               models::AdapterRegistry::default_adapters(),
+                               models::ParseLimits{});
+  const ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+
+  const WorkloadSettings w1 = settings(2 * per_sequence(64), 2, 64);
+  auto cfg1 = catalog.configure(id, models::ModelSelection{}, device_,
+                                registry_, w1, std::stop_token{});
+  ASSERT_TRUE(cfg1) << cfg1.error().detail;
+  if (!cfg1->plan.has_value()) {
+    GTEST_FAIL() << "missing configured ExecutionPlan";
+  }
+  const ExecutionPlan& p1 = *cfg1->plan;
+  ASSERT_FALSE(p1.state_layout().owners.empty());
+  EXPECT_NE(p1.state_layout().layout_digest, 0ULL);
+  EXPECT_GT(p1.host_storage_spec().kv_block_tokens, 0U);
+
+  // Reopen catalog on a fresh ModelStore and verify state_layout survives
+  // identically through both ExecutionPlan and LoadPlan.
+  {
+    models::ModelStore fresh_store = testing::open_store(dir_.path());
+    const models::ModelCatalog fresh_cat(
+        fresh_store, models::AdapterRegistry::default_adapters(),
+        models::ParseLimits{});
+    auto loaded = fresh_cat.load_configuration(id, models::ModelSelection{},
+                                               device_, registry_,
+                                               /*allow_local_rebuild=*/false);
+    ASSERT_TRUE(loaded) << loaded.error().detail;
+    EXPECT_EQ(loaded->state_layout(), p1.state_layout());
+    EXPECT_EQ(loaded->host_storage_spec().kv_block_tokens,
+              p1.host_storage_spec().kv_block_tokens);
+
+    auto assessed = fresh_cat.assess_configured(id, models::ModelSelection{},
+                                                device_, registry_, ledger);
+    ASSERT_TRUE(assessed) << assessed.error().detail;
+    ASSERT_EQ(assessed->status, Assessment::Status::kEligible);
+    if (!assessed->plan.has_value()) {
+      GTEST_FAIL() << "missing assessed LoadPlan";
+    }
+    EXPECT_EQ(assessed->plan->state_layout(), p1.state_layout());
+  }
+
+  // Changing capacity produces a distinct plan_id with updated capacity and
+  // retains valid prepared state layout.
+  WorkloadSettings w2 = settings(3 * per_sequence(64), 3, 64);
+  auto cfg2 = catalog.configure(id, models::ModelSelection{}, device_,
+                                registry_, w2, std::stop_token{});
+  ASSERT_TRUE(cfg2) << cfg2.error().detail;
+  if (!cfg2->plan.has_value()) {
+    GTEST_FAIL() << "missing reconfigured ExecutionPlan";
+  }
+  EXPECT_NE(cfg2->plan->plan_id(), p1.plan_id());
+  EXPECT_EQ(cfg2->plan->effective_max_sequences(), 3U);
+  EXPECT_EQ(cfg2->plan->state_layout(), p1.state_layout());
+
+  // Verify Gemma 4 (sliding window + global KV + KV alias) and Qwen4 (sparse
+  // fixed state + KV) produce distinct layouts with accurate restore rules and
+  // alias binding.
+  auto g4 = models::AdapterRegistry::default_adapters().resolve(
+      testing::gemma4_full_schedule_description());
+  ASSERT_TRUE(g4);
+  models::ResolvedModel g4_aliased = *g4;
+  ASSERT_FALSE(g4_aliased.state.empty());
+  g4_aliased.state.push_back(models::StateSpec{
+      .id = static_cast<std::uint32_t>(g4_aliased.state.size() + 10U),
+      .component = models::ComponentKind::kTextDecoder,
+      .layer = 99,
+      .role = models::StateRole::kKeyValueCache,
+      .reset = models::StateResetPolicy::kZeroFill,
+      .reset_token_id = std::nullopt,
+      .geometry = g4_aliased.state[0].geometry,
+      .alias_of_state = g4_aliased.state[0].id});
+  const PreparedStateLayout g4_layout =
+      compile_prepared_state_layout(g4_aliased);
+  EXPECT_NE(g4_layout.layout_digest, 0ULL);
+  EXPECT_EQ(g4_layout.owners.size(), g4->state.size());
+  bool g4_has_sliding = false;
+  bool g4_has_alias = false;
+  for (const auto& o : g4_layout.owners) {
+    if (o.restore_rule == StateRestoreRule::kSlidingWindow) {
+      g4_has_sliding = true;
+      EXPECT_GT(o.window_tokens, 0U);
+    }
+    if (!o.alias_state_ids.empty()) {
+      g4_has_alias = true;
+    }
+  }
+  EXPECT_TRUE(g4_has_sliding);
+  EXPECT_TRUE(g4_has_alias);
+
+  auto q4 = models::AdapterRegistry::default_adapters().resolve(
+      testing::qwen4_full_schedule_description());
+  ASSERT_TRUE(q4);
+  const PreparedStateLayout q4_layout = compile_prepared_state_layout(*q4);
+  EXPECT_NE(q4_layout.layout_digest, g4_layout.layout_digest);
+  bool q4_has_sparse = false;
+  for (const auto& o : q4_layout.owners) {
+    if (o.restore_rule == StateRestoreRule::kSparseCheckpoint) {
+      q4_has_sparse = true;
+    }
+  }
+  EXPECT_TRUE(q4_has_sparse);
+
+  // Verify assessing a saved plan against a model with a different state
+  // layout is rejected as ineligible (incompatible saved decision cannot
+  // supply stale bindings).
+  models::ResolvedModel mutated = *model_;
+  mutated.state.push_back(
+      models::StateSpec{.id = 999,
+                        .component = models::ComponentKind::kTextDecoder,
+                        .layer = 99,
+                        .role = models::StateRole::kRecurrentMatrix,
+                        .reset = models::StateResetPolicy::kZeroFill,
+                        .reset_token_id = std::nullopt,
+                        .geometry = models::FixedTensorState{{8, 8}, {}},
+                        .alias_of_state = std::nullopt});
+  const Assessment stale_assess =
+      assess(p1, mutated, device_, registry_, ledger);
+  EXPECT_EQ(stale_assess.status, Assessment::Status::kIneligible);
+  EXPECT_FALSE(stale_assess.plan.has_value());
+}
+
+// The de23db3 writer configured this synthetic Qwen3 store using the same
+// device and settings. A fixed URL served in memory keeps the artifact ID
+// independent of the temporary directory. No network access is needed.
+TEST_F(PlannerTest,
+       StalePersistedPlanFormatVersionRejectedWithoutRunnableBindings) {
+  const testing::TempDir stale_dir;
+  std::filesystem::copy(std::filesystem::path(METALLM_FIXTURE_DIR) / "plan-v6",
+                        stale_dir.path(),
+                        std::filesystem::copy_options::recursive);
+
+  models::ModelStore stale_store = testing::open_store(stale_dir.path());
+  auto artifacts = stale_store.list();
+  ASSERT_TRUE(artifacts) << artifacts.error().detail;
+  ASSERT_EQ(artifacts->size(), 1U);
+  const models::ArtifactId id = artifacts->front();
+
+  models::ModelCatalog stale_cat(stale_store,
+                                 models::AdapterRegistry::default_adapters(),
+                                 models::ParseLimits{});
+  const ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+  const WorkloadSettings ws = settings(2 * per_sequence(64), 2, 64);
+
+  auto readiness = inspect_configuration_readiness(
+      stale_store, id, models::ModelSelection{}, device_, &registry_);
+  ASSERT_TRUE(readiness) << readiness.error().detail;
+  EXPECT_EQ(readiness->status, ConfigurationReadiness::Status::kIncompatible);
+
+  auto loaded_stale = stale_cat.load_configuration(id, models::ModelSelection{},
+                                                   device_, registry_, false);
+  ASSERT_FALSE(loaded_stale.has_value());
+  EXPECT_EQ(loaded_stale.error().code, ErrorCode::kInconsistent);
+
+  auto assessed_stale = stale_cat.assess_configured(
+      id, models::ModelSelection{}, device_, registry_, ledger);
+  ASSERT_FALSE(assessed_stale.has_value());
+  EXPECT_EQ(assessed_stale.error().code, ErrorCode::kInconsistent);
+
+  auto rebuilt = stale_cat.configure(id, models::ModelSelection{}, device_,
+                                     registry_, ws, std::stop_token{});
+  ASSERT_TRUE(rebuilt) << rebuilt.error().detail;
+  EXPECT_TRUE(rebuilt->plan.has_value());
+
+  models::ModelStore reopened_store = testing::open_store(stale_dir.path());
+  const models::ModelCatalog reopened_cat(
+      reopened_store, models::AdapterRegistry::default_adapters(),
+      models::ParseLimits{});
+  auto loaded_cur = reopened_cat.load_configuration(
+      id, models::ModelSelection{}, device_, registry_, false);
+  ASSERT_TRUE(loaded_cur) << loaded_cur.error().detail;
+
+  auto assessed_cur = reopened_cat.assess_configured(
+      id, models::ModelSelection{}, device_, registry_, ledger);
+  ASSERT_TRUE(assessed_cur) << assessed_cur.error().detail;
+  EXPECT_EQ(assessed_cur->status, Assessment::Status::kEligible);
+  EXPECT_TRUE(assessed_cur->plan.has_value());
+}
+
+// Contract: backend-declared persistent retained-logits pools are sized from
+// prepared vocabulary, encoding, alignment, and remaining cache budget,
+// charged once in state/steady estimates, persisted cleanly across reopen,
+// omitted safely when budget leaves no room, and rejected on invalid alignment.
+TEST_F(PlannerTest,
+       RetainedLogitsPoolBudgetsOncePersistsAndGatesTightCapacity) {
+  const models::ArtifactId id = model_->artifact.manifest.id;
+  const ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+
+  testing::TestOnlyExecution::Options opts;
+  opts.retained_logits = RetainedLogitsRequirement{
+      .encoding = Encoding::kF16, .alignment = 256, .max_slots = 4};
+  ExecutionRegistry logits_reg;
+  logits_reg.add(std::make_shared<testing::TestOnlyExecution>(opts));
+
+  const std::uint64_t expected_stride =
+      ((model_->vocabulary_size * 2ULL) + 255ULL) & ~255ULL;
+  const std::uint64_t expected_pool_bytes = expected_stride * 4ULL;
+  ASSERT_GT(expected_pool_bytes, 0ULL);
+
+  // Generous cache budget fits both 2 sequences of KV state AND all 4 retained
+  // logits slots, charged exactly once.
+  const WorkloadSettings ws_room =
+      settings(2 * per_sequence(64) + expected_pool_bytes + 4096ULL, 2, 64);
+  models::ModelCatalog catalog(store_,
+                               models::AdapterRegistry::default_adapters(),
+                               models::ParseLimits{});
+  auto cfg = catalog.configure(id, models::ModelSelection{}, device_,
+                               logits_reg, ws_room, std::stop_token{});
+  ASSERT_TRUE(cfg) << cfg.error().detail;
+  if (!cfg->plan.has_value()) {
+    GTEST_FAIL() << "missing retained-logits ExecutionPlan";
+  }
+  const ExecutionPlan& ep = *cfg->plan;
+  EXPECT_EQ(ep.retained_logits_pool().slot_count, 4U);
+  EXPECT_EQ(ep.retained_logits_pool().vocab_size, model_->vocabulary_size);
+  EXPECT_EQ(ep.retained_logits_pool().row_stride_bytes, expected_stride);
+  EXPECT_EQ(ep.retained_logits_pool().total_bytes, expected_pool_bytes);
+  EXPECT_EQ(ep.retained_logits_pool().alignment, 256U);
+  EXPECT_EQ(ep.retained_logits_pool().encoding, Encoding::kF16);
+  EXPECT_EQ(ep.host_storage_spec().max_retained_logits_slots, 4U);
+
+  std::uint64_t owners_bytes = 0;
+  for (const StateOwnerRange& r : ep.state_owner_ranges()) {
+    owners_bytes += r.total_bytes;
+    EXPECT_GT(r.block_tokens, 0U);
+    EXPECT_GT(r.block_stride_bytes, 0U);
+    EXPECT_GT(r.block_count, 0U);
+  }
+
+  // Reopen on fresh store and verify pool spec, block geometry, and single
+  // byte charge survive identically.
+  {
+    models::ModelStore fresh_store = testing::open_store(dir_.path());
+    const models::ModelCatalog fresh_cat(
+        fresh_store, models::AdapterRegistry::default_adapters(),
+        models::ParseLimits{});
+    auto loaded = fresh_cat.load_configuration(id, models::ModelSelection{},
+                                               device_, logits_reg,
+                                               /*allow_local_rebuild=*/false);
+    ASSERT_TRUE(loaded) << loaded.error().detail;
+    EXPECT_EQ(loaded->retained_logits_pool(), ep.retained_logits_pool());
+    EXPECT_EQ(loaded->state_owner_ranges(), ep.state_owner_ranges());
+
+    auto assessed = fresh_cat.assess_configured(id, models::ModelSelection{},
+                                                device_, logits_reg, ledger);
+    ASSERT_TRUE(assessed) << assessed.error().detail;
+    ASSERT_EQ(assessed->status, Assessment::Status::kEligible);
+    if (!assessed->plan.has_value() || !assessed->estimate.has_value()) {
+      GTEST_FAIL() << "missing assessed LoadPlan or estimate";
+    }
+    EXPECT_EQ(assessed->plan->retained_logits_pool(),
+              ep.retained_logits_pool());
+    EXPECT_EQ(assessed->estimate->state_bytes,
+              owners_bytes + expected_pool_bytes);
+    EXPECT_LE(assessed->estimate->state_bytes, ws_room.cache_budget_bytes);
+  }
+
+  // Tight cache budget fits 1 sequence of KV state with zero remaining room
+  // for retained logits -> pool gracefully sizes to 0 slots while staying
+  // eligible.
+  const WorkloadSettings ws_tight = settings(per_sequence(64), 1, 64);
+  const Assessment tight_a =
+      assess(*model_, device_, logits_reg, ws_tight, ledger);
+  ASSERT_EQ(tight_a.status, Assessment::Status::kEligible);
+  if (!tight_a.plan.has_value()) {
+    GTEST_FAIL() << "missing tight-budget LoadPlan";
+  }
+  EXPECT_EQ(tight_a.plan->retained_logits_pool().slot_count, 0U);
+  EXPECT_EQ(tight_a.plan->retained_logits_pool().total_bytes, 0U);
+  EXPECT_EQ(tight_a.plan->host_storage_spec().max_retained_logits_slots, 0U);
+
+  // Invalid non-power-of-two alignment is rejected cleanly.
+  testing::TestOnlyExecution::Options bad_opts;
+  bad_opts.retained_logits = RetainedLogitsRequirement{
+      .encoding = Encoding::kF16, .alignment = 192, .max_slots = 2};
+  ExecutionRegistry bad_reg;
+  bad_reg.add(std::make_shared<testing::TestOnlyExecution>(bad_opts));
+  const Assessment bad_a = assess(*model_, device_, bad_reg, ws_room, ledger);
+  EXPECT_EQ(bad_a.status, Assessment::Status::kIneligible);
+}
+
 }  // namespace
 }  // namespace metallm::runtime

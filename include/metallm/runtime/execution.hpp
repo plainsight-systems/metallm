@@ -327,10 +327,27 @@ struct ShapeEnvelope {
   std::uint64_t max_context_tokens;
 };
 
+// Optional persistent retained-logits storage requirement declared by an
+// ExecutionImplementation that produces and consumes independent next-token
+// prediction rows across turns. Absent (std::nullopt) when the backend does
+// not support persistent retained predictions (keeping retained-logits reuse
+// ineligible and replaying safely).
+struct RetainedLogitsRequirement {
+  Encoding encoding = Encoding::kF16;  // kF16, kBF16, or kF32.
+  std::uint64_t alignment = 256;       // Power of two >= 1.
+  // Maximum persistent retained prediction rows requested (0 derives
+  // `max_cache_entries + effective_max_sequences`, capped by remaining
+  // `cache_budget_bytes` and `device.max_buffer_length`).
+  std::uint32_t max_slots = 0;
+  friend bool operator==(const RetainedLogitsRequirement&,
+                         const RetainedLogitsRequirement&) = default;
+};
+
 struct ExecutionRequirements {
   std::vector<WeightPlacement> weights;
   std::vector<TransformOutputSpec> transforms;
   std::vector<StateRequirement> state;
+  std::optional<RetainedLogitsRequirement> retained_logits;
   std::uint64_t host_overhead_bytes = 0;          // Steady host overhead.
   std::uint64_t transient_preparation_bytes = 0;  // Peak during transforms.
   // False when backend costs are missing or unmeasured for this model/device,

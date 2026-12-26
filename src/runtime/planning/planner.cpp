@@ -41,6 +41,8 @@ struct LoadPlan::Data {
   std::uint64_t device_registry_id = 0;
   ExecutionRequirements requirements;
   std::vector<StateOwnerRange> state_owner_ranges;
+  RetainedLogitsPoolSpec retained_logits_pool;
+  PreparedStateLayout state_layout;
   std::shared_ptr<const PhaseSchedule> prefill_schedule;
   std::shared_ptr<const PhaseSchedule> resumed_prefill_schedule;
   std::shared_ptr<const PhaseSchedule> fallback_prefill_schedule;
@@ -462,6 +464,43 @@ plan_state_owner_ranges(const ExecutionRequirements& requirements,
     range.total_bytes = *owner_total;
     range.alignment = req.alignment;
     range.encoding = req.encoding;
+    if (const auto* full =
+            std::get_if<FullHistoryStateAllocation>(&req.retention)) {
+      const auto per_seq_blocks =
+          checked_ceil_div(max_context_tokens, full->block_tokens);
+      const auto total_blocks =
+          per_seq_blocks ? checked_mul(*per_seq_blocks, effective_sequences)
+                         : std::nullopt;
+      if (!total_blocks ||
+          *total_blocks > std::numeric_limits<std::uint32_t>::max()) {
+        return internal::fail(Stage::kPlanning, ErrorCode::kLimitExceeded,
+                              "state owner block count overflows");
+      }
+      range.block_tokens = full->block_tokens;
+      range.block_stride_bytes = full->bytes_per_block;
+      range.block_count = static_cast<std::uint32_t>(*total_blocks);
+    } else if (const auto* win =
+                   std::get_if<WindowBoundedStateAllocation>(&req.retention)) {
+      const auto cap = checked_add(win->window_tokens, win->overlap_tokens);
+      const std::uint64_t eff_toks =
+          cap ? std::min(max_context_tokens, *cap) : max_context_tokens;
+      const auto per_seq_blocks = checked_ceil_div(eff_toks, win->block_tokens);
+      const auto total_blocks =
+          per_seq_blocks ? checked_mul(*per_seq_blocks, effective_sequences)
+                         : std::nullopt;
+      if (!cap || !total_blocks ||
+          *total_blocks > std::numeric_limits<std::uint32_t>::max()) {
+        return internal::fail(Stage::kPlanning, ErrorCode::kLimitExceeded,
+                              "window state owner block count overflows");
+      }
+      range.block_tokens = win->block_tokens;
+      range.block_stride_bytes = win->bytes_per_block;
+      range.block_count = static_cast<std::uint32_t>(*total_blocks);
+    } else {
+      range.block_tokens = 0;
+      range.block_stride_bytes = *per_seq;
+      range.block_count = effective_sequences;
+    }
     ranges.push_back(std::move(range));
   }
   if (cur_offset > 0) {
@@ -1330,6 +1369,88 @@ Result<ExecutionPlan> build_plan_for_implementation(
     }
   }
 
+  // Budget optional persistent retained-logits pool inside the remaining
+  // `cache_budget_bytes` when the backend declares support. Each physical
+  // allocation is charged once in `planned_state_bytes` (covering unified
+  // steady/peak and Metal steady/peak) and lives independently of reusable
+  // projection scratch.
+  RetainedLogitsPoolSpec retained_logits_pool{};
+  if (requirements->retained_logits.has_value()) {
+    const RetainedLogitsRequirement& rl_req = *requirements->retained_logits;
+    if (!is_power_of_two(rl_req.alignment)) {
+      return fail(ErrorCode::kInvalidArgument,
+                  "retained logits alignment must be a power of two");
+    }
+    std::uint64_t elem_bytes = 0;
+    switch (rl_req.encoding) {
+      case Encoding::kF16:
+      case Encoding::kBF16:
+        elem_bytes = 2ULL;
+        break;
+      case Encoding::kF32:
+        elem_bytes = 4ULL;
+        break;
+      default:
+        return fail(ErrorCode::kInvalidArgument,
+                    "retained logits encoding must be F16, BF16, or F32");
+    }
+    if (model.vocabulary_size > 0) {
+      const auto raw_row = checked_mul(model.vocabulary_size, elem_bytes);
+      const auto row_stride =
+          raw_row ? align_up(*raw_row, rl_req.alignment) : std::nullopt;
+      if (!row_stride || *row_stride == 0) {
+        return fail(ErrorCode::kLimitExceeded,
+                    "retained logits row byte accounting overflows");
+      }
+      retained_logits_pool.vocab_size = model.vocabulary_size;
+      retained_logits_pool.row_stride_bytes = *row_stride;
+      retained_logits_pool.alignment = rl_req.alignment;
+      retained_logits_pool.encoding = rl_req.encoding;
+
+      const std::uint64_t remaining_cache =
+          settings.cache_budget_bytes > planned_state_bytes
+              ? (settings.cache_budget_bytes - planned_state_bytes)
+              : 0ULL;
+      const std::uint64_t max_by_budget = remaining_cache / *row_stride;
+      const std::uint64_t max_by_buf =
+          device.max_buffer_length > 0
+              ? (device.max_buffer_length / *row_stride)
+              : max_by_budget;
+      const std::uint64_t default_slots =
+          std::max<std::uint64_t>(1ULL, settings.max_cache_entries) +
+          static_cast<std::uint64_t>(effective_sequences);
+      const std::uint64_t requested_slots =
+          rl_req.max_slots > 0 ? static_cast<std::uint64_t>(rl_req.max_slots)
+                               : default_slots;
+      const std::uint64_t budgeted_slots =
+          std::min({requested_slots, max_by_budget, max_by_buf,
+                    static_cast<std::uint64_t>(
+                        std::numeric_limits<std::uint32_t>::max())});
+      if (budgeted_slots > 0) {
+        const auto total_logits = checked_mul(budgeted_slots, *row_stride);
+        const auto next_state =
+            total_logits ? checked_add(planned_state_bytes, *total_logits)
+                         : std::nullopt;
+        if (!total_logits || !next_state) {
+          return fail(ErrorCode::kLimitExceeded,
+                      "retained logits pool byte accounting overflows");
+        }
+        std::uint32_t next_pool_buf = 0;
+        for (const StateOwnerRange& r : state_owner_ranges) {
+          if (r.total_bytes > 0) {
+            next_pool_buf = std::max(next_pool_buf, r.buffer_index + 1U);
+          }
+        }
+        retained_logits_pool.buffer_index = next_pool_buf;
+        retained_logits_pool.offset = 0;
+        retained_logits_pool.slot_count =
+            static_cast<std::uint32_t>(budgeted_slots);
+        retained_logits_pool.total_bytes = *total_logits;
+        planned_state_bytes = *next_state;
+      }
+    }
+  }
+
   const ShapeEnvelope shape{.max_sequences = effective_sequences,
                             .max_batch_tokens = settings.max_batch_tokens,
                             .max_context_tokens = settings.max_context_tokens};
@@ -1356,6 +1477,13 @@ Result<ExecutionPlan> build_plan_for_implementation(
 
   inference::HostStorageSpec host_spec = derive_host_storage_spec(
       model, settings, effective_sequences, tokenizer_resources);
+  for (const StateOwnerRange& r : state_owner_ranges) {
+    if (r.block_tokens > 0) {
+      host_spec.kv_block_tokens = r.block_tokens;
+      break;
+    }
+  }
+  host_spec.max_retained_logits_slots = retained_logits_pool.slot_count;
   inference::HostStorageRequirements host_req =
       inference::compute_host_storage_requirements(host_spec);
   const inference::SessionStorageSpec session_spec =
@@ -1601,6 +1729,9 @@ Result<ExecutionPlan> build_plan_for_implementation(
   plan_data.transform_assets = std::move(transform_assets);
   plan_data.requirements = std::move(*requirements);
   plan_data.state_owner_ranges = std::move(state_owner_ranges);
+  plan_data.retained_logits_pool = retained_logits_pool;
+  plan_data.state_layout =
+      compile_prepared_state_layout(model, plan_data.state_owner_ranges);
   plan_data.prefill_schedule = std::move(fresh_prefill_schedule);
   plan_data.resumed_prefill_schedule = std::move(resumed_prefill_schedule);
   plan_data.fallback_prefill_schedule = std::move(fallback_prefill_schedule);
@@ -1686,6 +1817,8 @@ std::shared_ptr<const LoadPlan::Data> make_load_plan_data(
       .device_registry_id = d.device_registry_id,
       .requirements = d.requirements,
       .state_owner_ranges = d.state_owner_ranges,
+      .retained_logits_pool = d.retained_logits_pool,
+      .state_layout = d.state_layout,
       .prefill_schedule = d.prefill_schedule,
       .resumed_prefill_schedule = d.resumed_prefill_schedule,
       .fallback_prefill_schedule = d.fallback_prefill_schedule,
@@ -1762,6 +1895,9 @@ std::string compute_execution_plan_id(const models::ResolvedModel& model,
         {"align", JsonValue::make_unsigned(range.alignment)},
         {"enc",
          JsonValue::make_unsigned(static_cast<std::uint64_t>(range.encoding))},
+        {"blk_tok", JsonValue::make_unsigned(range.block_tokens)},
+        {"blk_stride", JsonValue::make_unsigned(range.block_stride_bytes)},
+        {"blk_cnt", JsonValue::make_unsigned(range.block_count)},
     }));
   }
 
@@ -1898,6 +2034,13 @@ std::string compute_execution_plan_id(const models::ResolvedModel& model,
            plan.host_storage_spec.max_in_flight_submissions)},
       {"max_scratch_placements",
        JsonValue::make_unsigned(plan.host_storage_spec.max_scratch_placements)},
+      {"kv_block_tokens",
+       JsonValue::make_unsigned(plan.host_storage_spec.kv_block_tokens)},
+      {"max_retained_logits_slots",
+       JsonValue::make_unsigned(
+           plan.host_storage_spec.max_retained_logits_slots)},
+      {"state_layout_digest",
+       JsonValue::make_unsigned(plan.state_layout.layout_digest)},
       {"reserved_sessions",
        JsonValue::make_unsigned(plan.settings.reserved_sessions)},
       {"session_max_history_messages",
@@ -1945,6 +2088,24 @@ std::string compute_execution_plan_id(const models::ResolvedModel& model,
       {"mapped_spans", JsonValue::make_array(std::move(span_summary))},
       {"transforms", JsonValue::make_array(std::move(transform_keys))},
       {"state_ranges", JsonValue::make_array(std::move(state_summary))},
+      {"retained_logits_pool",
+       JsonValue::make_object({
+           {"buf",
+            JsonValue::make_unsigned(plan.retained_logits_pool.buffer_index)},
+           {"off", JsonValue::make_unsigned(plan.retained_logits_pool.offset)},
+           {"slots",
+            JsonValue::make_unsigned(plan.retained_logits_pool.slot_count)},
+           {"vocab",
+            JsonValue::make_unsigned(plan.retained_logits_pool.vocab_size)},
+           {"stride", JsonValue::make_unsigned(
+                          plan.retained_logits_pool.row_stride_bytes)},
+           {"total",
+            JsonValue::make_unsigned(plan.retained_logits_pool.total_bytes)},
+           {"align",
+            JsonValue::make_unsigned(plan.retained_logits_pool.alignment)},
+           {"enc", JsonValue::make_unsigned(static_cast<std::uint64_t>(
+                       plan.retained_logits_pool.encoding))},
+       })},
       {"scratch_arenas",
        JsonValue::make_array(std::move(scratch_arenas_summary))},
       {"scratch_placements",
@@ -2108,6 +2269,12 @@ const ExecutionRequirements& ExecutionPlan::requirements() const {
 const std::vector<StateOwnerRange>& ExecutionPlan::state_owner_ranges() const {
   return data_->state_owner_ranges;
 }
+const RetainedLogitsPoolSpec& ExecutionPlan::retained_logits_pool() const {
+  return data_->retained_logits_pool;
+}
+const PreparedStateLayout& ExecutionPlan::state_layout() const {
+  return data_->state_layout;
+}
 const PhaseSchedule& ExecutionPlan::prefill_schedule() const {
   return *data_->prefill_schedule;
 }
@@ -2267,6 +2434,12 @@ const ExecutionRequirements& LoadPlan::requirements() const {
 }
 const std::vector<StateOwnerRange>& LoadPlan::state_owner_ranges() const {
   return data_->state_owner_ranges;
+}
+const RetainedLogitsPoolSpec& LoadPlan::retained_logits_pool() const {
+  return data_->retained_logits_pool;
+}
+const PreparedStateLayout& LoadPlan::state_layout() const {
+  return data_->state_layout;
 }
 const PhaseSchedule& LoadPlan::prefill_schedule() const {
   return *data_->prefill_schedule;
@@ -2652,6 +2825,13 @@ Assessment assess(const ExecutionPlan& saved_plan,
     reasons.push_back({ErrorCode::kInconsistent,
                        "persisted execution plan was built for a different "
                        "model selection"});
+  }
+  const PreparedStateLayout expected_state_layout =
+      compile_prepared_state_layout(model, saved_plan.state_owner_ranges());
+  if (!(saved_plan.state_layout() == expected_state_layout)) {
+    reasons.push_back({ErrorCode::kInconsistent,
+                       "persisted prepared state layout does not match the "
+                       "resolved model state topology"});
   }
   if (saved_plan.device_registry_id() != device.registry_id ||
       saved_plan.device_page_size() != device.page_size ||

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/alloc_diag.hpp"
+#include "inference/cache_resource_internal.hpp"
 #include "inference/scheduler_internal.hpp"
 
 namespace metallm::inference {
@@ -78,6 +79,17 @@ void BatchCompletion::disarm() noexcept {
 namespace scheduler_internal {
 
 namespace {
+
+// Projection scratch may hold logits even when the backend did not persist
+// them. Only a confirmed write to this turn's destination survives the row.
+std::optional<std::uint32_t> confirmed_prediction(
+    const BatchRow& row, const BatchRowOutcome& out) noexcept {
+  if (out.state_confirmed && out.has_next_token_logits &&
+      out.retained_logits_slot == row.private_state.retained_logits_slot) {
+    return out.retained_logits_slot;
+  }
+  return std::nullopt;
+}
 
 bool ranges_overlap(const BatchScratchLease& a,
                     const BatchScratchLease& b) noexcept {
@@ -167,17 +179,34 @@ std::uint64_t compute_scheduler_host_bytes(
   const std::uint64_t owners = spec.max_state_owners;
   const std::uint64_t cp_cap =
       std::max<std::size_t>(1U, spec.max_checkpoints_per_owner);
-  const std::uint64_t backing_slots =
-      workers + std::max<std::size_t>(1U, spec.max_cache_entries);
+  const std::uint64_t cache_entries =
+      std::max<std::size_t>(1U, spec.max_cache_entries);
+  const std::uint64_t backing_slots = workers + cache_entries;
+  const std::uint64_t logits_slots = spec.max_retained_logits_slots > 0
+                                         ? spec.max_retained_logits_slots
+                                         : (cache_entries + workers);
+  const std::uint64_t kv_block_tokens =
+      std::max<std::uint32_t>(1U, spec.kv_block_tokens);
+  const std::uint64_t blocks_per_seq = std::max<std::uint64_t>(
+      1ULL,
+      (spec.max_context_tokens + kv_block_tokens - 1ULL) / kv_block_tokens);
+  const std::uint64_t total_pool_blocks =
+      std::max<std::uint64_t>(1ULL, backing_slots * blocks_per_seq);
 
   const std::uint64_t waiting_bytes =
-      in_flight_reqs * (sizeof(QueuedTurnInput) + sizeof(std::uint64_t));
+      in_flight_reqs *
+      (sizeof(QueuedTurnInput) + sizeof(std::uint64_t) * 2ULL +
+       kMaxSavedAdmissionCandidates * sizeof(CacheCandidate) + 16ULL);
   const std::uint64_t active_turn_bytes =
       workers * (sizeof(TurnWorkerEvent) + sizeof(std::condition_variable) +
-                 320ULL + sizeof(void*) + owners * 32ULL +
-                 owners * cp_cap * sizeof(std::uint64_t));
+                 384ULL + sizeof(void*) + owners * 32ULL +
+                 owners * cp_cap * sizeof(std::uint64_t) +
+                 blocks_per_seq * sizeof(std::uint32_t) * 2ULL +
+                 (owners + 1ULL) * sizeof(BatchStateCopy));
   const std::uint64_t backing_table_bytes =
-      backing_slots * (48ULL + owners * sizeof(BatchStateOwnerBinding));
+      backing_slots * (32ULL + owners * sizeof(BatchStateOwnerBinding)) +
+      logits_slots * 24ULL + total_pool_blocks * 24ULL +
+      blocks_per_seq * sizeof(std::uint32_t) * 2ULL;
   const std::uint64_t rr_bytes = workers * sizeof(std::uint8_t);
   const std::uint64_t per_submission_bytes =
       workers *
@@ -185,7 +214,7 @@ std::uint64_t compute_scheduler_host_bytes(
            sizeof(std::array<std::uint32_t, 4>) + sizeof(std::array<bool, 4>) +
            sizeof(std::uint32_t) + sizeof(std::optional<std::uint32_t>) +
            kSchedulerErrorDetailCap + sizeof(std::size_t) +
-           owners * sizeof(BatchStateOwnerOutcome) +
+           owners * sizeof(BatchStateOwnerDelta) +
            owners * cp_cap * sizeof(std::uint64_t)) +
       placements * (sizeof(BatchScratchLease) + sizeof(std::uint32_t)) +
       kSchedulerErrorDetailCap + 128ULL;
@@ -223,6 +252,11 @@ HostScheduler::HostScheduler(Config config)
                                   count_non_alias_owners(config.model))),
       checkpoints_per_owner_cap_(
           std::max<std::size_t>(1U, spec_.max_checkpoints_per_owner)),
+      kv_block_tokens_(std::max<std::uint32_t>(1U, spec_.kv_block_tokens)),
+      max_blocks_per_seq_(std::max<std::size_t>(
+          1U, static_cast<std::size_t>(
+                  (spec_.max_context_tokens + kv_block_tokens_ - 1ULL) /
+                  kv_block_tokens_))),
       capabilities_(batch_executor_ ? batch_executor_->capabilities()
                                     : BatchCapabilities{}),
       max_batch_tokens_(std::max<std::uint32_t>(1U, spec_.max_batch_tokens)),
@@ -230,6 +264,21 @@ HostScheduler::HostScheduler(Config config)
           std::max<std::uint32_t>(1U, capabilities_.max_in_flight_submissions),
           1U, std::max<std::uint32_t>(1U, spec_.max_in_flight_submissions))),
       track_idle_cache_tokens_(config.track_idle_cache_tokens) {
+  if (config.state_layout != nullptr) {
+    state_layout_ = *config.state_layout;
+  } else if (load_plan_ != nullptr &&
+             !load_plan_->state_layout().owners.empty()) {
+    state_layout_ = load_plan_->state_layout();
+  } else if (model_ != nullptr) {
+    state_layout_ = runtime::compile_prepared_state_layout(*model_);
+  }
+  state_id_to_owner_idx_.reserve(state_layout_.owners.size());
+  for (const auto& o : state_layout_.owners) {
+    state_id_to_owner_idx_.emplace_back(o.primary_state_id, o.owner_index);
+  }
+  std::sort(state_id_to_owner_idx_.begin(), state_id_to_owner_idx_.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+
   const std::size_t workers = std::max<std::uint32_t>(1U, spec_.worker_limit);
   const std::size_t max_reqs =
       std::max<std::size_t>(workers, spec_.max_in_flight_requests);
@@ -239,14 +288,69 @@ HostScheduler::HostScheduler(Config config)
   for (std::size_t i = 0; i < workers; ++i) {
     auto t = std::make_unique<ActiveTurn>();
     t->worker_slot = static_cast<std::uint32_t>(i);
-    t->confirmed_owners.resize(state_owner_count_);
-    t->confirmed_checkpoints.resize(state_owner_count_ *
-                                    checkpoints_per_owner_cap_);
     turns_.push_back(std::move(t));
   }
   round_remaining_.assign(workers, 0);
 
-  // Initialize preallocated writable sequence backing slices.
+  // Resolve honest capability & planned retained-logits backing eligibility.
+  block_table_eligible_ = capabilities_.supports_block_table_state;
+  if (prepared_model_ != nullptr) {
+    const auto& p = prepared_model_->retained_logits_pool();
+    retained_logits_pool_spec_ =
+        runtime::RetainedLogitsPoolSpec{.buffer_index = p.buffer,
+                                        .offset = p.offset,
+                                        .slot_count = p.slot_count,
+                                        .vocab_size = p.vocab_size,
+                                        .row_stride_bytes = p.row_stride_bytes,
+                                        .total_bytes = p.total_bytes,
+                                        .alignment = p.alignment,
+                                        .encoding = p.encoding};
+    retained_logits_buffer_index_ = p.buffer;
+    retained_logits_pool_backed_ = (p.slot_count > 0);
+  } else if (load_plan_ != nullptr) {
+    retained_logits_pool_spec_ = load_plan_->retained_logits_pool();
+    retained_logits_buffer_index_ = retained_logits_pool_spec_.buffer_index;
+    retained_logits_pool_backed_ = (retained_logits_pool_spec_.slot_count > 0);
+  }
+  retained_logits_eligible_ =
+      capabilities_.supports_retained_logits &&
+      (load_plan_ == nullptr || retained_logits_pool_backed_);
+
+  // Initialize preallocated writable sequence backing slices and derive KV
+  // block geometry from the immutable planned/prepared state owner ranges.
+  std::uint32_t planned_block_tokens = 0;
+  std::size_t planned_full_kv_blocks = 0;
+  std::size_t planned_any_kv_blocks = 0;
+  struct PlannedBlockGeom {
+    std::uint32_t owner_id = 0;
+    std::uint32_t block_tokens = 0;
+    std::uint64_t block_count = 0;
+  };
+  auto record_planned_block_geom = [&](PlannedBlockGeom g) noexcept {
+    if (g.block_tokens == 0 || g.block_count == 0) {
+      return;
+    }
+    bool is_full_history = false;
+    for (const auto& o : state_layout_.owners) {
+      if (o.owner_id == g.owner_id &&
+          o.restore_rule == runtime::StateRestoreRule::kFullHistory) {
+        is_full_history = true;
+        break;
+      }
+    }
+    if (planned_block_tokens == 0 || is_full_history) {
+      planned_block_tokens = g.block_tokens;
+    }
+    const auto bc = static_cast<std::size_t>(g.block_count);
+    if (is_full_history) {
+      planned_full_kv_blocks = (planned_full_kv_blocks == 0)
+                                   ? bc
+                                   : std::min(planned_full_kv_blocks, bc);
+    }
+    planned_any_kv_blocks =
+        (planned_any_kv_blocks == 0) ? bc : std::min(planned_any_kv_blocks, bc);
+  };
+
   if (prepared_model_ != nullptr &&
       !prepared_model_->state_owner_ranges().empty()) {
     const std::size_t slice_count =
@@ -254,6 +358,11 @@ HostScheduler::HostScheduler(Config config)
     const auto& ranges = prepared_model_->state_owner_ranges();
     state_owner_count_ = ranges.size();
     backing_slots_.resize(slice_count);
+    for (const runtime::PreparedStateOwnerRange& r : ranges) {
+      record_planned_block_geom({.owner_id = r.owner_id,
+                                 .block_tokens = r.block_tokens,
+                                 .block_count = r.block_count});
+    }
     for (std::size_t s = 0; s < slice_count; ++s) {
       backing_slots_[s].owners.reserve(ranges.size());
       for (const runtime::PreparedStateOwnerRange& r : ranges) {
@@ -265,7 +374,10 @@ HostScheduler::HostScheduler(Config config)
                 r.offset + static_cast<std::uint64_t>(s) * r.per_sequence_bytes,
             .size_bytes = r.per_sequence_bytes,
             .alignment = r.alignment,
-            .encoding = r.encoding});
+            .encoding = r.encoding,
+            .block_tokens = r.block_tokens,
+            .block_stride_bytes = r.block_stride_bytes,
+            .block_count = r.block_count});
       }
     }
   } else if (load_plan_ != nullptr &&
@@ -275,6 +387,11 @@ HostScheduler::HostScheduler(Config config)
     const auto& ranges = load_plan_->state_owner_ranges();
     state_owner_count_ = ranges.size();
     backing_slots_.resize(slice_count);
+    for (const runtime::StateOwnerRange& r : ranges) {
+      record_planned_block_geom({.owner_id = r.owner_id,
+                                 .block_tokens = r.block_tokens,
+                                 .block_count = r.block_count});
+    }
     for (std::size_t s = 0; s < slice_count; ++s) {
       backing_slots_[s].owners.reserve(ranges.size());
       for (const runtime::StateOwnerRange& r : ranges) {
@@ -286,42 +403,88 @@ HostScheduler::HostScheduler(Config config)
                 r.offset + static_cast<std::uint64_t>(s) * r.per_sequence_bytes,
             .size_bytes = r.per_sequence_bytes,
             .alignment = r.alignment,
-            .encoding = r.encoding});
+            .encoding = r.encoding,
+            .block_tokens = r.block_tokens,
+            .block_stride_bytes = r.block_stride_bytes,
+            .block_count = r.block_count});
       }
     }
   } else {
     const std::size_t slice_count =
         workers + std::max<std::size_t>(1U, spec_.max_cache_entries);
-    std::vector<const models::StateSpec*> non_alias;
-    if (model_ != nullptr) {
-      non_alias.reserve(model_->state.size());
-      for (const models::StateSpec& st : model_->state) {
-        if (!st.alias_of_state.has_value()) {
-          non_alias.push_back(&st);
-        }
-      }
-    }
-    state_owner_count_ = non_alias.size();
+    state_owner_count_ = state_layout_.owners.size();
     backing_slots_.resize(slice_count);
     constexpr std::uint64_t kLogicalSliceBytes = 4096ULL;
+    const std::uint64_t logical_blocks =
+        static_cast<std::uint64_t>(slice_count) *
+        static_cast<std::uint64_t>(max_blocks_per_seq_);
     for (std::size_t s = 0; s < slice_count; ++s) {
-      backing_slots_[s].owners.reserve(non_alias.size());
-      for (std::size_t o = 0; o < non_alias.size(); ++o) {
+      backing_slots_[s].owners.reserve(state_layout_.owners.size());
+      for (std::size_t o = 0; o < state_layout_.owners.size(); ++o) {
+        const auto& owner = state_layout_.owners[o];
         backing_slots_[s].owners.push_back(BatchStateOwnerBinding{
-            .owner_id = non_alias[o]->id,
-            .primary_state_id = non_alias[o]->id,
+            .owner_id = owner.owner_id,
+            .primary_state_id = owner.primary_state_id,
             .buffer_index = static_cast<std::uint32_t>(o),
             .offset = static_cast<std::uint64_t>(s) * kLogicalSliceBytes,
             .size_bytes = kLogicalSliceBytes,
             .alignment = 256ULL,
-            .encoding = Encoding::kF16});
+            .encoding = Encoding::kF16,
+            .block_tokens = kv_block_tokens_,
+            .block_stride_bytes = std::max<std::uint64_t>(
+                1ULL, kLogicalSliceBytes / max_blocks_per_seq_),
+            .block_count = static_cast<std::uint32_t>(logical_blocks)});
       }
     }
   }
+
+  if (planned_block_tokens > 0) {
+    kv_block_tokens_ = planned_block_tokens;
+    max_blocks_per_seq_ = std::max<std::size_t>(
+        1U, static_cast<std::size_t>(
+                (spec_.max_context_tokens + kv_block_tokens_ - 1ULL) /
+                kv_block_tokens_));
+  }
+
+  const std::size_t logits_cap =
+      load_plan_ != nullptr
+          ? static_cast<std::size_t>(retained_logits_pool_spec_.slot_count)
+          : (spec_.max_retained_logits_slots > 0
+                 ? spec_.max_retained_logits_slots
+                 : (std::max<std::size_t>(1U, spec_.max_cache_entries) +
+                    workers));
+
+  const std::size_t total_blocks =
+      planned_full_kv_blocks > 0
+          ? planned_full_kv_blocks
+          : (planned_any_kv_blocks > 0
+                 ? planned_any_kv_blocks
+                 : std::max<std::size_t>(
+                       1U, backing_slots_.size() * max_blocks_per_seq_));
+  planned_kv_blocks_ = planned_full_kv_blocks > 0 ? planned_full_kv_blocks
+                                                  : planned_any_kv_blocks;
+
+  if (cache_pool_ != nullptr) {
+    SequenceCachePool::ResourcePoolAccess::configure(
+        *cache_pool_,
+        SequenceCachePool::ResourcePoolAccess::PoolGeometry{
+            .backing_slice_count = backing_slots_.size(),
+            .logits_slot_count = logits_cap,
+            .total_kv_blocks = total_blocks,
+            .strict_physical_logits_bounds = retained_logits_pool_backed_});
+  }
+
+  scratch_read_blocks_.assign(max_blocks_per_seq_, 0U);
+  scratch_write_blocks_.assign(max_blocks_per_seq_, 0U);
+
   for (auto& t : turns_) {
-    t->confirmed_owners.resize(state_owner_count_);
-    t->confirmed_checkpoints.resize(state_owner_count_ *
-                                    checkpoints_per_owner_cap_);
+    t->owner_overrides.resize(state_owner_count_);
+    t->owner_override_checkpoints.resize(state_owner_count_ *
+                                         checkpoints_per_owner_cap_);
+    t->read_prefix_blocks.allocate(max_blocks_per_seq_);
+    t->write_blocks.allocate(max_blocks_per_seq_);
+    t->pending_copies.allocate(1U +
+                               state_layout_.sparse_checkpoint_owner_count);
   }
 
   // Initialize physical scratch & handoff lease table from the immutable
@@ -402,9 +565,17 @@ HostScheduler::HostScheduler(Config config)
     sub.row_turn_indices.reserve(workers);
     sub.outcomes.reserve(workers);
     sub.row_error_buffers.resize(workers);
-    sub.row_outcome_owners.resize(workers * state_owner_count_);
-    sub.row_outcome_checkpoints.resize(workers * state_owner_count_ *
-                                       checkpoints_per_owner_cap_);
+    sub.row_owner_deltas.resize(workers * state_owner_count_);
+    sub.row_owner_delta_checkpoints.resize(workers * state_owner_count_ *
+                                           checkpoints_per_owner_cap_);
+    // Pre-bind every delta slot's checkpoint buffer ONCE at initialization so
+    // per-token submission setup touches zero owner arrays.
+    for (std::size_t i = 0; i < sub.row_owner_deltas.size(); ++i) {
+      sub.row_owner_deltas[i].checkpoint_positions =
+          std::span<std::uint64_t>(sub.row_owner_delta_checkpoints.data() +
+                                       i * checkpoints_per_owner_cap_,
+                                   checkpoints_per_owner_cap_);
+    }
     sub.scratch_leases.reserve(placement_cap);
     sub.scratch_lease_indices.reserve(placement_cap);
     sub.row_reserved_handoffs.reserve(workers);
@@ -637,6 +808,7 @@ void HostScheduler::wait_for_turn_event(std::uint32_t worker_idx,
     out_event.final_has_next_token_logits = turn.last_has_next_token_logits;
     out_event.final_storage_generation = turn.confirmed_storage_generation;
     out_event.final_backing_id = turn.backing_id;
+    out_event.final_retained_logits_slot = turn.confirmed_retained_logits_slot;
     out_event.has_confirmed_state_owners = turn.has_confirmed_owners;
   }
 }
@@ -664,10 +836,31 @@ void HostScheduler::ack_token(std::uint32_t worker_idx, bool continue_decode,
 
 bool HostScheduler::copy_confirmed_state_owners(
     std::uint32_t worker_idx, std::vector<StateOwnerCheckpoint>& out_owners,
-    std::vector<std::vector<std::uint64_t>>& out_checkpoints) const {
+    std::vector<std::vector<std::uint64_t>>& out_checkpoints,
+    std::vector<std::uint32_t>* out_retained_blocks) const {
   const std::scoped_lock lock(mutex_);
   const ActiveTurn& turn = *turns_[worker_idx];
   out_owners.clear();
+  if (out_retained_blocks != nullptr) {
+    out_retained_blocks->clear();
+    const std::size_t total_blocks = static_cast<std::size_t>(
+        (turn.processed_position + kv_block_tokens_ - 1ULL) / kv_block_tokens_);
+    const std::size_t cap = out_retained_blocks->capacity();
+    for (const std::uint32_t b : turn.read_prefix_blocks) {
+      if (out_retained_blocks->size() >= total_blocks ||
+          out_retained_blocks->size() >= cap) {
+        break;
+      }
+      out_retained_blocks->push_back(b);
+    }
+    for (const std::uint32_t b : turn.write_blocks) {
+      if (out_retained_blocks->size() >= total_blocks ||
+          out_retained_blocks->size() >= cap) {
+        break;
+      }
+      out_retained_blocks->push_back(b);
+    }
+  }
   if (state_owner_count_ == 0) {
     return true;
   }
@@ -677,48 +870,75 @@ bool HostScheduler::copy_confirmed_state_owners(
     return false;
   }
   for (std::size_t i = 0; i < state_owner_count_; ++i) {
-    const ConfirmedOwnerState& src = turn.confirmed_owners[i];
-    if (!src.populated) {
-      out_owners.clear();
-      return false;
+    const std::uint32_t state_id =
+        i < state_layout_.owners.size()
+            ? state_layout_.owners[i].primary_state_id
+            : static_cast<std::uint32_t>(i);
+    const auto rule = i < state_layout_.owners.size()
+                          ? state_layout_.owners[i].restore_rule
+                          : runtime::StateRestoreRule::kFullHistory;
+    const std::uint64_t win = i < state_layout_.owners.size()
+                                  ? state_layout_.owners[i].window_tokens
+                                  : 0ULL;
+
+    const OwnerOverrideState& ov = turn.owner_overrides[i];
+    const std::uint64_t pos =
+        ov.has_explicit_position
+            ? std::min(ov.explicit_position, turn.processed_position)
+            : turn.processed_position;
+    std::uint64_t earliest = 0;
+    if (ov.has_explicit_earliest) {
+      earliest = std::min(ov.explicit_earliest, pos);
+    } else if (rule == runtime::StateRestoreRule::kSlidingWindow && win > 0 &&
+               pos > win) {
+      earliest = pos - win;
     }
+
     auto& dst_cps = out_checkpoints[i];
     dst_cps.clear();
-    const std::size_t cp_n =
-        std::min<std::size_t>(src.checkpoint_count, dst_cps.capacity());
-    const std::size_t base = i * checkpoints_per_owner_cap_;
-    for (std::size_t c = 0; c < cp_n; ++c) {
-      dst_cps.push_back(turn.confirmed_checkpoints[base + c]);
+    if (ov.has_checkpoints) {
+      const std::size_t cp_n =
+          std::min<std::size_t>(ov.checkpoint_count, dst_cps.capacity());
+      const std::size_t base = i * checkpoints_per_owner_cap_;
+      for (std::size_t c = 0; c < cp_n; ++c) {
+        const std::uint64_t cp = turn.owner_override_checkpoints[base + c];
+        if (cp <= pos) {
+          dst_cps.push_back(cp);
+        }
+      }
     }
-    out_owners.push_back(StateOwnerCheckpoint{
-        .state_id = src.state_id,
-        .processed_position = src.processed_position,
-        .checkpoint_positions = dst_cps,
-        .earliest_retained_position = src.earliest_retained_position});
+    out_owners.push_back(
+        StateOwnerCheckpoint{.state_id = state_id,
+                             .processed_position = pos,
+                             .checkpoint_positions = dst_cps,
+                             .earliest_retained_position = earliest});
   }
   return true;
 }
 
 void HostScheduler::release_turn(std::uint32_t worker_idx,
-                                 bool committed_to_cache) noexcept {
+                                 bool /*committed_to_cache*/,
+                                 bool /*committed_retained_logits*/) noexcept {
   {
     const std::scoped_lock lock(mutex_);
     ActiveTurn& turn = *turns_[worker_idx];
     if (turn.active) {
       retire_turn_handoff_locked(turn);
-      if (turn.backing_slot_idx.has_value() &&
-          *turn.backing_slot_idx < backing_slots_.size()) {
-        BackingSlot& bs = backing_slots_[*turn.backing_slot_idx];
-        if (committed_to_cache && turn.backing_id != 0) {
-          bs.state = BackingState::kCommittedToCache;
-          bs.backing_id = turn.backing_id;
-          bs.owner_turn_id = 0;
-        } else {
-          bs.state = BackingState::kFree;
-          bs.backing_id = 0;
-          bs.owner_turn_id = 0;
-        }
+      if (cache_pool_ != nullptr) {
+        SequenceCachePool::ResourcePoolAccess::release_turn_resources(
+            *cache_pool_,
+            SequenceCachePool::ResourcePoolAccess::TurnResourceRelease{
+                .backing_slice_idx = turn.backing_slot_idx,
+                .backing_id = turn.backing_id,
+                .read_blocks = turn.read_prefix_blocks.view(),
+                .write_blocks = turn.write_blocks.view(),
+                .cow_source_block = turn.cow_source_block,
+                .private_logits_slot = turn.private_retained_logits_slot,
+                .base_logits_slot = turn.base_retained_logits_slot});
       }
+      turn.read_prefix_blocks.clear();
+      turn.write_blocks.clear();
+      turn.pending_copies.clear();
       if (reserved_seq_tokens_ >= turn.reserved_seq_tokens) {
         reserved_seq_tokens_ -= turn.reserved_seq_tokens;
       } else {
@@ -732,10 +952,15 @@ void HostScheduler::release_turn(std::uint32_t worker_idx,
       turn.slot_cookie = nullptr;
       turn.base_cache = nullptr;
       turn.backing_slot_idx.reset();
+      turn.cow_source_block.reset();
+      turn.private_retained_logits_slot.reset();
+      turn.confirmed_retained_logits_slot.reset();
+      turn.base_retained_logits_slot.reset();
       turn.backing_id = 0;
       turn.assigned_storage_generation = 0;
       turn.confirmed_storage_generation = 0;
       turn.has_confirmed_owners = false;
+      turn.any_owner_override = false;
       turn.has_in_flight = false;
       turn.cancelled = false;
       turn.worker_assigned = false;
@@ -753,143 +978,123 @@ void HostScheduler::release_turn(std::uint32_t worker_idx,
   }
 }
 
-// --- Sequence Backing Pool & Admission -------------------------------------
+// --- Sequence Backing Pool, Block Table & Admission ------------------------
 
-void HostScheduler::sweep_reclaimed_backings_locked() noexcept {
-  if (cache_pool_ == nullptr) {
-    for (BackingSlot& bs : backing_slots_) {
-      if (bs.state == BackingState::kCommittedToCache) {
-        bs.state = BackingState::kFree;
-        bs.backing_id = 0;
-      }
-    }
-    return;
-  }
-  for (BackingSlot& bs : backing_slots_) {
-    if (bs.state == BackingState::kCommittedToCache &&
-        !cache_pool_->is_backing_live(bs.backing_id)) {
-      bs.state = BackingState::kFree;
-      bs.backing_id = 0;
-    }
-  }
-}
-
-std::optional<std::uint32_t> HostScheduler::try_acquire_backing_slot_locked(
-    std::uint64_t pinned_base_backing_id) noexcept {
-  if (backing_slots_.empty()) {
+std::optional<BatchRetainedLogitsBinding> HostScheduler::make_logits_binding(
+    std::optional<std::uint32_t> slot_id) const noexcept {
+  if (!retained_logits_pool_backed_ || !slot_id.has_value() ||
+      *slot_id >= retained_logits_pool_spec_.slot_count) {
     return std::nullopt;
   }
+  return BatchRetainedLogitsBinding{
+      .slot_id = *slot_id,
+      .buffer_index = retained_logits_buffer_index_,
+      .offset = retained_logits_pool_spec_.offset +
+                static_cast<std::uint64_t>(*slot_id) *
+                    retained_logits_pool_spec_.row_stride_bytes,
+      .size_bytes = retained_logits_pool_spec_.row_stride_bytes,
+      .alignment = retained_logits_pool_spec_.alignment,
+      .encoding = retained_logits_pool_spec_.encoding};
+}
 
-  for (;;) {
-    sweep_reclaimed_backings_locked();
-    for (std::uint32_t i = 0; i < backing_slots_.size(); ++i) {
-      if (backing_slots_[i].state == BackingState::kFree) {
-        return i;
-      }
-    }
-    // Only attempt idle cache reclamation when at least one committed backing
-    // slot is not pinned by the candidate's own read-only base. Never alias a
-    // pinned read-only base slice for private writes.
-    bool any_potentially_evictable = false;
-    for (const BackingSlot& bs : backing_slots_) {
-      if (bs.state == BackingState::kCommittedToCache &&
-          (pinned_base_backing_id == 0 ||
-           bs.backing_id != pinned_base_backing_id)) {
-        any_potentially_evictable = true;
-        break;
-      }
-    }
-    if (!any_potentially_evictable || cache_pool_ == nullptr ||
-        cache_pool_->evict_lru_idle() == 0) {
-      break;
-    }
+void HostScheduler::release_prepared_admission_locked(
+    AdmissionPrepared& prep) noexcept {
+  if (!prep.resources_acquired || cache_pool_ == nullptr) {
+    prep.resources_acquired = false;
+    return;
   }
-
-  return std::nullopt;
+  SequenceCachePool::ResourcePoolAccess::release_turn_resources(
+      *cache_pool_,
+      SequenceCachePool::ResourcePoolAccess::TurnResourceRelease{
+          .backing_slice_idx = prep.backing_slot_idx,
+          .backing_id = prep.backing_id,
+          .read_blocks = std::span<const std::uint32_t>(
+              scratch_read_blocks_.data(), prep.read_block_count),
+          .write_blocks = std::span<const std::uint32_t>(
+              scratch_write_blocks_.data(), prep.write_block_count),
+          .cow_source_block = prep.cow_source_block,
+          .private_logits_slot = prep.private_logits_slot,
+          .base_logits_slot = prep.base_logits_slot});
+  prep.backing_slot_idx.reset();
+  prep.backing_id = 0;
+  prep.read_block_count = 0;
+  prep.write_block_count = 0;
+  prep.cow_source_block.reset();
+  prep.private_logits_slot.reset();
+  prep.base_logits_slot.reset();
+  prep.resources_acquired = false;
 }
 
 bool HostScheduler::try_prepare_admission_locked(
-    const WaitingEntry& entry, AdmissionPrepared& out_prepared) noexcept {
+    WaitingEntry& entry, AdmissionPrepared& out_prepared) noexcept {
   out_prepared = AdmissionPrepared{};
   const QueuedTurnInput& in = entry.input;
   const std::span<const std::uint32_t> prompt_tokens = in.prompt_tokens;
   const std::uint64_t cold_needed =
       static_cast<std::uint64_t>(prompt_tokens.size()) +
       static_cast<std::uint64_t>(in.max_output_tokens);
-
-  // Discover up to two distinct live prefix candidates (private session cache
-  // and shared prefix scope), ranked by resume position, without leaving
-  // multiple provisional pins active simultaneously during admission checks.
-  std::uint64_t cand_ids[2] = {0, 0};
-  std::uint64_t cand_pos[2] = {0, 0};
-  std::size_t cand_count = 0;
-
-  if (cache_pool_ != nullptr && model_ != nullptr &&
-      in.resume_workspace != nullptr) {
-    std::uint64_t priv_id = 0;
-    std::uint64_t priv_pos = 0;
-    if (in.private_cache_candidate_id != 0) {
-      auto priv_lease = cache_pool_->pin(in.private_cache_candidate_id);
-      if (priv_lease) {
-        const ResumePlan p = select_resume_position(
-            *model_, prompt_tokens, &priv_lease.handle(), *in.resume_workspace);
-        if (p.resume_position > 0) {
-          priv_id = priv_lease.handle().handle_id;
-          priv_pos = p.resume_position;
-        }
-      }
-    }
-    std::uint64_t sh_id = 0;
-    std::uint64_t sh_pos = 0;
-    if (!in.shared_prefix_scope.empty() && execution_identity_ != nullptr) {
-      auto shared_lease = cache_pool_->find_shared_prefix(
-          *model_, in.shared_prefix_scope, prompt_tokens, *execution_identity_,
-          *in.resume_workspace);
-      if (shared_lease) {
-        const ResumePlan p = select_resume_position(*model_, prompt_tokens,
-                                                    &shared_lease.handle(),
-                                                    *in.resume_workspace);
-        if (p.resume_position > 0) {
-          sh_id = shared_lease.handle().handle_id;
-          sh_pos = p.resume_position;
-        }
-      }
-    }
-    if (priv_id != 0 && sh_id != 0 && priv_id != sh_id) {
-      if (sh_pos > priv_pos) {
-        cand_ids[0] = sh_id;
-        cand_pos[0] = sh_pos;
-        cand_ids[1] = priv_id;
-        cand_pos[1] = priv_pos;
-      } else {
-        cand_ids[0] = priv_id;
-        cand_pos[0] = priv_pos;
-        cand_ids[1] = sh_id;
-        cand_pos[1] = sh_pos;
-      }
-      cand_count = 2;
-    } else if (sh_id != 0) {
-      cand_ids[0] = sh_id;
-      cand_pos[0] = sh_pos;
-      cand_count = 1;
-    } else if (priv_id != 0) {
-      cand_ids[0] = priv_id;
-      cand_pos[0] = priv_pos;
-      cand_count = 1;
-    }
-  }
-  (void)cand_pos;
+  const std::size_t total_needed_blocks =
+      std::min(max_blocks_per_seq_,
+               static_cast<std::size_t>(
+                   (cold_needed + kv_block_tokens_ - 1ULL) / kv_block_tokens_));
 
   std::uint64_t best_feasible_needed = cold_needed;
   bool found_feasible_needed = false;
 
+  const auto make_plan_from_candidate =
+      [prompt_len = prompt_tokens.size()](
+          const CacheCandidate& cand) noexcept -> ResumePlan {
+    ResumePlan plan{};
+    plan.common_prefix_tokens = cand.common_prefix_tokens;
+    plan.resume_position = cand.resume_position;
+    plan.replay_tokens = prompt_len - cand.resume_position;
+    plan.full_recompute = (cand.resume_position == 0);
+    plan.shared_prefix_hit =
+        (cand.resume_position > 0 && cand.shared_prefix_hit);
+    plan.uses_retained_logits =
+        (cand.resume_position > 0 && cand.uses_retained_logits &&
+         cand.retained_logits_slot.has_value());
+    if (plan.uses_retained_logits) {
+      plan.retained_logits_slot = cand.retained_logits_slot;
+    }
+    plan.source_handle_id = cand.resume_position > 0 ? cand.handle_id : 0ULL;
+    return plan;
+  };
+
   // Evaluates one admission plan (either a pinned prefix candidate or cold
-  // full replay). Drops provisional pins cleanly on failure without leaking
-  // partial reservations or gratuitously evicting idle cache entries.
+  // full replay). Atomically acquires backing slice, complete block table, and
+  // optional retained-logits slot; rolls back all provisional resources via
+  // RAII on any failure without leaking pins or dispatching partial tables.
   const auto try_plan = [&](SequenceCachePool::Lease lease,
                             const ResumePlan& plan) noexcept -> bool {
     const bool has_pinned_base =
         plan.resume_position > 0 && static_cast<bool>(lease);
+    const std::span<const std::uint32_t> base_blocks =
+        has_pinned_base ? lease.handle().retained_block_ids
+                        : std::span<const std::uint32_t>{};
+    const std::size_t full_prefix_blocks =
+        has_pinned_base
+            ? static_cast<std::size_t>(plan.resume_position / kv_block_tokens_)
+            : 0U;
+    const std::uint32_t tail_rows =
+        has_pinned_base ? static_cast<std::uint32_t>(plan.resume_position %
+                                                     kv_block_tokens_)
+                        : 0U;
+    // Reject an incomplete paged prefix before acquiring a destination. A
+    // new writable block cannot supply history for tokens we would skip.
+    if (has_pinned_base && planned_kv_blocks_ != 0) {
+      const std::size_t required_source_blocks =
+          full_prefix_blocks + (tail_rows > 0 ? 1U : 0U);
+      if (base_blocks.size() < required_source_blocks) {
+        return false;
+      }
+      for (std::size_t b = 0; b < required_source_blocks; ++b) {
+        if (base_blocks[b] >= planned_kv_blocks_) {
+          return false;
+        }
+      }
+    }
+
     const std::uint64_t needed =
         has_pinned_base ? (plan.replay_tokens +
                            static_cast<std::uint64_t>(in.max_output_tokens))
@@ -897,17 +1102,13 @@ bool HostScheduler::try_prepare_admission_locked(
     const std::uint64_t pinned_now =
         cache_pool_ != nullptr ? cache_pool_->pinned_tokens() : 0ULL;
 
-    // Record the smallest feasible token requirement for first-claim-after-
-    // bypass checks (only for plans that fit within the total budget on their
-    // own, e.g. excluding a pinned prefix whose retention alone exceeds the
-    // budget and must fall back to cold replay).
     const std::uint64_t self_prefix_tokens =
         has_pinned_base ? lease.handle().cached_tokens.size() : 0ULL;
     const bool single_slice_blocked =
         batch_executor_ != nullptr && has_pinned_base &&
-        backing_slots_.size() == 1U && lease.handle().backing_id != 0 &&
-        backing_slots_[0].state == BackingState::kCommittedToCache &&
-        backing_slots_[0].backing_id == lease.handle().backing_id;
+        cache_pool_ != nullptr &&
+        SequenceCachePool::ResourcePoolAccess::is_sole_backing_slice_held_by(
+            *cache_pool_, lease.handle().backing_id);
     if (!single_slice_blocked &&
         self_prefix_tokens + needed <= max_active_sequence_tokens_) {
       if (!found_feasible_needed || needed < best_feasible_needed) {
@@ -921,17 +1122,61 @@ bool HostScheduler::try_prepare_admission_locked(
       return false;
     }
 
-    // In BatchExecutor mode, verify a distinct writable sequence backing slot
-    // is available BEFORE evicting idle cache entries for token budget, so a
-    // pinned candidate on a 1-sequence plan falls back cleanly to cold replay
-    // without touching unrelated idle entries.
-    std::optional<std::uint32_t> b_slot;
-    if (batch_executor_ != nullptr) {
+    AdmissionPrepared prov{};
+    prov.needed_tokens = needed;
+    struct ProvisionalRollback {
+      HostScheduler* self = nullptr;
+      AdmissionPrepared* prep = nullptr;
+      ~ProvisionalRollback() noexcept {
+        if (self != nullptr && prep != nullptr) {
+          self->release_prepared_admission_locked(*prep);
+        }
+      }
+      void commit() noexcept { self = nullptr; }
+    } rollback_guard{this, &prov};
+
+    if (batch_executor_ != nullptr && cache_pool_ != nullptr) {
       const std::uint64_t base_bid =
           has_pinned_base ? lease.handle().backing_id : 0ULL;
-      b_slot = try_acquire_backing_slot_locked(base_bid);
-      if (!b_slot.has_value()) {
+      const auto acq_backing =
+          SequenceCachePool::ResourcePoolAccess::acquire_backing_slice(
+              *cache_pool_, base_bid);
+      if (!acq_backing.has_value()) {
         return false;
+      }
+      prov.backing_slot_idx = acq_backing->slice_index;
+      prov.backing_id = acq_backing->backing_id;
+      prov.resources_acquired = true;
+
+      const auto acq_blocks =
+          SequenceCachePool::ResourcePoolAccess::acquire_turn_blocks(
+              *cache_pool_,
+              SequenceCachePool::ResourcePoolAccess::BlockAcquireRequest{
+                  .base_blocks = base_blocks,
+                  .full_prefix_blocks = full_prefix_blocks,
+                  .tail_rows = tail_rows,
+                  .total_needed_blocks = total_needed_blocks,
+                  .out_read_blocks = scratch_read_blocks_,
+                  .out_write_blocks = scratch_write_blocks_});
+      if (!acq_blocks.has_value()) {
+        return false;
+      }
+      prov.read_block_count = acq_blocks->read_count;
+      prov.write_block_count = acq_blocks->write_count;
+      prov.cow_source_block = acq_blocks->cow_source_block;
+
+      const std::optional<std::uint32_t> base_logits =
+          (has_pinned_base && plan.uses_retained_logits)
+              ? plan.retained_logits_slot
+              : std::nullopt;
+      prov.base_logits_slot = base_logits;
+      if (retained_logits_eligible_) {
+        prov.private_logits_slot =
+            SequenceCachePool::ResourcePoolAccess::try_acquire_logits_slot(
+                *cache_pool_, base_logits);
+      } else if (base_logits.has_value()) {
+        SequenceCachePool::ResourcePoolAccess::retain_base_logits_read(
+            *cache_pool_, *base_logits);
       }
     }
 
@@ -948,8 +1193,8 @@ bool HostScheduler::try_prepare_admission_locked(
       }
     }
 
-    out_prepared.needed_tokens = needed;
-    out_prepared.backing_slot_idx = b_slot;
+    rollback_guard.commit();
+    out_prepared = prov;
     if (in.resume_plan_out != nullptr) {
       *in.resume_plan_out = plan;
     }
@@ -959,27 +1204,119 @@ bool HostScheduler::try_prepare_admission_locked(
     return true;
   };
 
-  // 1. Try live prefix candidates in descending resume-position order.
-  for (std::size_t c = 0; c < cand_count; ++c) {
-    if (cache_pool_ == nullptr || model_ == nullptr ||
-        in.resume_workspace == nullptr) {
-      break;
-    }
-    auto lease = cache_pool_->pin(cand_ids[c]);
-    if (!lease) {
-      continue;
-    }
-    const ResumePlan plan = select_resume_position(
-        *model_, prompt_tokens, &lease.handle(), *in.resume_workspace);
-    if (plan.resume_position > 0 && try_plan(std::move(lease), plan)) {
-      return true;
+  if (cache_pool_ != nullptr && !prompt_tokens.empty() &&
+      block_table_eligible_) {
+    const bool has_shared_scope =
+        !in.shared_prefix_scope.empty() && execution_identity_ != nullptr;
+    const std::uint64_t cur_epoch =
+        has_shared_scope ? cache_pool_->scope_epoch(in.shared_prefix_scope,
+                                                    *execution_identity_)
+                         : 0ULL;
+    const bool need_fresh_search =
+        !entry.has_saved_candidates ||
+        (has_shared_scope && cur_epoch != entry.saved_scope_epoch);
+
+    if (need_fresh_search) {
+      // Single atomic select-and-pin operation returning the winning plan with
+      // its lease plus bounded runner-up candidates for fallback / queued
+      // retry. Zero repeated selections on the fast path.
+      SequenceCachePool::SelectOptions sel;
+      sel.prompt_tokens = prompt_tokens;
+      sel.expected_identity = execution_identity_;
+      sel.private_handle_id = in.private_cache_candidate_id;
+      sel.private_known_match = in.private_known_match;
+      sel.sharing_scope = in.shared_prefix_scope;
+      sel.allow_retained_logits = retained_logits_eligible_;
+      sel.out_candidates = entry.saved_candidates;
+      sel.out_candidate_count = &entry.saved_candidate_count;
+      sel.out_scope_epoch = &entry.saved_scope_epoch;
+
+      auto winner = cache_pool_->select_and_pin(sel);
+      entry.has_saved_candidates = true;
+
+      if (winner.plan.resume_position > 0 && winner.lease) {
+        const std::uint64_t failed_winner_id = winner.plan.source_handle_id;
+        const bool was_full_private_exact =
+            !winner.plan.shared_prefix_hit &&
+            winner.plan.resume_position == prompt_tokens.size() &&
+            winner.plan.uses_retained_logits;
+        if (try_plan(std::move(winner.lease), winner.plan)) {
+          return true;
+        }
+        const auto try_saved_candidate =
+            [&](const CacheCandidate& cand) noexcept -> bool {
+          SequenceCachePool::Lease cand_lease =
+              cache_pool_->pin(cand.handle_id);
+          if (!cand_lease) {
+            return false;
+          }
+          return try_plan(std::move(cand_lease),
+                          make_plan_from_candidate(cand));
+        };
+        // Winner failed reservation (provisional lease released): if a full
+        // private exact hit had skipped the shared radix walk, run one shared
+        // search excluding that private handle to uncover shared fallbacks,
+        // preserving the private exact candidate at index 0 for queued retry.
+        if (was_full_private_exact && has_shared_scope) {
+          const bool had_priv_cand = (entry.saved_candidate_count > 0);
+          const CacheCandidate saved_priv_cand =
+              had_priv_cand ? entry.saved_candidates[0] : CacheCandidate{};
+          const std::array<std::uint64_t, 1> excluded{failed_winner_id};
+          sel.excluded_handle_ids = excluded;
+          auto shared_fb = cache_pool_->select_and_pin(sel);
+          const std::size_t shared_count = entry.saved_candidate_count;
+          if (had_priv_cand) {
+            const std::size_t shift_n =
+                std::min(shared_count, kMaxSavedAdmissionCandidates - 1U);
+            for (std::size_t k = shift_n; k > 0; --k) {
+              entry.saved_candidates[k] = entry.saved_candidates[k - 1U];
+            }
+            entry.saved_candidates[0] = saved_priv_cand;
+            entry.saved_candidate_count = shift_n + 1U;
+          }
+          if (shared_fb.plan.resume_position > 0 && shared_fb.lease &&
+              try_plan(std::move(shared_fb.lease), shared_fb.plan)) {
+            return true;
+          }
+          const std::size_t start_c = had_priv_cand ? 2U : 1U;
+          for (std::size_t c = start_c; c < entry.saved_candidate_count; ++c) {
+            if (try_saved_candidate(entry.saved_candidates[c])) {
+              return true;
+            }
+          }
+        } else {
+          // Try earlier feasible candidates already returned from the same
+          // search in O(1) direct pin without recomputing prefix/restore pos.
+          for (std::size_t c = 1; c < entry.saved_candidate_count; ++c) {
+            if (try_saved_candidate(entry.saved_candidates[c])) {
+              return true;
+            }
+          }
+        }
+      }
+    } else {
+      // Queued retry with unchanged scope epoch: reacquire live generational
+      // pins in O(1) and consume saved decisions directly without recomputing
+      // prefix length or restore positions; prune stale/evicted handles.
+      std::size_t live_kept = 0;
+      for (std::size_t c = 0; c < entry.saved_candidate_count; ++c) {
+        const CacheCandidate cand = entry.saved_candidates[c];
+        auto lease = cache_pool_->pin(cand.handle_id);
+        if (!lease || cand.resume_position == 0) {
+          continue;  // Drop stale or evicted handle.
+        }
+        entry.saved_candidates[live_kept++] = cand;
+        if (try_plan(std::move(lease), make_plan_from_candidate(cand))) {
+          entry.saved_candidate_count = live_kept;
+          return true;
+        }
+      }
+      entry.saved_candidate_count = live_kept;
     }
   }
 
-  // 2. Prefix reuse is an optimization: if keeping every prefix candidate
-  //    exceeds budget or cannot yield independent writable storage (e.g. a
-  //    1-sequence plan whose sole slice holds the session's previous state),
-  //    evaluate cold full replay after releasing provisional pins.
+  // Prefix reuse is an optimization: if every prefix candidate cannot fit or
+  // yield independent writable storage, evaluate cold replay at zero.
   ResumePlan cold_plan{};
   cold_plan.resume_position = 0;
   cold_plan.replay_tokens = prompt_tokens.size();
@@ -1052,6 +1389,7 @@ std::uint32_t HostScheduler::admit_waiting_locked(
                    oldest_prep.needed_tokens <=
                max_active_sequence_tokens_);
           if (!leaves_worker || !leaves_tokens) {
+            release_prepared_admission_locked(cand_prep);
             if (waiting_[i].input.base_cache_lease_out != nullptr) {
               *waiting_[i].input.base_cache_lease_out =
                   SequenceCachePool::Lease{};
@@ -1092,18 +1430,57 @@ std::uint32_t HostScheduler::admit_waiting_locked(
                           ? &picked.input.base_cache_lease_out->handle()
                           : nullptr;
     turn.uses_retained_logits =
-        turn.base_cache != nullptr && turn.base_cache->has_next_token_logits &&
-        turn.resume_position == turn.prompt_tokens.size() &&
-        turn.base_cache->processed_tokens == turn.prompt_tokens.size();
+        picked.input.resume_plan_out != nullptr
+            ? picked.input.resume_plan_out->uses_retained_logits
+            : false;
+    turn.base_retained_logits_slot = chosen_prep.base_logits_slot;
     turn.using_metal_fallback = false;
     turn.has_in_flight = false;
     turn.cancelled = false;
     turn.prefill_notified = false;
-    turn.last_has_next_token_logits = turn.uses_retained_logits;
+    turn.last_has_next_token_logits = false;
     turn.confirmed_storage_generation = 0;
+    turn.confirmed_retained_logits_slot.reset();
     turn.has_confirmed_owners = false;
-    for (ConfirmedOwnerState& co : turn.confirmed_owners) {
-      co = ConfirmedOwnerState{};
+    if (turn.any_owner_override) {
+      for (OwnerOverrideState& ov : turn.owner_overrides) {
+        ov = OwnerOverrideState{};
+      }
+      turn.any_owner_override = false;
+    }
+    // If resuming on a non-uniform layout (sparse checkpoints), seed inherited
+    // checkpoints <= resume_position once at admission.
+    if (turn.base_cache != nullptr && turn.resume_position > 0 &&
+        !state_layout_.all_uniform_full_history) {
+      for (const StateOwnerCheckpoint& src : turn.base_cache->state_owners) {
+        const auto it = std::lower_bound(
+            state_id_to_owner_idx_.begin(), state_id_to_owner_idx_.end(),
+            src.state_id, [](const auto& entry, std::uint32_t id) {
+              return entry.first < id;
+            });
+        if (it == state_id_to_owner_idx_.end() || it->first != src.state_id) {
+          continue;
+        }
+        const std::size_t o = it->second;
+        if (o >= turn.owner_overrides.size() ||
+            src.checkpoint_positions.empty()) {
+          continue;
+        }
+        OwnerOverrideState& ov = turn.owner_overrides[o];
+        const std::size_t base = o * checkpoints_per_owner_cap_;
+        std::uint32_t kept = 0;
+        for (const std::uint64_t cp : src.checkpoint_positions) {
+          if (cp <= turn.resume_position && kept < checkpoints_per_owner_cap_) {
+            turn.owner_override_checkpoints[base + kept] = cp;
+            ++kept;
+          }
+        }
+        if (kept > 0) {
+          ov.checkpoint_count = kept;
+          ov.has_checkpoints = true;
+          turn.any_owner_override = true;
+        }
+      }
     }
     turn.held_handoff_count = 0;
     turn.held_output_handoff_placement.reset();
@@ -1114,22 +1491,58 @@ std::uint32_t HostScheduler::admit_waiting_locked(
     turn.terminal_failed = false;
     turn.error_detail_len = 0;
 
-    // Bind exclusive writable sequence backing slot + distinct non-zero
-    // generation.
+    // Bind pre-acquired exclusive writable sequence backing slice, complete
+    // block table, copy-on-write descriptors, and optional retained-logits
+    // slot.
     turn.backing_slot_idx = chosen_prep.backing_slot_idx;
+    turn.cow_source_block = chosen_prep.cow_source_block;
+    turn.private_retained_logits_slot = chosen_prep.private_logits_slot;
+    turn.read_prefix_blocks.clear();
+    turn.write_blocks.clear();
+    turn.pending_copies.clear();
     if (turn.backing_slot_idx.has_value()) {
-      const std::uint64_t bid = next_backing_id_++;
       std::uint64_t gen = next_storage_generation_++;
       if (turn.base_cache != nullptr &&
           gen == turn.base_cache->storage_generation) {
         gen = next_storage_generation_++;
       }
-      turn.backing_id = bid;
+      turn.backing_id = chosen_prep.backing_id;
       turn.assigned_storage_generation = gen;
-      BackingSlot& bs = backing_slots_[*turn.backing_slot_idx];
-      bs.state = BackingState::kActive;
-      bs.backing_id = bid;
-      bs.owner_turn_id = turn.turn_id;
+      for (std::size_t b = 0; b < chosen_prep.read_block_count; ++b) {
+        turn.read_prefix_blocks.push_back(scratch_read_blocks_[b]);
+      }
+      for (std::size_t b = 0; b < chosen_prep.write_block_count; ++b) {
+        turn.write_blocks.push_back(scratch_write_blocks_[b]);
+      }
+      if (turn.cow_source_block.has_value() && !turn.write_blocks.empty() &&
+          turn.base_cache != nullptr) {
+        const std::uint32_t tail_rows =
+            static_cast<std::uint32_t>(turn.resume_position % kv_block_tokens_);
+        turn.pending_copies.push_back(
+            BatchStateCopy{.kind = BatchStateCopy::Kind::kPartialKvBlock,
+                           .owner_id = 0,
+                           .src_block_or_slot = *turn.cow_source_block,
+                           .dst_block_or_slot = turn.write_blocks.view()[0],
+                           .valid_rows = tail_rows,
+                           .src_backing_id = turn.base_cache->backing_id,
+                           .dst_backing_id = turn.backing_id});
+      }
+      if (turn.base_cache != nullptr && turn.resume_position > 0) {
+        for (const auto& owner : state_layout_.owners) {
+          if (owner.restore_rule ==
+                  runtime::StateRestoreRule::kSparseCheckpoint &&
+              turn.pending_copies.size() < turn.pending_copies.capacity()) {
+            turn.pending_copies.push_back(
+                BatchStateCopy{.kind = BatchStateCopy::Kind::kFixedCheckpoint,
+                               .owner_id = owner.owner_id,
+                               .src_block_or_slot = owner.owner_index,
+                               .dst_block_or_slot = owner.owner_index,
+                               .valid_rows = 1U,
+                               .src_backing_id = turn.base_cache->backing_id,
+                               .dst_backing_id = turn.backing_id});
+          }
+        }
+      }
     } else {
       turn.backing_id = 0;
       turn.assigned_storage_generation = 0;
@@ -1449,87 +1862,72 @@ bool HostScheduler::acquire_handoff_leases_locked(
   return false;
 }
 
-// --- Per-Row Outcome & Overlap Helpers -------------------------------------
+// --- Per-Row Independent Owner Deltas & Overlap Helpers --------------------
 
-void HostScheduler::attach_row_outcome_owners_locked(
-    SubmissionRecord& sub, std::size_t row_idx,
-    const ActiveTurn& turn) noexcept {
-  BatchRowOutcome& outcome = sub.outcomes[row_idx];
+std::span<BatchStateOwnerDelta> HostScheduler::row_deltas_span_locked(
+    SubmissionRecord& sub, std::size_t row_idx) noexcept {
   if (state_owner_count_ == 0) {
-    outcome.state_owners = {};
-    return;
+    return {};
   }
-  const std::size_t owner_base = row_idx * state_owner_count_;
-  const std::span<const BatchStateOwnerBinding> bindings =
-      turn.backing_slot_idx.has_value()
-          ? std::span<const BatchStateOwnerBinding>(
-                backing_slots_[*turn.backing_slot_idx].owners)
-          : std::span<const BatchStateOwnerBinding>{};
-  for (std::size_t o = 0; o < state_owner_count_; ++o) {
-    BatchStateOwnerOutcome& dst = sub.row_outcome_owners[owner_base + o];
-    const std::size_t cp_base = (owner_base + o) * checkpoints_per_owner_cap_;
-    dst.owner_id = o < bindings.size() ? bindings[o].owner_id
-                                       : static_cast<std::uint32_t>(o);
-    dst.state_id = o < bindings.size() ? bindings[o].primary_state_id
-                                       : static_cast<std::uint32_t>(o);
-    dst.processed_position = 0;
-    dst.earliest_retained_position = 0;
-    dst.checkpoint_positions =
-        std::span<std::uint64_t>(sub.row_outcome_checkpoints.data() + cp_base,
-                                 checkpoints_per_owner_cap_);
-    dst.checkpoint_count = 0;
-    dst.populated = false;
-  }
-  outcome.state_owners = std::span<BatchStateOwnerOutcome>(
-      sub.row_outcome_owners.data() + owner_base, state_owner_count_);
+  return std::span<BatchStateOwnerDelta>(
+      sub.row_owner_deltas.data() + row_idx * state_owner_count_,
+      state_owner_count_);
 }
 
-bool HostScheduler::capture_confirmed_owners_locked(
+void HostScheduler::apply_owner_deltas_locked(
     ActiveTurn& turn, const BatchRowOutcome& out) noexcept {
-  if (state_owner_count_ == 0) {
-    return true;
+  if (out.owner_delta_count == 0 || state_owner_count_ == 0) {
+    return;
   }
-  if (out.state_owners.size() < state_owner_count_) {
-    return false;
-  }
-  bool all_populated = true;
-  for (std::size_t o = 0; o < state_owner_count_; ++o) {
-    if (!out.state_owners[o].populated) {
-      all_populated = false;
-      break;
-    }
-  }
-  if (!all_populated) {
-    return false;
-  }
-  for (std::size_t o = 0; o < state_owner_count_; ++o) {
-    const BatchStateOwnerOutcome& src = out.state_owners[o];
-    ConfirmedOwnerState& dst = turn.confirmed_owners[o];
-    dst.owner_id = src.owner_id;
-    dst.state_id = src.state_id;
-    // Owner confirmed progress can never exceed the turn's valid processed
-    // position.
-    dst.processed_position =
-        std::min(src.processed_position, turn.processed_position);
-    dst.earliest_retained_position =
-        std::min(src.earliest_retained_position, dst.processed_position);
-    const std::size_t cp_n = std::min<std::size_t>(
-        {src.checkpoint_count, src.checkpoint_positions.size(),
-         checkpoints_per_owner_cap_});
-    const std::size_t base = o * checkpoints_per_owner_cap_;
-    std::uint32_t kept = 0;
-    for (std::size_t c = 0; c < cp_n; ++c) {
-      const std::uint64_t cp = src.checkpoint_positions[c];
-      if (cp <= dst.processed_position) {
-        turn.confirmed_checkpoints[base + kept] = cp;
-        ++kept;
+  const std::size_t n =
+      std::min<std::size_t>(out.owner_delta_count, out.owner_deltas.size());
+  for (std::size_t i = 0; i < n; ++i) {
+    const BatchStateOwnerDelta& d = out.owner_deltas[i];
+    std::size_t o = d.owner_index;
+    if (o >= state_owner_count_) {
+      const auto it = std::lower_bound(
+          state_id_to_owner_idx_.begin(), state_id_to_owner_idx_.end(),
+          d.state_id,
+          [](const auto& entry, std::uint32_t id) { return entry.first < id; });
+      if (it == state_id_to_owner_idx_.end() || it->first != d.state_id) {
+        continue;
       }
+      o = it->second;
     }
-    dst.checkpoint_count = kept;
-    dst.populated = true;
+    OwnerOverrideState& dst = turn.owner_overrides[o];
+    if (d.has_explicit_position) {
+      dst.explicit_position =
+          std::min(d.processed_position, turn.processed_position);
+      dst.has_explicit_position = true;
+    }
+    if (d.has_explicit_earliest) {
+      const std::uint64_t pos_cap = dst.has_explicit_position
+                                        ? dst.explicit_position
+                                        : turn.processed_position;
+      dst.explicit_earliest = std::min(d.earliest_retained_position, pos_cap);
+      dst.has_explicit_earliest = true;
+    }
+    if (d.has_checkpoints || d.checkpoint_count > 0) {
+      const std::uint64_t pos_cap = dst.has_explicit_position
+                                        ? dst.explicit_position
+                                        : turn.processed_position;
+      const std::size_t cp_n = std::min<std::size_t>(
+          {d.checkpoint_count, d.checkpoint_positions.size(),
+           checkpoints_per_owner_cap_});
+      const std::size_t base = o * checkpoints_per_owner_cap_;
+      std::uint32_t kept = 0;
+      for (std::size_t c = 0; c < cp_n; ++c) {
+        const std::uint64_t cp = d.checkpoint_positions[c];
+        if (cp <= pos_cap) {
+          turn.owner_override_checkpoints[base + kept] = cp;
+          ++kept;
+        }
+      }
+      dst.checkpoint_count = kept;
+      dst.has_checkpoints = true;
+    }
+    turn.any_owner_override = true;
   }
-  turn.has_confirmed_owners = true;
-  return true;
 }
 
 bool HostScheduler::overlap_permitted_locked(
@@ -1863,12 +2261,22 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
     row.sample_next_token = true;
     row.uses_metal_fallback = t.using_metal_fallback;
     row.base_cache = t.base_cache;
+    row.base_retained_logits_slot = t.base_retained_logits_slot;
+    row.base_retained_logits_binding =
+        make_logits_binding(t.base_retained_logits_slot);
     row.private_state.backing_id = t.backing_id;
     row.private_state.storage_generation = t.assigned_storage_generation;
     row.private_state.reserved_tokens = t.reserved_seq_tokens;
+    row.private_state.kv_block_tokens = kv_block_tokens_;
     if (t.backing_slot_idx.has_value()) {
       row.private_state.owners = backing_slots_[*t.backing_slot_idx].owners;
     }
+    row.private_state.read_prefix_blocks = t.read_prefix_blocks.view();
+    row.private_state.write_blocks = t.write_blocks.view();
+    row.private_state.pending_copies = t.pending_copies.view();
+    row.private_state.retained_logits_slot = t.private_retained_logits_slot;
+    row.private_state.retained_logits_binding =
+        make_logits_binding(t.private_retained_logits_slot);
     if (t.held_output_handoff_placement.has_value()) {
       row.handoff_lease = placements_[*t.held_output_handoff_placement].lease;
     }
@@ -1910,10 +2318,10 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
     BatchRowOutcome outcome{};
     outcome.turn_id = t.turn_id;
     outcome.slot_index = t.worker_slot;
-    outcome.processed_position = t.processed_position;
     outcome.intact_checkpoint_position = t.processed_position;
+    outcome.owner_deltas = row_deltas_span_locked(sub, row_idx);
+    outcome.owner_delta_count = 0;
     sub.outcomes.push_back(outcome);
-    attach_row_outcome_owners_locked(sub, row_idx, t);
   }
 
   // Optional mixed Metal prefill + decode batch ONLY when explicitly declared
@@ -2012,12 +2420,22 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
       prow.sample_next_token = false;
       prow.uses_metal_fallback = pt.using_metal_fallback;
       prow.base_cache = pt.base_cache;
+      prow.base_retained_logits_slot = pt.base_retained_logits_slot;
+      prow.base_retained_logits_binding =
+          make_logits_binding(pt.base_retained_logits_slot);
       prow.private_state.backing_id = pt.backing_id;
       prow.private_state.storage_generation = pt.assigned_storage_generation;
       prow.private_state.reserved_tokens = pt.reserved_seq_tokens;
+      prow.private_state.kv_block_tokens = kv_block_tokens_;
       if (pt.backing_slot_idx.has_value()) {
         prow.private_state.owners = backing_slots_[*pt.backing_slot_idx].owners;
       }
+      prow.private_state.read_prefix_blocks = pt.read_prefix_blocks.view();
+      prow.private_state.write_blocks = pt.write_blocks.view();
+      prow.private_state.pending_copies = pt.pending_copies.view();
+      prow.private_state.retained_logits_slot = pt.private_retained_logits_slot;
+      prow.private_state.retained_logits_binding =
+          make_logits_binding(pt.private_retained_logits_slot);
       prow.handoff_lease = handoff_lease;
 
       const std::size_t prow_idx = sub.rows.size();
@@ -2027,10 +2445,10 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
       BatchRowOutcome poutcome{};
       poutcome.turn_id = pt.turn_id;
       poutcome.slot_index = pt.worker_slot;
-      poutcome.processed_position = pt.processed_position;
       poutcome.intact_checkpoint_position = pt.processed_position;
+      poutcome.owner_deltas = row_deltas_span_locked(sub, prow_idx);
+      poutcome.owner_delta_count = 0;
       sub.outcomes.push_back(poutcome);
-      attach_row_outcome_owners_locked(sub, prow_idx, pt);
       sub.total_valid_tokens += take;
       sub.total_padded_tokens += take;
       prefill_rr_cursor_ = (idx + 1) % n;
@@ -2150,12 +2568,22 @@ bool HostScheduler::try_build_prefill_locked(std::uint32_t sub_slot) {
     prow.sample_next_token = false;
     prow.uses_metal_fallback = pt.using_metal_fallback;
     prow.base_cache = pt.base_cache;
+    prow.base_retained_logits_slot = pt.base_retained_logits_slot;
+    prow.base_retained_logits_binding =
+        make_logits_binding(pt.base_retained_logits_slot);
     prow.private_state.backing_id = pt.backing_id;
     prow.private_state.storage_generation = pt.assigned_storage_generation;
     prow.private_state.reserved_tokens = pt.reserved_seq_tokens;
+    prow.private_state.kv_block_tokens = kv_block_tokens_;
     if (pt.backing_slot_idx.has_value()) {
       prow.private_state.owners = backing_slots_[*pt.backing_slot_idx].owners;
     }
+    prow.private_state.read_prefix_blocks = pt.read_prefix_blocks.view();
+    prow.private_state.write_blocks = pt.write_blocks.view();
+    prow.private_state.pending_copies = pt.pending_copies.view();
+    prow.private_state.retained_logits_slot = pt.private_retained_logits_slot;
+    prow.private_state.retained_logits_binding =
+        make_logits_binding(pt.private_retained_logits_slot);
     prow.handoff_lease = handoff_lease;
 
     sub.rows.push_back(prow);
@@ -2164,10 +2592,10 @@ bool HostScheduler::try_build_prefill_locked(std::uint32_t sub_slot) {
     BatchRowOutcome poutcome{};
     poutcome.turn_id = pt.turn_id;
     poutcome.slot_index = pt.worker_slot;
-    poutcome.processed_position = pt.processed_position;
     poutcome.intact_checkpoint_position = pt.processed_position;
+    poutcome.owner_deltas = row_deltas_span_locked(sub, 0);
+    poutcome.owner_delta_count = 0;
     sub.outcomes.push_back(poutcome);
-    attach_row_outcome_owners_locked(sub, 0, pt);
 
     prefill_rr_cursor_ = (idx + 1) % n;
     prompt_due_before_next_round_ = false;
@@ -2393,28 +2821,31 @@ void HostScheduler::drain_completions_locked() noexcept {
         continue;
       }
 
-      // Row succeeded: validate and apply backend-confirmed progress (never
-      // advancing past valid inputs or pending sampled IDs).
+      // Row succeeded: advance once by backend-confirmed consumed inputs and
+      // apply independent owner deltas only (zero per-token owner loops).
       if (row.phase == BatchRowPhase::kPrefillChunk) {
-        const std::uint64_t max_valid_pos =
-            row.start_position + row.valid_tokens;
-        if (out.processed_position < row.start_position ||
-            out.processed_position > max_valid_pos ||
-            (row.valid_tokens > 0 &&
-             out.processed_position == row.start_position)) {
+        if (out.consumed_tokens > row.valid_tokens ||
+            (row.valid_tokens > 0 && out.consumed_tokens == 0)) {
           retire_turn_handoff_locked(turn);
           set_turn_error_locked(
               turn, ErrorCode::kInconsistent, Retryability::kPermanent,
-              "prefill outcome reported invalid processed_position");
+              "prefill outcome reported invalid consumed_tokens");
           turn.worker_cv.notify_one();
           continue;
         }
-        turn.processed_position = out.processed_position;
+        turn.processed_position = row.start_position + out.consumed_tokens;
+        turn.pending_copies.clear();
         if (out.storage_generation != 0) {
           turn.confirmed_storage_generation = out.storage_generation;
         }
-        (void)capture_confirmed_owners_locked(turn, out);
+        if (out.state_confirmed) {
+          turn.has_confirmed_owners = true;
+          apply_owner_deltas_locked(turn, out);
+        } else {
+          turn.has_confirmed_owners = false;
+        }
         turn.last_has_next_token_logits = false;
+        turn.confirmed_retained_logits_slot.reset();
 
         const bool reached_prompt_end =
             (turn.processed_position == turn.prompt_tokens.size());
@@ -2470,21 +2901,28 @@ void HostScheduler::drain_completions_locked() noexcept {
           turn.worker_cv.notify_one();
           continue;
         }
-        const std::uint64_t expected_pos =
-            row.start_position + (out.sampled_token_processed ? 1ULL : 0ULL);
-        if (out.processed_position != expected_pos) {
+#ifdef METALLM_DIAGNOSTICS
+        if (out.consumed_tokens != 0) {
           set_turn_error_locked(
               turn, ErrorCode::kInconsistent, Retryability::kPermanent,
-              "projection outcome reported invalid processed_position");
+              "projection step must consume zero input tokens");
           turn.worker_cv.notify_one();
           continue;
         }
-        turn.processed_position = out.processed_position;
+#endif
+        if (out.sampled_token_processed) {
+          turn.processed_position = row.start_position + 1ULL;
+        }
         if (out.storage_generation != 0) {
           turn.confirmed_storage_generation = out.storage_generation;
         }
-        (void)capture_confirmed_owners_locked(turn, out);
-        turn.last_has_next_token_logits = out.has_next_token_logits;
+        if (out.state_confirmed) {
+          turn.has_confirmed_owners = true;
+          apply_owner_deltas_locked(turn, out);
+        }
+        turn.confirmed_retained_logits_slot = confirmed_prediction(row, out);
+        turn.last_has_next_token_logits =
+            turn.confirmed_retained_logits_slot.has_value();
         turn.pending_token_id = out.sampled_token_id;
         turn.pending_token_processed = out.sampled_token_processed;
         turn.token_ready_pending = true;
@@ -2498,22 +2936,30 @@ void HostScheduler::drain_completions_locked() noexcept {
           turn.worker_cv.notify_one();
           continue;
         }
-        const std::uint64_t expected_pos =
-            row.start_position + 1ULL +
-            (out.sampled_token_processed ? 1ULL : 0ULL);
-        if (out.processed_position != expected_pos) {
+#ifdef METALLM_DIAGNOSTICS
+        if (out.consumed_tokens != 1U) {
           set_turn_error_locked(
               turn, ErrorCode::kInconsistent, Retryability::kPermanent,
-              "decode outcome reported invalid processed_position");
+              "decode step must consume exactly one input token");
           turn.worker_cv.notify_one();
           continue;
         }
-        turn.processed_position = out.processed_position;
+#endif
+        turn.processed_position = row.start_position + 1ULL +
+                                  (out.sampled_token_processed ? 1ULL : 0ULL);
+        turn.pending_copies.clear();
         if (out.storage_generation != 0) {
           turn.confirmed_storage_generation = out.storage_generation;
         }
-        (void)capture_confirmed_owners_locked(turn, out);
-        turn.last_has_next_token_logits = out.has_next_token_logits;
+        if (out.state_confirmed) {
+          turn.has_confirmed_owners = true;
+          apply_owner_deltas_locked(turn, out);
+        } else {
+          turn.has_confirmed_owners = false;
+        }
+        turn.confirmed_retained_logits_slot = confirmed_prediction(row, out);
+        turn.last_has_next_token_logits =
+            turn.confirmed_retained_logits_slot.has_value();
         turn.pending_token_id = out.sampled_token_id;
         turn.pending_token_processed = out.sampled_token_processed;
         turn.token_ready_pending = true;

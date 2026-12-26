@@ -2304,5 +2304,198 @@ TEST_F(PreparationGpuTest,
   }
 }
 
+// Contract: On a live Metal device, a backend-declared persistent retained
+// logits pool allocates a real private Metal buffer inside PreparedModel
+// disjoint from all reusable scratch arenas, charges its physical allocation
+// once in steady/Metal reservations, binds real non-overlapping GPU offsets
+// through HostScheduler, and releases cleanly after the final ActiveUse drains.
+TEST_F(PreparationGpuTest,
+       RetainedLogitsPoolAllocatesDisjointMetalBufferBindsAndReleasesOnDrain) {
+  auto live_dev = query_default_device();
+  ASSERT_TRUE(live_dev) << live_dev.error().detail;
+
+  const testing::TempDir tmp;
+  models::ModelStore tmp_store = testing::open_store(tmp.path());
+  testing::Qwen3Shape shape;
+  shape.context = 256;
+  shape.vocabulary = 262;
+  shape.include_tokenizer = false;
+  auto files = testing::qwen3_safetensors(shape);
+  files.push_back(testing::InMemoryFile{
+      "tokenizer.json",
+      testing::to_bytes(testing::minimal_qwen3_tokenizer_json())});
+  files.push_back(testing::InMemoryFile{
+      "tokenizer_config.json",
+      testing::to_bytes(testing::minimal_qwen3_tokenizer_config_json())});
+  const models::ArtifactId id =
+      testing::publish_files(tmp_store, files).manifest().id;
+  auto idx = models::describe(tmp_store, id, models::ParseLimits{});
+  ASSERT_TRUE(idx && idx->inspection);
+  auto resolved =
+      models::AdapterRegistry::default_adapters().resolve(*idx->inspection);
+  ASSERT_TRUE(resolved) << resolved.error().detail;
+  resolved->tokenizer.eos_tokens = {258, 256};
+  auto prepared_tok = tokenizer::PreparedTokenizer::load(tmp_store, *resolved);
+  ASSERT_TRUE(prepared_tok) << prepared_tok.error().detail;
+
+  testing::TestOnlyExecution::Options opts;
+  opts.retained_logits = RetainedLogitsRequirement{
+      .encoding = Encoding::kF16, .alignment = 256, .max_slots = 4};
+  auto impl = std::make_shared<testing::TestOnlyExecution>(opts);
+  ExecutionRegistry reg;
+  reg.add(impl);
+
+  const WorkloadSettings ws{.cache_budget_bytes = 64ULL << 20U,
+                            .worker_limit = 2,
+                            .max_context_tokens = 256,
+                            .max_batch_tokens = 64};
+  auto cfg = configure_model(tmp_store, *resolved, *live_dev, reg, ws,
+                             std::stop_token{}, (*prepared_tok)->resources());
+  ASSERT_TRUE(cfg) << cfg.error().detail;
+  ASSERT_TRUE(cfg->plan.has_value());
+
+  ReservationLedger dual_ledger(16ULL << 30U, 8ULL << 30U);
+  auto assessed = assess(*cfg->plan, *resolved, *live_dev, reg, dual_ledger);
+  ASSERT_EQ(assessed.status, Assessment::Status::kEligible);
+  ASSERT_TRUE(assessed.plan.has_value());
+  const LoadPlan& plan = *assessed.plan;
+
+  const std::uint64_t expected_stride =
+      ((resolved->vocabulary_size * 2ULL) + 255ULL) & ~255ULL;
+  EXPECT_EQ(plan.retained_logits_pool().slot_count, 4U);
+  EXPECT_EQ(plan.retained_logits_pool().row_stride_bytes, expected_stride);
+  EXPECT_EQ(plan.retained_logits_pool().total_bytes, expected_stride * 4ULL);
+
+  auto res = dual_ledger.reserve(plan);
+  ASSERT_TRUE(res) << res.error().detail;
+  auto prep_res = prepare(*resolved, plan, std::move(*res), *impl, tmp_store,
+                          std::stop_token{});
+  ASSERT_TRUE(prep_res) << prep_res.error().detail;
+  std::shared_ptr<const PreparedModel> prepared = std::move(*prep_res);
+
+  // Real Metal buffer allocated for retained logits, disjoint from every
+  // scratch arena, and charged once in state_pool_bytes and steady ledger.
+  const PreparedRetainedLogitsPool& rlp = prepared->retained_logits_pool();
+  EXPECT_EQ(rlp.slot_count, 4U);
+  EXPECT_EQ(rlp.row_stride_bytes, expected_stride);
+  EXPECT_EQ(rlp.total_bytes, expected_stride * 4ULL);
+  EXPECT_LT(rlp.buffer, prepared->buffer_count());
+  for (const PreparedScratchArena& arena : prepared->scratch_arenas()) {
+    if (arena.metal_resident) {
+      EXPECT_NE(arena.buffer, rlp.buffer)
+          << "retained logits pool must not share a buffer with scratch arena";
+    }
+  }
+  std::uint64_t owner_bytes = 0;
+  for (const PreparedStateOwnerRange& r : prepared->state_owner_ranges()) {
+    owner_bytes += r.total_bytes;
+    EXPECT_GT(r.block_tokens, 0U);
+    EXPECT_GT(r.block_stride_bytes, 0U);
+    EXPECT_GT(r.block_count, 0U);
+  }
+  EXPECT_EQ(prepared->state_pool_bytes(), owner_bytes + rlp.total_bytes);
+  EXPECT_EQ(dual_ledger.unified_reserved(), plan.estimate().steady_bytes());
+  EXPECT_EQ(dual_ledger.metal_working_set_reserved(),
+            plan.estimate().metal_steady_bytes);
+
+  // Bind through HostScheduler using a controlled executor and verify both
+  // base and private physical GPU retained-logits bindings map to disjoint
+  // aligned slots in the real prepared buffer.
+  {
+    auto exec = std::make_shared<testing::ScriptedBatchExecutor>(
+        testing::ScriptedBatchExecutor::Config{
+            .default_tokens = {79, 75, 258}});
+    auto pool = std::make_shared<inference::SequenceCachePool>(8);
+    inference::EngineConfig ecfg;
+    ecfg.model = *resolved;
+    ecfg.tokenizer = *prepared_tok;
+    ecfg.prepared_model = prepared;
+    ecfg.cache_pool = pool;
+    ecfg.batch_executor = exec;
+    auto engine = inference::InferenceEngine::create(std::move(ecfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    tokenizer::EncodingScratch enc_scratch;
+    tokenizer::PromptMessage pm;
+    pm.role = tokenizer::MessageRole::kUser;
+    pm.content = "gpu-retained-logits-binding-check";
+    std::vector<std::uint32_t> pbuf(256);
+    auto enc = (*prepared_tok)
+                   ->encode_prompt(std::span(&pm, 1), {}, enc_scratch, pbuf);
+    ASSERT_TRUE(enc);
+    std::vector<inference::StateOwnerCheckpoint> owners;
+    for (const auto& st : resolved->state) {
+      if (!st.alias_of_state.has_value()) {
+        owners.push_back(inference::StateOwnerCheckpoint{
+            .state_id = st.id, .processed_position = enc->token_ids.size()});
+      }
+    }
+    const std::uint32_t kv_block_tokens =
+        std::max<std::uint32_t>(1U, plan.host_storage_spec().kv_block_tokens);
+    const std::size_t source_block_count =
+        (enc->token_ids.size() + kv_block_tokens - 1U) / kv_block_tokens;
+    std::vector<std::uint32_t> source_blocks;
+    source_blocks.reserve(source_block_count);
+    for (std::size_t b = 0; b < source_block_count; ++b) {
+      source_blocks.push_back(static_cast<std::uint32_t>(b));
+    }
+    ASSERT_TRUE(pool->publish_shared_prefix(
+        "gpu-logits", (*engine)->execution_identity(),
+        inference::SequenceCacheUpdate{
+            .cached_tokens = enc->token_ids,
+            .processed_tokens = enc->token_ids.size(),
+            .has_next_token_logits = true,
+            .retained_logits_slot = 0U,
+            .state_owners = owners,
+            .storage_generation = 1,
+            .retained_block_ids = source_blocks}));
+
+    inference::GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+    auto req = (*engine)->generate(std::span(&pm, 1), {}, gopts, "gpu-logits");
+    ASSERT_TRUE(req) << req.error().detail;
+    const auto& res_turn = req->wait();
+    EXPECT_EQ(res_turn.finish_reason, inference::FinishReason::kEosToken);
+    EXPECT_TRUE(res_turn.resume_plan.uses_retained_logits);
+    EXPECT_EQ(res_turn.resume_plan.replay_tokens, 0U);
+
+    bool saw_disjoint_gpu_bindings = false;
+    for (const auto& s : exec->observed_submissions()) {
+      for (const auto& r : s.rows) {
+        if (r.phase == inference::BatchRowPhase::kProjectAndSample) {
+          ASSERT_TRUE(r.base_retained_logits_binding.has_value());
+          ASSERT_TRUE(r.private_retained_logits_binding.has_value());
+          const auto& b_base = *r.base_retained_logits_binding;
+          const auto& b_priv = *r.private_retained_logits_binding;
+          EXPECT_EQ(b_base.buffer_index, rlp.buffer);
+          EXPECT_EQ(b_priv.buffer_index, rlp.buffer);
+          EXPECT_EQ(b_base.slot_id, 0U);
+          EXPECT_NE(b_priv.slot_id, 0U);
+          EXPECT_EQ(b_base.offset, rlp.offset);
+          EXPECT_EQ(b_priv.offset,
+                    rlp.offset + b_priv.slot_id * expected_stride);
+          EXPECT_GE(b_priv.offset, b_base.offset + b_base.size_bytes);
+          EXPECT_LE(b_priv.offset + b_priv.size_bytes,
+                    rlp.offset + rlp.total_bytes);
+          saw_disjoint_gpu_bindings = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_disjoint_gpu_bindings);
+  }
+
+  // Last-consumer ActiveUse retains the Metal retained-logits buffer and
+  // reservation until released, then returns both unified and Metal budgets to
+  // 0.
+  PreparedModel::ActiveUse token = prepared->acquire_active_use();
+  prepared.reset();
+  EXPECT_EQ(dual_ledger.unified_reserved(), plan.estimate().steady_bytes());
+  EXPECT_EQ(dual_ledger.metal_working_set_reserved(),
+            plan.estimate().metal_steady_bytes);
+  token.release();
+  EXPECT_EQ(dual_ledger.unified_reserved(), 0U);
+  EXPECT_EQ(dual_ledger.metal_working_set_reserved(), 0U);
+}
+
 }  // namespace
 }  // namespace metallm::runtime
