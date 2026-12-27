@@ -19,7 +19,7 @@ tree and session handles on the CPU.
 | `SequenceCachePool` | CPU coordinator | Own snapshot generations, direct handles, scoped prefix indexes and idle eviction. Serialize index changes with selection and pinning. |
 | Select and pin | Scheduler → cache | Take the prompt, private match and scope. Return the best usable plan with its lease in one operation. |
 | `ResumePlan` and `SequenceCachePool::Lease` | Cache → [scheduler](scheduling-and-execution.md#admission-and-progress) | Deliver one selected position, replay range, optional reference to retained GPU logits and a move-only pin on the backing. A miss starts at zero with an empty lease. |
-| Active sequence | [Memory runtime](memory-management.md#turn-admission-and-reuse) | Reserve growth and private writes. Supply a stable block table, fixed-state slots and dependencies for each submission. |
+| Active sequence | [Memory runtime](cache-memory-layout.md#reserving-a-continuation) | Reserve growth and private writes. Supply stable page tables, fixed-state slots and dependencies for each submission. |
 | Row outcome | Metal or ANE → coordinator | Report completion status, valid progress and any independently changed state. Sampling reports a selected ID separately. |
 | `store_private` and `publish_shared_prefix` | Session commit and explicit publisher | Retain private state by handle or publish an immutable prefix to an authorized scope. A handle names one generation and holds no pin. |
 
@@ -110,6 +110,22 @@ walk keeps B's checkpoint when it follows A past the split. The checkpoint
 markers describe positions inside a token run. They require no extra edge
 split or KV copy.
 
+### Checkpoint retention
+
+Save mutable state at semantic boundaries where a continuation can reuse
+it. Candidates include the last processed position of a committed turn,
+an explicitly published prompt prefix and a known branch point. Capture
+the state while the producer is at that position. A later radix split
+can only use positions already retained. Crossing a page boundary alone
+never triggers a recurrent state copy.
+
+Budget each [physical checkpoint](cache-memory-layout.md#physical-groups-and-addressing)
+with the history it depends on. Evict the least recently used unpinned
+snapshot first. Remove its contribution to the restore positions
+and preserve all surviving references. If a checkpoint cannot be retained,
+the next lookup falls back to an earlier joint position and replays the
+suffix. Committed history remains available even after full eviction.
+
 ### Pinning and retry
 
 Select and pin the winning live generation together. The scheduler takes
@@ -145,10 +161,8 @@ The coordinator finishes index access before submitting work. A fork
 reads shared blocks in place. Before a write, the continuation copies
 the shared partial page or mutable checkpoint into private storage.
 A submission keeps its bindings stable through completion, including an
-ANE handoff to Metal. Idle eviction removes the least recently used unpinned
-snapshots first. Reclaim bytes only after the final reference and device
-use retire. If retention fails, the session keeps its committed messages
-and IDs for replay.
+ANE handoff to Metal. Reclaim bytes only after the final reference and
+device use retire.
 
 ## Hot path
 

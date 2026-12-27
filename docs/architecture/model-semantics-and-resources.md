@@ -118,11 +118,14 @@ their retained ranges and checkpoints into a snapshot's restore positions.
 | Fixed recurrent state | Matrix state and convolution history have fixed geometry independent of context length. |
 | Indexer or auxiliary state | Each object declares its own retention and representation. |
 
-For a token-block allocation with `b` bytes per block and `B` tokens per block,
-full-history payload is `b * ceil(T / B)` and window payload is
-`b * ceil(min(T, W) / B)`. A fixed state contributes its fixed byte size.
-Alignment, allocation metadata and any execution-required overlap are additional
-explicit costs. Prefill working storage is bounded by the workload envelope.
+For token-aligned pages with `b` bytes and `B` tokens per page, full history
+through position `T` costs `b * ceil(T / B)`. A window of width `W` covers
+`[max(0, T - W), T)` and costs
+`b * (ceil(T / B) - floor(max(0, T - W) / B))`.
+The [physical layout](cache-memory-layout.md#reserving-a-continuation)
+also accounts for pinned history, overlapping writes, alignment and
+metadata. Each live working copy or retained checkpoint of fixed state
+contributes its fixed byte size. Prefill workspace follows the workload limits.
 Sparse attention's selection budget does not determine how much history must be
 retained.
 

@@ -38,13 +38,12 @@ flowchart TD
     fits -->|Yes| slot{"Request slot available?"}
     slot -->|No| busy["Return busy"]
     slot -->|Yes| wait["Queue turn with staged input"]
-    wait --> admit{"Can the worker, resume plan and<br/>private growth be acquired together?"}
+    wait --> admit{"Can the worker, resume plan, growth<br/>and route be reserved together?"}
     admit -->|No| retry["Release provisional leases<br/>Wait for capacity change"]
     retry --> admit
     admit -->|Yes| hit{"Complete hit with usable logits?"}
     hit -->|Yes| select["Metal token selection"]
-    hit -->|No| route["Select prefill route from policy, prefix,<br/>active GPU decodes and available slots"]
-    route --> prefill["Process the next chunk on the selected device"]
+    hit -->|No| prefill["Process the next chunk on the selected device"]
     prefill -->|More valid IDs| prefill
     prefill -->|Final row ready| project["Metal projection"]
     project --> select
@@ -88,7 +87,13 @@ and streams blocked on output contribute no decode work.
 | --- | --- |
 | Retained prefix on Metal | Process the suffix on Metal. |
 | Fresh prompt with no active GPU decode | Prefill on Metal. |
-| Fresh prompt with active GPU decode | Use ANE when the prompt length and decode count fall in a prepared overlap range and prediction and handoff slots are free. Otherwise schedule bounded Metal chunks. |
+| Fresh prompt with active GPU decode | Use ANE within a measured overlap range when prediction and handoff capacity are available. Otherwise schedule bounded Metal chunks. |
+
+Prefer a [direct run](cache-memory-layout.md#ane-prefill-to-metal-decode)
+in shared pages. If fragmentation prevents a dense binding, use a prepared
+staged route when it qualifies under the selected policy. Auto falls back
+to Metal when neither fits. Reserve the selected destination together
+with growth and the worker. A waiting request releases provisional claims.
 
 Disabled always uses Metal. Enabled prefers ANE for every eligible suffix
 and waits for its slots when busy. The coordinator acquires the first
@@ -171,7 +176,8 @@ sequenceDiagram
     end
     S->>G: Project B when the shared slot is free
     G-->>S: B first ID and completion
-    S-->>W: Deliver B and retire its handoff
+    S-->>W: Deliver B and release its final row
+    S->>S: Keep B's KV pages for decode
     W-->>S: A and B ready to continue
     S->>G: Decode compatible rows together
 ```

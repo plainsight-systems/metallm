@@ -17,6 +17,9 @@ token reuse and committed history.
 See [sequence-cache](sequence-cache.md) for private handles, shared prefix
 lookup, restore positions, publication and eviction.
 
+See [cache-memory-layout](cache-memory-layout.md) for KV page addressing,
+private continuations, checkpoint storage and shared ANE and Metal buffers.
+
 See [model-semantics-and-resources](model-semantics-and-resources.md) for
 heterogeneous layers, component selection, tensor bindings and state capacity
 across dense, recurrent and mixture-of-experts models.

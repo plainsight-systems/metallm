@@ -49,7 +49,9 @@ capacity available for a reservation. The execution schedule stays valid.
 During configuration the planner resolves distinct state owners, collapses
 aliases onto their bindings and records how each representation advances
 and restores. The plan groups owners that advance with the row and identifies
-independent checkpoint and window updates. Load binds the
+independent checkpoint and window updates. It separately groups owners
+by [page lifetime](cache-memory-layout.md#physical-groups-and-addressing)
+and budgets retained checkpoints alongside writable state. Load binds the
 [sequence cache](sequence-cache.md#preparing-and-publishing-state) to this
 layout and the prepared execution identity.
 
@@ -196,12 +198,13 @@ flowchart TD
     policy -->|Disabled| gpu["Metal: prefill from P"]
     policy -->|Auto| overlap{"Fresh prompt, active GPU decode<br/>and measured overlap range?"}
     overlap -->|No| gpu
-    overlap -->|Yes| available{"ANE and handoff capacity available?"}
+    overlap -->|Yes| available{"ANE slot available with either<br/>direct pages or staged transfer?"}
     available -->|No| gpu
     available -->|Yes| ane["ANE: prefill from P"]
     policy -->|Enabled| eligible{"Prepared ANE shape and<br/>any required prefix import?"}
     eligible -->|No| gpu
-    eligible -->|Yes| ane
+    eligible -->|Yes| reserve["Acquire ANE and handoff capacity<br/>or wait without holding a partial reservation"]
+    reserve --> ane
     ane -->|Updated state and final row| project["Metal: project final row<br/>and sample first token"]
     gpu --> project
     project --> decode["Metal: decode and extend state"]
@@ -225,6 +228,11 @@ advances state by 88 and returns the row for the 88th valid token.
 | Buffer access | Specify producer, consumer, encoding, shape, strides, valid range, lifetime and completion dependency. Direct reuse requires verified access to the same backing in a compatible layout. |
 | Transfer | Schedule and budget each copy, conversion or merge of new entries with retained state. Count both representations while they overlap. |
 | Publication | Make the result available to the dependent submission only after all state and the final row are ready. Failed or cancelled work preserves the last committed session state. |
+
+For [direct KV output](cache-memory-layout.md#ane-prefill-to-metal-decode),
+configuration matches the graph to shared FP16 planes. A staged variant
+can combine conversion and scatter in one Metal dispatch. Qualify each
+precision separately and include it in the prepared state identity.
 
 When Metal retains the exact prefix, an ANE graph that exports new KV rows
 can return just those rows. For explicit Core ML outputs, the runtime

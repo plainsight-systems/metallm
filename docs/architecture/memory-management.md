@@ -53,9 +53,10 @@ packing. The persisted load estimate covers only work repeated at load.
 The CLI, library and web server supply the same `WorkloadSettings`. For each
 candidate, the planner sums the [distinct state owners](model-semantics-and-resources.md#persistent-state-and-capacity)
 at maximum context, including alignment, block rounding, window overlap and
-metadata. For a nonzero per-sequence cost, the effective worker count is
-the smaller of the worker limit and the number of whole sequences that fit
-the cache budget. A model with zero persistent state uses the worker limit.
+metadata. The planner fits [page groups and checkpoint slots](cache-memory-layout.md#physical-groups-and-addressing)
+within the cache budget. The effective worker count is the largest count
+up to the worker limit that fits every required pool and concurrent use.
+A model with zero persistent state uses the worker limit.
 
 For example, at 512 MiB per sequence a 2 GiB cache budget and six requested
 workers admit four. If the schedule permits one prefill and one decode
@@ -156,8 +157,8 @@ sequenceDiagram
     participant D as Metal or ANE
     S->>C: Select and pin the best usable prefix
     C-->>S: Resume plan and lease
-    S->>S: Reserve private growth with the worker
-    S->>S: Select a prepared route using active decodes and free slots
+    S->>S: Choose a feasible route using active decodes and free slots
+    S->>S: Reserve worker, private growth and route resources together
     loop Each ready prefill chunk or decode batch
         S->>P: Borrow slots for the prepared variant
         P-->>S: Bound ranges and completion dependencies
@@ -208,14 +209,11 @@ separate handoff storage. The [overlap policy](execution-planning.md#diagnostics
 also accounts for the effect of concurrent prefill on active decode latency.
 
 For [concurrent prefill](scheduling-and-execution.md#prefill-placement),
-the scheduler reserves the incoming turn's handoff destination independently
-of the active stream's decode scratch. A direct KV handoff uses shared
-sequence storage with compatible strides and alignment. Each ANE chunk
-reads the valid prefix and writes new rows into disjoint reserved ranges.
-Only valid rows advance the sequence. The cache reserves growth through
-the output allowance so Metal can append the next row without rebuilding
-the prompt cache. Retained prefixes occupy sequence storage after the
-submission slots return to the pool.
+reserve the incoming turn's [handoff destination](cache-memory-layout.md#ane-prefill-to-metal-decode)
+independently of active decode scratch. Direct FP16 output occupies shared
+sequence pages. Staged output needs additional storage through transfer.
+Reserve growth through the output allowance for either route. Retained
+prefixes occupy sequence storage after the submission slots return.
 
 At the [ANE-to-Metal handoff](execution-planning.md#state-handoff), only
 the incoming turn waits for its new state and final hidden row.
