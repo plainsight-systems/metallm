@@ -123,7 +123,8 @@ struct SchedulerTestFixture {
     PromptMessage pm;
     pm.role = MessageRole::kUser;
     pm.content = text;
-    std::vector<std::uint32_t> buf(512);
+    std::vector<std::uint32_t> buf(
+        std::max<std::size_t>(512U, text.size() + 128U));
     auto enc = tokenizer->encode_prompt(std::span(&pm, 1), {}, scratch,
                                         std::span<std::uint32_t>(buf));
     EXPECT_TRUE(enc) << enc.error().detail;
@@ -854,7 +855,7 @@ TEST(SchedulerContractTest,
   EngineConfig cfg;
   cfg.model = f.model;
   cfg.tokenizer = f.tokenizer;
-  cfg.load_plan = *assessed.plan;
+  cfg.load_plan = assessed.plan.value();
   cfg.batch_executor = std::make_shared<GroupedPrefills>(exec);
   auto engine = InferenceEngine::create(std::move(cfg));
   ASSERT_TRUE(engine) << engine.error().detail;
@@ -1171,7 +1172,7 @@ TEST(SchedulerContractTest,
   EngineConfig cfg;
   cfg.model = f.model;
   cfg.tokenizer = f.tokenizer;
-  cfg.load_plan = *assessed.plan;
+  cfg.load_plan = assessed.plan.value();
   cfg.cache_pool = pool;
   cfg.batch_executor = exec;
   auto engine = InferenceEngine::create(std::move(cfg));
@@ -1763,7 +1764,7 @@ TEST(SchedulerContractTest,
     EngineConfig cfg;
     cfg.model = f.model;
     cfg.tokenizer = f.tokenizer;
-    cfg.load_plan = *assessed.plan;
+    cfg.load_plan = assessed.plan.value();
     cfg.cache_pool = pool;
     cfg.batch_executor = exec;
     auto engine = InferenceEngine::create(std::move(cfg));
@@ -1913,6 +1914,7 @@ TEST(SchedulerContractTest,
     ws.cache_budget_bytes = 64 * kMiB;
     ws.max_context_tokens = 256;
     ws.max_batch_tokens = 64;
+    ws.ane_prefill = AnePrefillPolicy::kEnabled;
 
     const testing::TempDir ane_dir;
     ModelStore ane_store = testing::open_store(ane_dir.path());
@@ -1967,7 +1969,7 @@ TEST(SchedulerContractTest,
     EngineConfig cfg;
     cfg.model = *ane_resolved;
     cfg.tokenizer = *ane_tok;
-    cfg.load_plan = *assessed.plan;
+    cfg.load_plan = assessed.plan.value();
     cfg.cache_pool = pool;
     cfg.batch_executor = exec;
     auto engine = InferenceEngine::create(std::move(cfg));
@@ -2135,7 +2137,7 @@ TEST(SchedulerContractTest,
     ws.worker_limit = 2;
     ws.max_context_tokens = 256;
     ws.max_batch_tokens = 8;
-    ws.ane_prefill = AnePrefillPolicy::kAuto;
+    ws.ane_prefill = AnePrefillPolicy::kEnabled;
     ReservationLedger ledger(16 * kGiB, 8 * kGiB);
     auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
                                     f.tokenizer->resources());
@@ -2518,7 +2520,7 @@ TEST(SchedulerContractTest,
   EngineConfig cfg;
   cfg.model = f.model;
   cfg.tokenizer = f.tokenizer;
-  cfg.load_plan = *assessed.plan;
+  cfg.load_plan = assessed.plan.value();
   cfg.batch_executor = std::make_shared<GroupedPrefills>(exec);
   auto engine = InferenceEngine::create(std::move(cfg));
   ASSERT_TRUE(engine) << engine.error().detail;
@@ -3245,7 +3247,7 @@ TEST(SchedulerContractTest,
   ws.worker_limit = 2;
   ws.max_context_tokens = 256;
   ws.max_batch_tokens = 8;
-  ws.ane_prefill = AnePrefillPolicy::kAuto;
+  ws.ane_prefill = AnePrefillPolicy::kEnabled;
   ReservationLedger ledger(16 * kGiB, 8 * kGiB);
   auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
                                   f.tokenizer->resources());
@@ -3444,7 +3446,7 @@ TEST(SchedulerContractTest,
   ws.worker_limit = 2;
   ws.max_context_tokens = 256;
   ws.max_batch_tokens = 8;
-  ws.ane_prefill = AnePrefillPolicy::kAuto;
+  ws.ane_prefill = AnePrefillPolicy::kEnabled;
 
   // 1. Persisted configuration round-trip + genuinely incompatible stored
   //    configuration reject (`allow_local_rebuild=false`) and refresh
@@ -4183,7 +4185,7 @@ TEST(SchedulerContractTest,
     EngineConfig cfg;
     cfg.model = f.model;
     cfg.tokenizer = f.tokenizer;
-    cfg.load_plan = *assessed.plan;
+    cfg.load_plan = assessed.plan.value();
     cfg.cache_pool = pool;
     cfg.batch_executor = exec;
     auto engine = InferenceEngine::create(std::move(cfg));
@@ -4478,7 +4480,7 @@ TEST(SchedulerContractTest,
     EngineConfig cfg;
     cfg.model = f.model;
     cfg.tokenizer = f.tokenizer;
-    cfg.load_plan = *assessed.plan;
+    cfg.load_plan = assessed.plan.value();
     cfg.cache_pool = pool;
     cfg.batch_executor = exec;
     auto engine = InferenceEngine::create(std::move(cfg));
@@ -4586,7 +4588,7 @@ TEST(SchedulerContractTest,
     EngineConfig cfg;
     cfg.model = f.model;
     cfg.tokenizer = f.tokenizer;
-    cfg.load_plan = *assessed.plan;
+    cfg.load_plan = assessed.plan.value();
     cfg.cache_pool = pool;
     cfg.batch_executor = exec;
     auto engine = InferenceEngine::create(std::move(cfg));
@@ -4972,7 +4974,7 @@ TEST(
     EngineConfig cfg;
     cfg.model = f.model;
     cfg.tokenizer = f.tokenizer;
-    cfg.load_plan = *assessed.plan;
+    cfg.load_plan = assessed.plan.value();
     cfg.cache_pool = pool;
     cfg.batch_executor = exec;
     auto engine = InferenceEngine::create(std::move(cfg));
@@ -5224,6 +5226,1483 @@ TEST(SchedulerContractTest,
 
   run_retry_case(/*mutate_scope=*/true);
   run_retry_case(/*mutate_scope=*/false);
+}
+
+// ---------------------------------------------------------------------------
+// 18. Qwen3 exclusive tail in-place growth on an unshared private handle vs
+// shared partial-tail copy-on-write (4 valid rows copied, disjoint pages).
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     Qwen3ExclusiveTailInPlaceGrowthVsSharedForkCopyOnWrite) {
+  SchedulerTestFixture f(256);
+
+  ExecutionRegistry reg;
+  reg.add(std::make_shared<testing::TestOnlyExecution>());
+  WorkloadSettings ws;
+  ws.cache_budget_bytes = 64 * kMiB;
+  ws.worker_limit = 2;
+  ws.max_context_tokens = 256;
+  ws.max_batch_tokens = 64;
+  ws.extra_paged_cache_pages = 32;
+  ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+  auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                  f.tokenizer->resources());
+  ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+  if (!assessed.plan.has_value()) {
+    FAIL() << "expected eligible assessment plan";
+    return;
+  }
+
+  auto exec = std::make_shared<ScriptedBatchExecutor>(
+      ScriptedBatchExecutor::Config{.default_tokens = {65, 66, 258}});
+  auto pool = std::make_shared<SequenceCachePool>(8);
+  EngineConfig cfg;
+  cfg.model = f.model;
+  cfg.tokenizer = f.tokenizer;
+  cfg.load_plan = *assessed.plan;
+  cfg.cache_pool = pool;
+  cfg.batch_executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  // Turn 1: private session produces a non-page-aligned token length.
+  auto sess = (*engine)->open_session({});
+  ASSERT_TRUE(sess) << sess.error().detail;
+  GenerationOptions gopts;
+  gopts.max_output_tokens = 4;
+  auto r1 = (*sess)->submit(make_user_msg("hello-tail-012345"), gopts);
+  ASSERT_TRUE(r1) << r1.error().detail;
+  const auto& res1 = r1->wait();
+  ASSERT_TRUE(res1.turn_committed);
+  const std::optional<std::uint64_t> h1_opt = (*sess)->cache_handle_id();
+  if (!h1_opt.has_value()) {
+    FAIL() << "expected session cache handle id";
+    return;
+  }
+  const std::uint64_t h1 = *h1_opt;
+  auto lease1 = pool->pin(h1);
+  ASSERT_TRUE(lease1);
+  const std::size_t pos1 =
+      static_cast<std::size_t>(lease1.handle().processed_tokens);
+  const std::vector<std::uint32_t> pages1(
+      lease1.handle().retained_block_ids.begin(),
+      lease1.handle().retained_block_ids.end());
+  ASSERT_GT(pos1, 16U);
+  ASSERT_NE(pos1 % 16U, 0U);
+  ASSERT_GE(pages1.size(), 2U);
+  const std::uint32_t tail_page_1 = pages1.back();
+  lease1 = SequenceCachePool::Lease{};
+
+  // Turn 2 on the SAME unshared private session: must grow into `tail_page_1`
+  // IN PLACE (`exclusive_tail_in_place == true`, zero `kPartialKvBlock` copy!).
+  const std::size_t mark2 = exec->observed_submissions().size();
+  auto r2 = (*sess)->submit(make_user_msg("follow-up-exclusive"), gopts);
+  ASSERT_TRUE(r2) << r2.error().detail;
+  const auto& res2 = r2->wait();
+  ASSERT_TRUE(res2.turn_committed);
+  EXPECT_EQ(res2.resume_plan.resume_position, pos1);
+
+  bool saw_exclusive_in_place = false;
+  const auto obs2 = exec->observed_submissions();
+  for (std::size_t i = mark2; i < obs2.size(); ++i) {
+    for (const auto& row : obs2[i].rows) {
+      if (row.phase == BatchRowPhase::kPrefillChunk) {
+        saw_exclusive_in_place = true;
+        ASSERT_FALSE(row.physical_groups.empty());
+        EXPECT_TRUE(row.physical_groups[0].exclusive_tail_in_place);
+        ASSERT_FALSE(row.write_blocks.empty());
+        EXPECT_EQ(row.write_blocks[0], tail_page_1);
+        EXPECT_TRUE(row.pending_copies.empty());
+      }
+    }
+  }
+  EXPECT_TRUE(saw_exclusive_in_place);
+
+  // Now publish a shared 20-token prefix (1 full page + 4-row partial tail)
+  // and verify two concurrent forks BOTH copy ONLY 4 valid rows via CoW
+  // (`exclusive_tail_in_place == false`) onto disjoint physical pages.
+  std::vector<std::uint32_t> p20_toks =
+      f.encode_single_user("shared-20-prefix-0123456789");
+  ASSERT_GE(p20_toks.size(), 20U);
+  p20_toks.resize(20U);
+  std::vector<StateOwnerCheckpoint> owners20;
+  for (const auto& st : f.model.state) {
+    if (!st.alias_of_state.has_value()) {
+      owners20.push_back(make_owner_checkpoint(st, 20U));
+    }
+  }
+  const std::array<std::uint32_t, 2> shared_pages = {20U, 21U};
+  const std::array<PhysicalGroupPages, 1> shared_groups = {
+      PhysicalGroupPages{.physical_group_id = 0U,
+                         .base_logical_page = 0ULL,
+                         .page_ids = shared_pages}};
+  auto pub20 = pool->publish_shared_prefix(
+      "q3-shared-20", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = p20_toks,
+                          .processed_tokens = 20U,
+                          .has_next_token_logits = false,
+                          .state_owners = owners20,
+                          .storage_generation = 99U,
+                          .backing_id = 777U,
+                          .retained_block_ids = shared_pages,
+                          .retained_group_pages = shared_groups});
+  ASSERT_TRUE(pub20) << pub20.error().detail;
+
+  const std::size_t mark3 = exec->observed_submissions().size();
+  const auto fork_msg_a = make_user_msg("shared-20-prefix-0123456789-alpha");
+  const auto fork_msg_b = make_user_msg("shared-20-prefix-0123456789-beta");
+  auto ra =
+      (*engine)->generate(std::span(&fork_msg_a, 1), {}, gopts, "q3-shared-20");
+  auto rb =
+      (*engine)->generate(std::span(&fork_msg_b, 1), {}, gopts, "q3-shared-20");
+  ASSERT_TRUE(ra && rb);
+  EXPECT_EQ(ra->wait().finish_reason, FinishReason::kEosToken);
+  EXPECT_EQ(rb->wait().finish_reason, FinishReason::kEosToken);
+
+  std::size_t cow_forks_seen = 0;
+  const auto obs3 = exec->observed_submissions();
+  for (std::size_t i = mark3; i < obs3.size(); ++i) {
+    for (const auto& row : obs3[i].rows) {
+      if (row.phase == BatchRowPhase::kPrefillChunk &&
+          row.base_cache_handle_id == *pub20) {
+        ++cow_forks_seen;
+        ASSERT_FALSE(row.physical_groups.empty());
+        EXPECT_FALSE(row.physical_groups[0].exclusive_tail_in_place);
+        EXPECT_EQ(row.read_prefix_blocks, (std::vector<std::uint32_t>{20U}));
+        ASSERT_FALSE(row.write_blocks.empty());
+        EXPECT_NE(row.write_blocks[0], 21U);
+        ASSERT_EQ(row.pending_copies.size(), 1U);
+        EXPECT_EQ(row.pending_copies[0].kind,
+                  BatchStateCopy::Kind::kPartialKvBlock);
+        EXPECT_EQ(row.pending_copies[0].src_block_or_slot, 21U);
+        EXPECT_EQ(row.pending_copies[0].dst_block_or_slot, row.write_blocks[0]);
+        EXPECT_EQ(row.pending_copies[0].valid_tokens, 4U);
+        EXPECT_EQ(row.pending_copies[0].valid_rows, 4U);
+      }
+    }
+  }
+  EXPECT_EQ(cow_forks_seen, 2U);
+}
+
+// ---------------------------------------------------------------------------
+// 19. Gemma 4 hybrid independent global vs sliding-window retirement, wrap
+// page accounting (W + 1 spans W/B + 1 pages; W + B retires page 0), and
+// preservation of a concurrently pinned reader's window pages.
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     Gemma4SlidingWindowIndependentRetirementWrapAndPinnedReader) {
+  SchedulerTestFixture f(256);
+
+  // Build Gemma 4 hybrid model with both full-history global KV and W=32
+  // sliding-window KV (B=16 -> W=32 spans 2 pages, W+1=33 spans 3 pages,
+  // W+16=48 retires logical page 0!).
+  auto g4 = models::AdapterRegistry::default_adapters().resolve(
+      testing::gemma4_full_schedule_description());
+  ASSERT_TRUE(g4) << g4.error().detail;
+  g4->max_context = 256;
+  for (auto& st : g4->state) {
+    if (auto* sw = std::get_if<models::SlidingWindowKvState>(&st.geometry)) {
+      sw->window_tokens = 32;
+    }
+  }
+
+  ExecutionRegistry reg;
+  reg.add(std::make_shared<testing::TestOnlyExecution>());
+  WorkloadSettings ws;
+  ws.cache_budget_bytes = 64 * kMiB;
+  ws.worker_limit = 2;
+  ws.max_context_tokens = 256;
+  ws.max_batch_tokens = 16;  // 16-token prefill chunks observe wrap progression
+  ws.extra_paged_cache_pages = 32;
+  ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+  auto assessed =
+      runtime::assess(*g4, f.device, reg, ws, ledger, f.tokenizer->resources());
+  ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+  ASSERT_TRUE(assessed.plan.has_value());
+
+  std::optional<std::uint32_t> global_gid;
+  std::optional<std::uint32_t> sliding_gid;
+  for (const auto& pg : assessed.plan->cache_geometry().physical_groups) {
+    if (pg.kind == runtime::CachePhysicalGroupKind::kFullHistoryPages) {
+      global_gid = pg.group_id;
+    } else if (pg.kind ==
+               runtime::CachePhysicalGroupKind::kSlidingWindowPages) {
+      sliding_gid = pg.group_id;
+    }
+  }
+  ASSERT_TRUE(global_gid.has_value());
+  ASSERT_TRUE(sliding_gid.has_value());
+
+  auto exec = std::make_shared<ScriptedBatchExecutor>(
+      ScriptedBatchExecutor::Config{.default_tokens = {65, 66, 67, 258}});
+  auto pool = std::make_shared<SequenceCachePool>(8);
+  EngineConfig cfg;
+  cfg.model = *g4;
+  cfg.tokenizer = f.tokenizer;
+  cfg.load_plan = assessed.plan.value();
+  cfg.cache_pool = pool;
+  cfg.batch_executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  // Publish an earlier 32-token shared prefix and pin it to simulate an active
+  // reader holding sliding-window logical pages [0, 1] (`phys = {10, 11}`).
+  std::string long_text(64, 'a');
+  const auto full_prompt = f.encode_single_user(long_text);
+  ASSERT_GE(full_prompt.size(), 64U);
+  const std::vector<std::uint32_t> p32(full_prompt.begin(),
+                                       full_prompt.begin() + 32);
+  std::vector<StateOwnerCheckpoint> owners32;
+  for (const auto& st : g4->state) {
+    if (!st.alias_of_state.has_value()) {
+      owners32.push_back(make_owner_checkpoint(st, 32U));
+    }
+  }
+  const std::array<std::uint32_t, 2> g_pages32 = {4U, 5U};
+  const std::array<std::uint32_t, 2> s_pages32 = {10U, 11U};
+  const std::array<PhysicalGroupPages, 2> groups32 = {
+      PhysicalGroupPages{.physical_group_id = *global_gid,
+                         .base_logical_page = 0ULL,
+                         .page_ids = g_pages32},
+      PhysicalGroupPages{.physical_group_id = *sliding_gid,
+                         .base_logical_page = 0ULL,
+                         .page_ids = s_pages32}};
+  auto pub32 = pool->publish_shared_prefix(
+      "g4-scope", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = p32,
+                          .processed_tokens = 32U,
+                          .state_owners = owners32,
+                          .storage_generation = 10U,
+                          .backing_id = 300U,
+                          .retained_block_ids = g_pages32,
+                          .retained_group_pages = groups32});
+  ASSERT_TRUE(pub32) << pub32.error().detail;
+
+  // Pin the 32-token snapshot while a writer resumes from 32 and advances past
+  // 48 -> 64+ tokens (retiring logical sliding pages 0 and 1!).
+  auto pinned_reader = pool->pin(*pub32);
+  ASSERT_TRUE(pinned_reader);
+
+  SessionOptions g4_sopts{};
+  g4_sopts.shared_prefix_scope = "g4-scope";
+  auto sess = (*engine)->open_session(g4_sopts);
+  ASSERT_TRUE(sess) << sess.error().detail;
+  GenerationOptions gopts;
+  gopts.max_output_tokens = 4;
+  auto req = (*sess)->submit(make_user_msg(long_text), gopts);
+  ASSERT_TRUE(req) << req.error().detail;
+  const auto& res = req->wait();
+  ASSERT_TRUE(res.turn_committed);
+  EXPECT_EQ(res.resume_plan.resume_position, 32U);
+
+  bool saw_sliding_retired_while_global_kept_zero = false;
+  for (const auto& sub : exec->observed_submissions()) {
+    for (const auto& row : sub.rows) {
+      if (row.phase != BatchRowPhase::kDecodeStep) {
+        continue;
+      }
+      std::optional<std::uint64_t> g_base;
+      std::optional<std::uint64_t> s_base;
+      for (const auto& pg : row.physical_groups) {
+        if (pg.physical_group_id == *global_gid) {
+          g_base = pg.page_table_base_logical_page;
+        } else if (pg.physical_group_id == *sliding_gid) {
+          s_base = pg.page_table_base_logical_page;
+          // Physical pages 10 and 11 are held by `pinned_reader`: the writer
+          // must NEVER reuse 10 or 11 as writable sliding pages!
+          for (const std::uint32_t wp : pg.write_pages) {
+            EXPECT_NE(wp, 10U);
+            EXPECT_NE(wp, 11U);
+          }
+        }
+      }
+      if (g_base.has_value() && s_base.has_value() && *g_base == 0ULL &&
+          *s_base >= 2ULL) {
+        saw_sliding_retired_while_global_kept_zero = true;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_sliding_retired_while_global_kept_zero);
+
+  // Pinned reader remains completely intact; releasing it allows clean
+  // reclamation on eviction.
+  EXPECT_TRUE(pool->is_live(*pub32));
+  EXPECT_EQ(pool->pin_count(*pub32), 1U);
+  pinned_reader = SequenceCachePool::Lease{};
+  EXPECT_TRUE(pool->evict_handle(*pub32));
+}
+
+// ---------------------------------------------------------------------------
+// 20. Qwen4 MoE hybrid: 19-token fork (4 completed compressed index rows +
+// 3 raw rows in fixed checkpoint), aligned 16-token fork, explicit semantic
+// branch-point capture (`known_branch_point`) without periodic page-boundary
+// snapshots, and missing GPU checkpoint slot fallback.
+// ---------------------------------------------------------------------------
+TEST(
+    SchedulerContractTest,
+    Qwen4HybridCompressedIndexSemanticBranchCaptureAndMissingCheckpointFallback) {
+  SchedulerTestFixture f(256);
+
+  auto q4 = models::AdapterRegistry::default_adapters().resolve(
+      testing::qwen4_full_schedule_description());
+  ASSERT_TRUE(q4) << q4.error().detail;
+  q4->max_context = 256;
+
+  ExecutionRegistry reg;
+  reg.add(std::make_shared<testing::TestOnlyExecution>());
+  WorkloadSettings ws;
+  ws.cache_budget_bytes = 64 * kMiB;
+  ws.worker_limit = 2;
+  ws.max_context_tokens = 256;
+  ws.max_batch_tokens = 64;
+  ws.gpu_retained_checkpoint_slots = 4;
+  ws.extra_paged_cache_pages = 32;
+  ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+  auto assessed =
+      runtime::assess(*q4, f.device, reg, ws, ledger, f.tokenizer->resources());
+  ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+  ASSERT_TRUE(assessed.plan.has_value());
+
+  std::optional<std::uint32_t> full_gid;
+  std::optional<std::uint32_t> fixed_gid;
+  for (const auto& pg : assessed.plan->cache_geometry().physical_groups) {
+    if (pg.kind == runtime::CachePhysicalGroupKind::kFullHistoryPages) {
+      full_gid = pg.group_id;
+    } else if (pg.kind ==
+               runtime::CachePhysicalGroupKind::kFixedCheckpointSlots) {
+      fixed_gid = pg.group_id;
+    }
+  }
+  ASSERT_TRUE(full_gid.has_value());
+  ASSERT_TRUE(fixed_gid.has_value());
+
+  auto exec = std::make_shared<ScriptedBatchExecutor>(
+      ScriptedBatchExecutor::Config{.default_tokens = {65, 66, 258}});
+  auto pool = std::make_shared<SequenceCachePool>(8);
+  EngineConfig cfg;
+  cfg.model = *q4;
+  cfg.tokenizer = f.tokenizer;
+  cfg.load_plan = assessed.plan.value();
+  cfg.cache_pool = pool;
+  cfg.batch_executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  // 1. Semantic branch-point capture on BOTH 1-token and 3-token responses:
+  //    prefill splits at `known_branch_point = 19` (NOT periodic page
+  //    boundaries), retains checkpoint 19 paired with its exact physical slot
+  //    through final projection and commit, and republishing + forking that
+  //    exact completed generation resumes at 19 using `*captured_slot`!
+  for (const std::uint32_t max_out : {1U, 3U}) {
+    SCOPED_TRACE(max_out == 1U ? "single_token_response"
+                               : "three_token_response");
+    const std::size_t mark_bp = exec->observed_submissions().size();
+    auto sess_bp = (*engine)->open_session({});
+    ASSERT_TRUE(sess_bp) << sess_bp.error().detail;
+    GenerationOptions bp_opts;
+    bp_opts.max_output_tokens = max_out;
+    bp_opts.known_branch_point = 19ULL;
+    const std::string base_text = "qwen4-semantic-branch-prompt-0123456789";
+    auto r_bp = (*sess_bp)->submit(make_user_msg(base_text), bp_opts);
+    ASSERT_TRUE(r_bp) << r_bp.error().detail;
+    const auto& res_bp = r_bp->wait();
+    ASSERT_TRUE(res_bp.turn_committed);
+
+    std::size_t capture_chunks = 0;
+    std::optional<std::uint32_t> captured_slot;
+    const auto obs_bp = exec->observed_submissions();
+    for (std::size_t i = mark_bp; i < obs_bp.size(); ++i) {
+      for (const auto& row : obs_bp[i].rows) {
+        if (row.checkpoint_capture_slot.has_value()) {
+          ++capture_chunks;
+          captured_slot = row.checkpoint_capture_slot;
+          EXPECT_EQ(row.checkpoint_capture_position, 19ULL);
+          EXPECT_EQ(row.start_position + row.valid_tokens, 19ULL);
+        }
+      }
+    }
+    EXPECT_EQ(capture_chunks, 1U);
+    ASSERT_TRUE(captured_slot.has_value());
+
+    // Republish that EXACT completed generation into a shared scope and verify
+    // it retained position 19 paired with `*captured_slot`.
+    const auto priv_id = (*sess_bp)->cache_handle_id();
+    ASSERT_TRUE(priv_id.has_value());
+    auto priv_lease = pool->pin(*priv_id);
+    ASSERT_TRUE(priv_lease);
+    const SequenceCacheHandle& priv_h = priv_lease.handle();
+    bool has_cp_19 = false;
+    for (const std::uint64_t cp : priv_h.joint_checkpoints) {
+      if (cp == 19ULL) {
+        has_cp_19 = true;
+      }
+    }
+    EXPECT_TRUE(has_cp_19) << "captured checkpoint 19 must survive commit";
+
+    const std::string scope =
+        max_out == 1U ? "q4-exact-gen-1tok" : "q4-exact-gen-3tok";
+    auto pub_exact = pool->publish_shared_prefix(
+        scope, (*engine)->execution_identity(),
+        SequenceCacheUpdate{
+            .cached_tokens = priv_h.cached_tokens,
+            .processed_tokens = priv_h.processed_tokens,
+            .has_next_token_logits = priv_h.has_next_token_logits,
+            .retained_logits_slot = priv_h.retained_logits_slot,
+            .state_owners = priv_h.state_owners,
+            .storage_generation = priv_h.storage_generation,
+            .backing_id = priv_h.backing_id,
+            .retained_block_ids = priv_h.retained_block_ids,
+            .retained_group_pages = priv_h.retained_group_pages});
+    ASSERT_TRUE(pub_exact) << pub_exact.error().detail;
+    priv_lease = SequenceCachePool::Lease{};
+
+    // Build a diverging prompt sharing the first 19 tokens of the completed
+    // generation and diverging right after token 19.
+    const auto base_ids = f.encode_single_user(base_text);
+    ASSERT_GT(base_ids.size(), 24U);
+    std::string fork_text = base_text;
+    for (std::size_t cut = 0; cut < fork_text.size(); ++cut) {
+      const std::string cand = fork_text.substr(0, cut) + "ZZZZZZZZ";
+      const auto cids = f.encode_single_user(cand);
+      std::size_t lcp = 0;
+      while (lcp < cids.size() && lcp < base_ids.size() &&
+             cids[lcp] == base_ids[lcp]) {
+        ++lcp;
+      }
+      if (lcp >= 19U && lcp < base_ids.size()) {
+        fork_text = cand;
+        break;
+      }
+    }
+    const std::size_t mark_fork = exec->observed_submissions().size();
+    const auto fork_msg = make_user_msg(fork_text);
+    GenerationOptions fork_opts;
+    fork_opts.max_output_tokens = 2;
+    auto r_fork =
+        (*engine)->generate(std::span(&fork_msg, 1), {}, fork_opts, scope);
+    ASSERT_TRUE(r_fork) << r_fork.error().detail;
+    const auto& res_fork = r_fork->wait();
+    EXPECT_TRUE(res_fork.resume_plan.shared_prefix_hit);
+    EXPECT_EQ(res_fork.resume_plan.resume_position, 19U);
+
+    bool saw_exact_captured_slot_copy = false;
+    const auto obs_fork = exec->observed_submissions();
+    for (std::size_t i = mark_fork; i < obs_fork.size(); ++i) {
+      for (const auto& row : obs_fork[i].rows) {
+        if (row.phase == BatchRowPhase::kPrefillChunk &&
+            row.base_cache_handle_id == *pub_exact) {
+          for (const auto& cp : row.pending_copies) {
+            if (cp.kind == BatchStateCopy::Kind::kFixedCheckpoint) {
+              EXPECT_EQ(cp.src_block_or_slot, *captured_slot);
+              EXPECT_NE(cp.dst_block_or_slot, *captured_slot);
+              saw_exact_captured_slot_copy = true;
+            }
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(saw_exact_captured_slot_copy);
+  }
+
+  // 2. 19-token shared fork (KV tail = 3 rows, compressed 4:1 index tail = 0
+  //    completed rows + 3 raw rows in fixed checkpoint) and aligned 16-token
+  //    fork (zero partial-page KV copy, only fixed checkpoint copy).
+  const auto full_ids =
+      f.encode_single_user("qwen4-fork-prefix-0123456789-abcdef");
+  ASSERT_GE(full_ids.size(), 24U);
+  const std::vector<std::uint32_t> p19(full_ids.begin(), full_ids.begin() + 19);
+  const std::vector<std::uint32_t> p16(full_ids.begin(), full_ids.begin() + 16);
+  const std::array<std::uint64_t, 1> cp19 = {19ULL};
+  const std::array<std::uint64_t, 1> cp16 = {16ULL};
+
+  auto make_q4_owners = [&](std::uint64_t pos,
+                            std::span<const std::uint64_t> cps) {
+    std::vector<StateOwnerCheckpoint> out;
+    for (const auto& o : assessed.plan->state_layout().owners) {
+      out.push_back(StateOwnerCheckpoint{
+          .state_id = o.primary_state_id,
+          .processed_position = pos,
+          .checkpoint_positions =
+              (o.restore_rule == runtime::StateRestoreRule::kSparseCheckpoint)
+                  ? cps
+                  : std::span<const std::uint64_t>{}});
+    }
+    return out;
+  };
+
+  const std::array<std::uint32_t, 2> q4_pages19 = {2U, 3U};
+  const std::array<std::uint32_t, 1> q4_slot19 = {4U};
+  const std::array<PhysicalGroupPages, 2> q4_groups19 = {
+      PhysicalGroupPages{.physical_group_id = *full_gid,
+                         .base_logical_page = 0ULL,
+                         .page_ids = q4_pages19},
+      PhysicalGroupPages{.physical_group_id = *fixed_gid,
+                         .base_logical_page = 0ULL,
+                         .page_ids = q4_slot19,
+                         .fixed_checkpoint_slot = 4U,
+                         .checkpoint_position = 19ULL}};
+  auto pub19 = pool->publish_shared_prefix(
+      "q4-19", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = p19,
+                          .processed_tokens = 19U,
+                          .state_owners = make_q4_owners(19U, cp19),
+                          .storage_generation = 11U,
+                          .backing_id = 401U,
+                          .retained_block_ids = q4_pages19,
+                          .retained_group_pages = q4_groups19});
+  ASSERT_TRUE(pub19) << pub19.error().detail;
+
+  const std::size_t mark19 = exec->observed_submissions().size();
+  const auto msg_q4 = make_user_msg("qwen4-fork-prefix-0123456789-abcdef");
+  GenerationOptions gopts;
+  gopts.max_output_tokens = 2;
+  auto r19 = (*engine)->generate(std::span(&msg_q4, 1), {}, gopts, "q4-19");
+  ASSERT_TRUE(r19);
+  const auto& res19 = r19->wait();
+  EXPECT_EQ(res19.resume_plan.resume_position, 19U);
+
+  bool saw_19_partial_and_fixed = false;
+  const auto obs19 = exec->observed_submissions();
+  for (std::size_t i = mark19; i < obs19.size(); ++i) {
+    for (const auto& row : obs19[i].rows) {
+      if (row.phase == BatchRowPhase::kPrefillChunk &&
+          row.base_cache_handle_id == *pub19) {
+        bool has_kv_copy = false;
+        bool has_fixed_copy = false;
+        for (const auto& cp : row.pending_copies) {
+          if (cp.kind == BatchStateCopy::Kind::kPartialKvBlock) {
+            has_kv_copy = true;
+            EXPECT_EQ(cp.valid_tokens, 3U);
+            EXPECT_EQ(cp.src_block_or_slot, 3U);
+          } else if (cp.kind == BatchStateCopy::Kind::kFixedCheckpoint) {
+            has_fixed_copy = true;
+            EXPECT_EQ(cp.src_block_or_slot, 4U);
+            EXPECT_NE(cp.dst_block_or_slot, 4U);
+          }
+        }
+        saw_19_partial_and_fixed = (has_kv_copy && has_fixed_copy);
+      }
+    }
+  }
+  EXPECT_TRUE(saw_19_partial_and_fixed);
+
+  // Aligned 16-token fork: ZERO partial-page KV copy, ONLY fixed checkpoint!
+  const std::array<std::uint32_t, 1> q4_pages16 = {6U};
+  const std::array<std::uint32_t, 1> q4_slot16 = {5U};
+  const std::array<PhysicalGroupPages, 2> q4_groups16 = {
+      PhysicalGroupPages{.physical_group_id = *full_gid,
+                         .base_logical_page = 0ULL,
+                         .page_ids = q4_pages16},
+      PhysicalGroupPages{.physical_group_id = *fixed_gid,
+                         .base_logical_page = 0ULL,
+                         .page_ids = q4_slot16,
+                         .fixed_checkpoint_slot = 5U,
+                         .checkpoint_position = 16ULL}};
+  auto pub16 = pool->publish_shared_prefix(
+      "q4-16", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = p16,
+                          .processed_tokens = 16U,
+                          .state_owners = make_q4_owners(16U, cp16),
+                          .storage_generation = 12U,
+                          .backing_id = 402U,
+                          .retained_block_ids = q4_pages16,
+                          .retained_group_pages = q4_groups16});
+  ASSERT_TRUE(pub16) << pub16.error().detail;
+
+  const std::size_t mark16 = exec->observed_submissions().size();
+  auto r16 = (*engine)->generate(std::span(&msg_q4, 1), {}, gopts, "q4-16");
+  ASSERT_TRUE(r16);
+  EXPECT_EQ(r16->wait().resume_plan.resume_position, 16U);
+  bool saw_16_fixed_only = false;
+  const auto obs16 = exec->observed_submissions();
+  for (std::size_t i = mark16; i < obs16.size(); ++i) {
+    for (const auto& row : obs16[i].rows) {
+      if (row.phase == BatchRowPhase::kPrefillChunk &&
+          row.base_cache_handle_id == *pub16) {
+        bool has_kv = false;
+        bool has_fixed = false;
+        for (const auto& cp : row.pending_copies) {
+          if (cp.kind == BatchStateCopy::Kind::kPartialKvBlock) {
+            has_kv = true;
+          }
+          if (cp.kind == BatchStateCopy::Kind::kFixedCheckpoint) {
+            has_fixed = true;
+          }
+        }
+        EXPECT_FALSE(has_kv);
+        EXPECT_TRUE(has_fixed);
+        saw_16_fixed_only = (!has_kv && has_fixed);
+      }
+    }
+  }
+  EXPECT_TRUE(saw_16_fixed_only);
+
+  // 3. Missing or mismatched GPU checkpoint slot: snapshot claiming checkpoint
+  //    at 19 without a matching physical slot at position 19 (including when a
+  //    different position's slot exists!) must NEVER substitute a mismatched
+  //    slot; falls back cleanly to cold replay at position 0.
+  const std::array<PhysicalGroupPages, 2> q4_missing_fixed = {
+      PhysicalGroupPages{.physical_group_id = *full_gid,
+                         .base_logical_page = 0ULL,
+                         .page_ids = q4_pages19},
+      PhysicalGroupPages{.physical_group_id = *fixed_gid,
+                         .base_logical_page = 0ULL,
+                         .page_ids = {},
+                         .fixed_checkpoint_slot = std::nullopt}};
+  auto pub_missing = pool->publish_shared_prefix(
+      "q4-missing-ckpt", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = p19,
+                          .processed_tokens = 19U,
+                          .state_owners = make_q4_owners(19U, cp19),
+                          .storage_generation = 13U,
+                          .backing_id = 403U,
+                          .retained_block_ids = q4_pages19,
+                          .retained_group_pages = q4_missing_fixed});
+  ASSERT_TRUE(pub_missing) << pub_missing.error().detail;
+  auto r_miss =
+      (*engine)->generate(std::span(&msg_q4, 1), {}, gopts, "q4-missing-ckpt");
+  ASSERT_TRUE(r_miss);
+  const auto& res_miss = r_miss->wait();
+  EXPECT_TRUE(res_miss.resume_plan.full_recompute);
+  EXPECT_EQ(res_miss.resume_plan.resume_position, 0U);
+
+  const std::array<PhysicalCheckpointSlot, 1> mismatched_slots = {
+      PhysicalCheckpointSlot{.position = 24ULL, .slot_id = 4U}};
+  const std::array<PhysicalGroupPages, 2> q4_mismatched_fixed = {
+      PhysicalGroupPages{.physical_group_id = *full_gid,
+                         .base_logical_page = 0ULL,
+                         .page_ids = q4_pages19},
+      PhysicalGroupPages{.physical_group_id = *fixed_gid,
+                         .base_logical_page = 0ULL,
+                         .page_ids = q4_slot19,
+                         .fixed_checkpoint_slot = 4U,
+                         .checkpoint_position = 24ULL,
+                         .checkpoint_slots = mismatched_slots}};
+  auto pub_mismatch = pool->publish_shared_prefix(
+      "q4-mismatch-ckpt", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = p19,
+                          .processed_tokens = 19U,
+                          .state_owners = make_q4_owners(19U, cp19),
+                          .storage_generation = 14U,
+                          .backing_id = 404U,
+                          .retained_block_ids = q4_pages19,
+                          .retained_group_pages = q4_mismatched_fixed});
+  ASSERT_TRUE(pub_mismatch) << pub_mismatch.error().detail;
+  auto r_mismatch =
+      (*engine)->generate(std::span(&msg_q4, 1), {}, gopts, "q4-mismatch-ckpt");
+  ASSERT_TRUE(r_mismatch);
+  const auto& res_mismatch = r_mismatch->wait();
+  EXPECT_TRUE(res_mismatch.resume_plan.full_recompute);
+  EXPECT_EQ(res_mismatch.resume_plan.resume_position, 0U);
+}
+
+// ---------------------------------------------------------------------------
+// 21. Honest Auto / Enabled / Disabled ANE placement, direct contiguous run
+// vs staged degradation under fragmentation (without live defragmentation),
+// 255/256 padded ANE direct run with non-adjacent next page, and cancellation
+// leaving surviving concurrent GPU decode runnable.
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     AneDirectStagedFragmentationAndHonestAutoPlacementContracts) {
+  SchedulerTestFixture f(512);
+
+  TestOnlyExecution::Options opt;
+  AnePrefillCapability cap =
+      make_ane_fresh_capability(/*supports_overlap=*/true);
+  cap.direct_shared_backing = true;
+  cap.supports_staged_transfer = true;
+  cap.kv_output_encoding = Encoding::kF16;
+  cap.kv_output_alignment = 256;
+  cap.max_chunk_tokens = 256;
+  cap.measured_evidence->min_overlap_prompt_tokens = 16;
+  cap.measured_evidence->max_overlap_prompt_tokens = 512;
+  opt.ane_capability = std::move(cap);
+  ExecutionRegistry reg;
+  reg.add(std::make_shared<testing::TestOnlyExecution>(opt));
+
+  WorkloadSettings ws;
+  ws.cache_budget_bytes = 64 * kMiB;
+  ws.worker_limit = 2;
+  ws.max_context_tokens = 512;
+  ws.max_batch_tokens = 64;
+  ws.ane_prefill = AnePrefillPolicy::kAuto;
+  ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+  auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                  f.tokenizer->resources());
+  ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+  ASSERT_TRUE(assessed.plan.has_value());
+  ASSERT_TRUE(assessed.plan->cache_geometry().supports_direct_ane_kv);
+
+  auto exec =
+      std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+          .capabilities = {.max_in_flight_submissions = 2},
+          .default_tokens = {65, 66, 258}});
+  ScriptedBatchExecutor::ReleaseGuard release_guard(*exec);
+  ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+  auto pool = std::make_shared<SequenceCachePool>(16);
+
+  EngineConfig cfg;
+  cfg.model = f.model;
+  cfg.tokenizer = f.tokenizer;
+  cfg.load_plan = assessed.plan.value();
+  cfg.cache_pool = pool;
+  cfg.batch_executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  // 1. Auto with NO active GPU decode: isolated fresh turn runs on Metal!
+  const auto isolated_msg =
+      make_user_msg("isolated-auto-prompt-longer-than-16-tokens");
+  GenerationOptions gopts;
+  gopts.max_output_tokens = 4;
+  {
+    const std::size_t m0 = exec->observed_submissions().size();
+    auto r = (*engine)->generate(std::span(&isolated_msg, 1), {}, gopts);
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->wait().finish_reason, FinishReason::kEosToken);
+    bool saw_metal_prefill = false;
+    const auto obs = exec->observed_submissions();
+    for (std::size_t i = m0; i < obs.size(); ++i) {
+      if (obs[i].phase == ExecutionPhase::kPrefill) {
+        saw_metal_prefill = true;
+        EXPECT_EQ(obs[i].target, ExecutionTarget::kMetal);
+        EXPECT_EQ(obs[i].rows[0].prefill_route, PrefillHandoffRoute::kMetal);
+      }
+    }
+    EXPECT_TRUE(saw_metal_prefill);
+  }
+
+  // 2. Hold Turn A in GPU decode (`kDecode`), then submit fresh Turn B of
+  //    255 tokens (max_output=16 -> 17 pages: 16 contiguous pages for the
+  //    256-row ANE direct run + 1 page for tokens 256+): Auto routes Turn B to
+  //    `kAneDirect` with `valid_tokens=255, padded_tokens=256,
+  //    mask_padding_tail=true`!
+  exec->set_hold_predicate([](const ObservedSubmission& s) {
+    return s.phase == ExecutionPhase::kDecode;
+  });
+  auto r_dec = (*engine)->generate(std::span(&isolated_msg, 1), {}, gopts);
+  ASSERT_TRUE(r_dec);
+  ASSERT_TRUE(exec->wait_for_held_count(1));
+
+  // Build a prompt that encodes to exactly 255 tokens (bounded loop).
+  const std::size_t base_overhead = f.encode_single_user("").size();
+  ASSERT_LT(base_overhead, 255U);
+  std::string body_255(255U - base_overhead, 'x');
+  for (int guard = 0; guard < 64; ++guard) {
+    const std::size_t len = f.encode_single_user(body_255).size();
+    if (len == 255U) break;
+    if (len < 255U) {
+      body_255.push_back('x');
+    } else if (!body_255.empty()) {
+      body_255.pop_back();
+    }
+  }
+  ASSERT_EQ(f.encode_single_user(body_255).size(), 255U);
+  const auto msg_255 = make_user_msg(body_255);
+  GenerationOptions gopts_255;
+  gopts_255.max_output_tokens = 16;
+
+  const std::size_t m_direct = exec->observed_submissions().size();
+  // Release decode after Turn B completes prefill on ANE.
+  exec->set_hold_predicate([](const ObservedSubmission& s) {
+    return s.phase == ExecutionPhase::kDecode ||
+           (s.phase == ExecutionPhase::kPrefill &&
+            s.target == ExecutionTarget::kAne);
+  });
+  auto r_direct = (*engine)->generate(std::span(&msg_255, 1), {}, gopts_255);
+  ASSERT_TRUE(r_direct);
+  ASSERT_TRUE(exec->wait_for_held_count(2));
+
+  bool saw_ane_direct_255 = false;
+  const auto obs_direct = exec->observed_submissions();
+  for (std::size_t i = m_direct; i < obs_direct.size(); ++i) {
+    const auto& s = obs_direct[i];
+    if (s.phase == ExecutionPhase::kPrefill &&
+        s.target == ExecutionTarget::kAne) {
+      saw_ane_direct_255 = true;
+      ASSERT_EQ(s.rows.size(), 1U);
+      const auto& r = s.rows[0];
+      EXPECT_EQ(r.prefill_route, PrefillHandoffRoute::kAneDirect);
+      EXPECT_EQ(r.valid_tokens, 255U);
+      EXPECT_EQ(r.padded_tokens, 256U);
+      EXPECT_TRUE(r.mask_padding_tail);
+      ASSERT_FALSE(r.physical_groups.empty());
+      EXPECT_TRUE(r.physical_groups[0].uses_direct_ane_run);
+      EXPECT_EQ(r.physical_groups[0].direct_run_page_count, 16U);
+      EXPECT_EQ(r.physical_groups[0].direct_run_padded_tokens, 256U);
+      EXPECT_GE(r.write_blocks.size(), 17U);
+      for (std::size_t k = 1; k < 16U; ++k) {
+        EXPECT_EQ(r.write_blocks[k], r.write_blocks[0] + k);
+      }
+    }
+  }
+  EXPECT_TRUE(saw_ane_direct_255);
+
+  // Cancel Turn B before publication; release holds and verify Turn A's
+  // surviving GPU decode still completes cleanly!
+  r_direct->cancel();
+  exec->clear_callbacks();
+  EXPECT_EQ(r_direct->wait().finish_reason, FinishReason::kCancelled);
+  EXPECT_EQ(r_dec->wait().finish_reason, FinishReason::kEosToken);
+
+  // 3. Fragment the paged pool with pinned 1-page snapshots spaced every 8
+  //    pages so no 16-page contiguous free run exists (no live
+  //    defragmentation): while Turn A is in GPU decode, fresh Turn C degrades
+  //    cleanly to `kAneStaged`!
+  const std::size_t cap_pages =
+      assessed.plan->cache_geometry().physical_groups[0].capacity_count;
+  std::vector<std::uint32_t> frag_pages;
+  for (std::uint32_t p = 7U; p < cap_pages; p += 8U) {
+    frag_pages.push_back(p);
+  }
+  const std::vector<std::uint32_t> frag_toks(
+      std::min<std::size_t>(frag_pages.size() * 16U, 512U), 7U);
+  std::vector<StateOwnerCheckpoint> frag_owners;
+  for (const auto& st : f.model.state) {
+    if (!st.alias_of_state.has_value()) {
+      frag_owners.push_back(make_owner_checkpoint(st, frag_toks.size()));
+    }
+  }
+  const std::array<PhysicalGroupPages, 1> frag_groups = {
+      PhysicalGroupPages{.physical_group_id = 0U,
+                         .base_logical_page = 0ULL,
+                         .page_ids = frag_pages}};
+  auto frag_pub = pool->publish_shared_prefix(
+      "frag-pins", (*engine)->execution_identity(),
+      SequenceCacheUpdate{.cached_tokens = frag_toks,
+                          .processed_tokens = frag_toks.size(),
+                          .state_owners = frag_owners,
+                          .storage_generation = 55U,
+                          .backing_id = 888U,
+                          .retained_block_ids = frag_pages,
+                          .retained_group_pages = frag_groups});
+  ASSERT_TRUE(frag_pub) << frag_pub.error().detail;
+  auto frag_lease = pool->pin(*frag_pub);
+  ASSERT_TRUE(frag_lease);
+
+  exec->set_hold_predicate([](const ObservedSubmission& s) {
+    return s.phase == ExecutionPhase::kDecode;
+  });
+  auto r_dec2 = (*engine)->generate(std::span(&isolated_msg, 1), {}, gopts);
+  ASSERT_TRUE(r_dec2);
+  ASSERT_TRUE(exec->wait_for_held_count(1));
+
+  const std::size_t m_staged = exec->observed_submissions().size();
+  exec->set_hold_predicate([](const ObservedSubmission& s) {
+    return s.phase == ExecutionPhase::kDecode ||
+           (s.phase == ExecutionPhase::kPrefill &&
+            s.target == ExecutionTarget::kAne);
+  });
+  auto r_staged = (*engine)->generate(std::span(&msg_255, 1), {}, gopts);
+  ASSERT_TRUE(r_staged);
+  ASSERT_TRUE(exec->wait_for_held_count(2));
+  exec->clear_callbacks();
+  EXPECT_EQ(r_staged->wait().finish_reason, FinishReason::kEosToken);
+  EXPECT_EQ(r_dec2->wait().finish_reason, FinishReason::kEosToken);
+
+  bool saw_ane_staged = false;
+  const auto obs_st = exec->observed_submissions();
+  for (std::size_t i = m_staged; i < obs_st.size(); ++i) {
+    if (obs_st[i].phase == ExecutionPhase::kPrefill &&
+        obs_st[i].target == ExecutionTarget::kAne) {
+      saw_ane_staged = true;
+      EXPECT_EQ(obs_st[i].rows[0].prefill_route,
+                PrefillHandoffRoute::kAneStaged);
+      ASSERT_FALSE(obs_st[i].rows[0].physical_groups.empty());
+      EXPECT_FALSE(obs_st[i].rows[0].physical_groups[0].uses_direct_ane_run);
+    }
+  }
+  EXPECT_TRUE(saw_ane_staged);
+  frag_lease = SequenceCachePool::Lease{};
+}
+
+// ---------------------------------------------------------------------------
+// 22. Gemma 4 single-worker forward progress with ZERO extra pages across
+// aligned and unaligned sliding-window wraps (max_context=2048, window=1024,
+// max_batch_tokens=256, extra_paged_cache_pages=0, 1400-token prompt).
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     Gemma4SingleWorkerZeroExtraPagesForwardProgressAndUnalignedWrap) {
+  SchedulerTestFixture f(2048);
+
+  auto g4 = models::AdapterRegistry::default_adapters().resolve(
+      testing::gemma4_full_schedule_description());
+  ASSERT_TRUE(g4) << g4.error().detail;
+  g4->max_context = 2048;
+  for (auto& st : g4->state) {
+    if (auto* sw = std::get_if<models::SlidingWindowKvState>(&st.geometry)) {
+      sw->window_tokens = 1024;
+    }
+  }
+
+  ExecutionRegistry reg;
+  reg.add(std::make_shared<testing::TestOnlyExecution>());
+  WorkloadSettings ws;
+  ws.cache_budget_bytes = 256 * kMiB;
+  ws.worker_limit = 1;
+  ws.max_context_tokens = 2048;
+  ws.max_batch_tokens = 256;
+  ws.extra_paged_cache_pages = 0;  // Zero extra pages!
+  ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+  auto assessed =
+      runtime::assess(*g4, f.device, reg, ws, ledger, f.tokenizer->resources());
+  ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+  if (!assessed.plan.has_value()) {
+    GTEST_FAIL() << "missing Gemma 4 LoadPlan";
+  }
+  const runtime::LoadPlan& g4_plan = *assessed.plan;
+
+  std::optional<std::uint32_t> sliding_gid;
+  std::uint32_t sliding_cap = 0;
+  for (const auto& pg : g4_plan.cache_geometry().physical_groups) {
+    if (pg.kind == runtime::CachePhysicalGroupKind::kSlidingWindowPages) {
+      sliding_gid = pg.group_id;
+      sliding_cap = pg.capacity_count;
+    }
+  }
+  if (!sliding_gid.has_value()) {
+    GTEST_FAIL() << "missing sliding physical group";
+  }
+  const std::uint32_t expected_sliding_gid = *sliding_gid;
+  // Zero extra pages: ring stays strictly smaller than full 2048-token history.
+  EXPECT_GT(sliding_cap, 0U);
+  EXPECT_LT(sliding_cap, 2048U / 16U);
+
+  auto exec = std::make_shared<ScriptedBatchExecutor>(
+      ScriptedBatchExecutor::Config{.default_tokens = {65, 66, 67, 258}});
+  auto pool = std::make_shared<SequenceCachePool>(4);
+  EngineConfig cfg;
+  cfg.model = *g4;
+  cfg.tokenizer = f.tokenizer;
+  cfg.load_plan = g4_plan;
+  cfg.cache_pool = pool;
+  cfg.batch_executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  // Aligned 1400-token prompt completes cleanly without stalling.
+  const std::string long_body(1390, 'a');
+  const auto msg1400 = make_user_msg(long_body);
+  ASSERT_GE(f.encode_single_user(long_body).size(), 1400U);
+  GenerationOptions gopts;
+  gopts.max_output_tokens = 4;
+  auto r1 = (*engine)->generate(std::span(&msg1400, 1), {}, gopts);
+  ASSERT_TRUE(r1) << r1.error().detail;
+  const auto& res1 = r1->wait();
+  EXPECT_EQ(res1.finish_reason, FinishReason::kEosToken);
+  EXPECT_EQ(res1.assistant_text, "ABC");
+
+  bool saw_wrapped_base = false;
+  for (const auto& sub : exec->observed_submissions()) {
+    for (const auto& row : sub.rows) {
+      for (const auto& pg : row.physical_groups) {
+        if (pg.physical_group_id == expected_sliding_gid &&
+            pg.page_table_base_logical_page >= 20ULL) {
+          saw_wrapped_base = true;
+          EXPECT_LE(pg.page_table.size(), sliding_cap);
+        }
+      }
+    }
+  }
+  EXPECT_TRUE(saw_wrapped_base);
+
+  // Unaligned boundary wrap (known_branch_point=1029 splits across page 64's
+  // interior, then continues past 1400 tokens without stalling).
+  GenerationOptions unaligned_opts = gopts;
+  unaligned_opts.known_branch_point = 1029ULL;
+  auto r2 = (*engine)->generate(std::span(&msg1400, 1), {}, unaligned_opts);
+  ASSERT_TRUE(r2) << r2.error().detail;
+  const auto& res2 = r2->wait();
+  EXPECT_EQ(res2.finish_reason, FinishReason::kEosToken);
+  EXPECT_EQ(res2.assistant_text, "ABC");
+}
+
+// ---------------------------------------------------------------------------
+// 23. Multi-chunk direct ANE prefill (319 tokens in 256-row chunks):
+// disjoint direct output runs [S..S+15] and [S+16..S+31], total page table
+// >= 32 pages, only 319 rows advance, decode appends at 319 with
+// uses_direct_ane_run == false; plus insufficient contiguous space degrades
+// cleanly before submission.
+// ---------------------------------------------------------------------------
+TEST(
+    SchedulerContractTest,
+    AneMultiChunk319TokensDisjointDirectRunsAndInsufficientContiguousFallback) {
+  SchedulerTestFixture f(512);
+
+  auto make_ane_plan = [&](std::uint32_t workers,
+                           bool allow_staged) -> runtime::LoadPlan {
+    TestOnlyExecution::Options opt;
+    AnePrefillCapability cap =
+        make_ane_fresh_capability(/*supports_overlap=*/true);
+    cap.direct_shared_backing = true;
+    cap.supports_staged_transfer = allow_staged;
+    cap.kv_output_encoding = Encoding::kF16;
+    cap.kv_output_alignment = 256;
+    cap.max_chunk_tokens = 256;
+    cap.measured_evidence->min_overlap_prompt_tokens = 16;
+    cap.measured_evidence->max_overlap_prompt_tokens = 512;
+    opt.ane_capability = std::move(cap);
+    ExecutionRegistry reg;
+    reg.add(std::make_shared<testing::TestOnlyExecution>(opt));
+
+    WorkloadSettings ws;
+    ws.cache_budget_bytes = 64 * kMiB;
+    ws.worker_limit = workers;
+    ws.max_context_tokens = 512;
+    ws.max_batch_tokens = 256;
+    ws.ane_prefill = AnePrefillPolicy::kEnabled;
+    ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+    auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                    f.tokenizer->resources());
+    EXPECT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+    return assessed.plan.value();
+  };
+
+  // Build exact 319-token prompt.
+  const std::size_t base_overhead = f.encode_single_user("").size();
+  std::string body_319(319U - base_overhead, 'm');
+  for (int guard = 0; guard < 64; ++guard) {
+    const std::size_t len = f.encode_single_user(body_319).size();
+    if (len == 319U) break;
+    if (len < 319U) {
+      body_319.push_back('m');
+    } else if (!body_319.empty()) {
+      body_319.pop_back();
+    }
+  }
+  ASSERT_EQ(f.encode_single_user(body_319).size(), 319U);
+  const auto msg_319 = make_user_msg(body_319);
+
+  // Part A: Ample contiguous space -> 2 disjoint direct ANE chunks + decode at
+  // 319.
+  {
+    const auto plan = make_ane_plan(/*workers=*/2, /*allow_staged=*/true);
+    auto exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {65, 66, 258}});
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = plan;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 4;
+    auto r = (*engine)->generate(std::span(&msg_319, 1), {}, gopts);
+    ASSERT_TRUE(r) << r.error().detail;
+    const auto& res = r->wait();
+    ASSERT_EQ(res.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(res.assistant_text, "AB");
+
+    std::vector<ObservedBatchRow> prefill_rows;
+    std::optional<ObservedBatchRow> first_decode_row;
+    for (const auto& sub : exec->observed_submissions()) {
+      for (const auto& row : sub.rows) {
+        if (row.phase == BatchRowPhase::kPrefillChunk) {
+          prefill_rows.push_back(row);
+        } else if (row.phase == BatchRowPhase::kDecodeStep &&
+                   !first_decode_row.has_value()) {
+          first_decode_row = row;
+        }
+      }
+    }
+    ASSERT_EQ(prefill_rows.size(), 2U);
+    const auto& c0 = prefill_rows[0];
+    const auto& c1 = prefill_rows[1];
+    EXPECT_EQ(c0.prefill_route, PrefillHandoffRoute::kAneDirect);
+    EXPECT_EQ(c1.prefill_route, PrefillHandoffRoute::kAneDirect);
+    EXPECT_EQ(c0.start_position, 0ULL);
+    EXPECT_EQ(c0.valid_tokens, 256U);
+    EXPECT_EQ(c0.padded_tokens, 256U);
+    EXPECT_EQ(c1.start_position, 256ULL);
+    EXPECT_EQ(c1.valid_tokens, 63U);
+    EXPECT_EQ(c1.padded_tokens, 256U);
+    ASSERT_FALSE(c0.physical_groups.empty());
+    ASSERT_FALSE(c1.physical_groups.empty());
+    const auto& g0 = c0.physical_groups[0];
+    const auto& g1 = c1.physical_groups[0];
+    EXPECT_TRUE(g0.uses_direct_ane_run);
+    EXPECT_TRUE(g1.uses_direct_ane_run);
+    EXPECT_EQ(g0.direct_run_page_count, 16U);
+    EXPECT_EQ(g1.direct_run_page_count, 16U);
+    // Disjoint contiguous runs (no overlap between chunk 1 and chunk 2).
+    const bool disjoint =
+        (g0.direct_run_start_page + g0.direct_run_page_count <=
+         g1.direct_run_start_page) ||
+        (g1.direct_run_start_page + g1.direct_run_page_count <=
+         g0.direct_run_start_page);
+    EXPECT_TRUE(disjoint) << "chunk 1 and chunk 2 direct runs must be disjoint";
+    // Reconciled public contract: write_pages begins at the direct run for
+    // every direct prefill chunk, and page_table matches both runs while
+    // preserving chunk 1's prefix pages on chunk 2.
+    ASSERT_GE(g0.write_pages.size(), 16U);
+    ASSERT_GE(g1.write_pages.size(), 16U);
+    EXPECT_EQ(g0.write_pages[0], g0.direct_run_start_page);
+    EXPECT_EQ(g1.write_pages[0], g1.direct_run_start_page);
+    ASSERT_GE(g0.page_table.size(), 32U);
+    ASSERT_GE(g1.page_table.size(), 32U);
+    for (std::uint32_t p = 0; p < 16U; ++p) {
+      EXPECT_EQ(g0.write_pages[p], g0.direct_run_start_page + p);
+      EXPECT_EQ(g0.page_table[p], g0.direct_run_start_page + p);
+      EXPECT_EQ(g1.page_table[p], g0.page_table[p])
+          << "chunk 2 page_table must preserve chunk 1 prefix page " << p;
+      EXPECT_EQ(g1.write_pages[p], g1.direct_run_start_page + p);
+      EXPECT_EQ(g1.page_table[16U + p], g1.direct_run_start_page + p);
+    }
+
+    if (!first_decode_row.has_value()) {
+      GTEST_FAIL() << "missing first decode row after 319-token ANE prefill";
+    }
+    const ObservedBatchRow& dec_row = *first_decode_row;
+    EXPECT_EQ(dec_row.start_position, 319ULL);
+    ASSERT_FALSE(dec_row.physical_groups.empty());
+    EXPECT_FALSE(dec_row.physical_groups[0].uses_direct_ane_run);
+  }
+
+  // Part B: Fragment pool so 32 contiguous pages CANNOT fit (pins every 20
+  // pages), while 21 non-contiguous pages fit -> degrades cleanly to kAneStaged
+  // BEFORE submission without aliasing chunks!
+  {
+    const auto plan = make_ane_plan(/*workers=*/2, /*allow_staged=*/true);
+    auto exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {65, 258}});
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = plan;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    const std::size_t cap_pages =
+        plan.cache_geometry().physical_groups[0].capacity_count;
+    std::vector<std::uint32_t> frag_pages;
+    for (std::uint32_t p = 19U; p < cap_pages; p += 20U) {
+      frag_pages.push_back(p);
+    }
+    const std::vector<std::uint32_t> frag_toks(frag_pages.size() * 16U, 9U);
+    std::vector<StateOwnerCheckpoint> frag_owners;
+    for (const auto& st : f.model.state) {
+      if (!st.alias_of_state.has_value()) {
+        frag_owners.push_back(make_owner_checkpoint(st, frag_toks.size()));
+      }
+    }
+    const std::array<PhysicalGroupPages, 1> frag_groups = {
+        PhysicalGroupPages{.physical_group_id = 0U,
+                           .base_logical_page = 0ULL,
+                           .page_ids = frag_pages}};
+    auto frag_pub = pool->publish_shared_prefix(
+        "frag-32", (*engine)->execution_identity(),
+        SequenceCacheUpdate{.cached_tokens = frag_toks,
+                            .processed_tokens = frag_toks.size(),
+                            .state_owners = frag_owners,
+                            .storage_generation = 77U,
+                            .backing_id = 777U,
+                            .retained_block_ids = frag_pages,
+                            .retained_group_pages = frag_groups});
+    ASSERT_TRUE(frag_pub) << frag_pub.error().detail;
+    auto frag_pin = pool->pin(*frag_pub);
+    ASSERT_TRUE(frag_pin);
+
+    GenerationOptions gopts;
+    gopts.max_output_tokens = 2;
+    auto r = (*engine)->generate(std::span(&msg_319, 1), {}, gopts);
+    ASSERT_TRUE(r) << r.error().detail;
+    EXPECT_EQ(r->wait().finish_reason, FinishReason::kEosToken);
+
+    bool saw_degraded = false;
+    for (const auto& sub : exec->observed_submissions()) {
+      for (const auto& row : sub.rows) {
+        if (row.phase == BatchRowPhase::kPrefillChunk) {
+          saw_degraded = true;
+          EXPECT_EQ(row.prefill_route, PrefillHandoffRoute::kAneStaged);
+          ASSERT_FALSE(row.physical_groups.empty());
+          EXPECT_FALSE(row.physical_groups[0].uses_direct_ane_run);
+        }
+      }
+    }
+    EXPECT_TRUE(saw_degraded);
+    frag_pin = SequenceCachePool::Lease{};
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 24. Steady-state decode does NOT rebuild unchanged page tables on every
+// token (`page_table_version` stays constant across decode steps when no page
+// retires or is acquired).
+// ---------------------------------------------------------------------------
+TEST(SchedulerContractTest,
+     DecodeStepsKeepPageTableVersionConstantWhenUnchanged) {
+  SchedulerTestFixture f(256);
+  auto exec =
+      std::make_shared<ScriptedBatchExecutor>(ScriptedBatchExecutor::Config{
+          .default_tokens = {65, 66, 67, 68, 69, 70, 258}});
+  EngineConfig cfg;
+  cfg.model = f.model;
+  cfg.tokenizer = f.tokenizer;
+  cfg.worker_limit = 1;
+  cfg.max_context_tokens = 256;
+  cfg.batch_executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  const auto msg = make_user_msg("decode-version-check");
+  GenerationOptions gopts;
+  gopts.max_output_tokens = 8;
+  auto r = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+  ASSERT_TRUE(r) << r.error().detail;
+  ASSERT_EQ(r->wait().finish_reason, FinishReason::kEosToken);
+
+  std::optional<std::uint64_t> first_ver;
+  std::size_t decode_rows = 0;
+  for (const auto& sub : exec->observed_submissions()) {
+    for (const auto& row : sub.rows) {
+      if (row.phase != BatchRowPhase::kDecodeStep) continue;
+      ASSERT_FALSE(row.physical_groups.empty());
+      const std::uint64_t ver = row.physical_groups[0].page_table_version;
+      if (!first_ver.has_value()) {
+        first_ver = ver;
+      } else {
+        EXPECT_EQ(ver, *first_ver)
+            << "unchanged full-history page table must not rebuild per decode";
+      }
+      ++decode_rows;
+    }
+  }
+  EXPECT_GE(decode_rows, 5U);
+
+  // Part B: Gemma 4 sliding-window decode MUST hold `page_table_version`
+  // constant while no page retires/replenishes and strictly increment it when
+  // the sliding window advances across page boundaries.
+  {
+    auto g4 = models::AdapterRegistry::default_adapters().resolve(
+        testing::gemma4_full_schedule_description());
+    ASSERT_TRUE(g4) << g4.error().detail;
+    g4->max_context = 512;
+    for (auto& st : g4->state) {
+      if (auto* sw = std::get_if<models::SlidingWindowKvState>(&st.geometry)) {
+        sw->window_tokens = 32;  // 2 pages -> retires every 16 decode tokens!
+      }
+    }
+    ExecutionRegistry greg;
+    greg.add(std::make_shared<TestOnlyExecution>());
+    ReservationLedger gledger(16 * kGiB, 8 * kGiB);
+    WorkloadSettings gws;
+    gws.cache_budget_bytes = 64 * kMiB;
+    gws.worker_limit = 1;
+    gws.max_context_tokens = 512;
+    gws.max_batch_tokens = 32;
+    gws.extra_paged_cache_pages = 0;
+    const runtime::Assessment ga = runtime::assess(
+        *g4, f.device, greg, gws, gledger, f.tokenizer->resources());
+    ASSERT_EQ(ga.status, runtime::Assessment::Status::kEligible);
+    if (!ga.plan.has_value()) {
+      GTEST_FAIL() << "missing Gemma 4 plan";
+    }
+    std::optional<std::uint32_t> sliding_gid;
+    for (const auto& pg : ga.plan->cache_geometry().physical_groups) {
+      if (pg.kind == runtime::CachePhysicalGroupKind::kSlidingWindowPages) {
+        sliding_gid = pg.group_id;
+      }
+    }
+    ASSERT_TRUE(sliding_gid.has_value());
+
+    std::vector<std::uint32_t> long_toks(44U, 65U);
+    long_toks.push_back(258U);
+    auto gexec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = long_toks});
+    EngineConfig gcfg;
+    gcfg.model = *g4;
+    gcfg.tokenizer = f.tokenizer;
+    gcfg.load_plan = *ga.plan;
+    gcfg.cache_pool = std::make_shared<SequenceCachePool>(4);
+    gcfg.batch_executor = gexec;
+    auto geng = InferenceEngine::create(std::move(gcfg));
+    ASSERT_TRUE(geng) << geng.error().detail;
+
+    const auto gmsg = make_user_msg("sliding-window-version-transitions");
+    GenerationOptions ggopts;
+    ggopts.max_output_tokens = 45;
+    auto gr = (*geng)->generate(std::span(&gmsg, 1), {}, ggopts);
+    ASSERT_TRUE(gr) << gr.error().detail;
+    ASSERT_EQ(gr->wait().finish_reason, FinishReason::kEosToken);
+
+    std::optional<std::uint64_t> prev_ver;
+    std::optional<std::uint64_t> prev_base;
+    std::size_t unchanged_steps = 0;
+    std::size_t version_bumps = 0;
+    for (const auto& sub : gexec->observed_submissions()) {
+      for (const auto& row : sub.rows) {
+        if (row.phase != BatchRowPhase::kDecodeStep) continue;
+        for (const auto& pg : row.physical_groups) {
+          if (pg.physical_group_id != *sliding_gid) continue;
+          if (prev_ver.has_value()) {
+            EXPECT_GE(pg.page_table_version, *prev_ver);
+            if (pg.page_table_base_logical_page > *prev_base) {
+              EXPECT_GT(pg.page_table_version, *prev_ver)
+                  << "sliding page retirement must advance page_table_version";
+              ++version_bumps;
+            } else if (pg.page_table_version == *prev_ver) {
+              ++unchanged_steps;
+            }
+          }
+          prev_ver = pg.page_table_version;
+          prev_base = pg.page_table_base_logical_page;
+        }
+      }
+    }
+    EXPECT_GT(unchanged_steps, 0U)
+        << "in-page sliding decode steps must keep page_table_version stable";
+    EXPECT_GT(version_bumps, 0U)
+        << "sliding window boundary advances must bump page_table_version";
+  }
+}
+
+TEST(SchedulerContractTest,
+     PartialProducerFailureNeverPublishesReusableGapAndPreservesPinnedSource) {
+  SchedulerTestFixture f;
+  ExecutionRegistry reg;
+  reg.add(std::make_shared<TestOnlyExecution>());
+  WorkloadSettings ws;
+  ws.cache_budget_bytes = 64 * kMiB;
+  ws.worker_limit = 2;
+  ws.max_context_tokens = 256;
+  ws.max_batch_tokens =
+      32;  // Forces multi-chunk prefill on a ~60-token prompt.
+  ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+  const runtime::Assessment assessed = runtime::assess(
+      f.model, f.device, reg, ws, ledger, f.tokenizer->resources());
+  ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+  if (!assessed.plan.has_value()) {
+    GTEST_FAIL() << "missing plan";
+  }
+
+  // Case A: Cold turn where chunk 0 returns state_confirmed=false, followed by
+  // chunk 1 + projection + decode returning state_confirmed=true -> must NEVER
+  // publish a reusable handle, and the next turn must replay from 0.
+  {
+    auto exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {65, 66, 258}});
+    std::atomic<bool> saw_unconfirmed_chunk{false};
+    ScriptedBatchExecutor::CallbackGuard guard(*exec);
+    exec->set_outcome_hook([&](const ObservedSubmission& obs,
+                               std::size_t row_idx, BatchRowOutcome& out) {
+      const ObservedBatchRow& r = obs.rows[row_idx];
+      if (r.phase == BatchRowPhase::kPrefillChunk && r.start_position == 0ULL &&
+          !saw_unconfirmed_chunk.exchange(true, std::memory_order_acq_rel)) {
+        out.state_confirmed = false;
+        out.storage_generation = 0;
+      }
+    });
+
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = *assessed.plan;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    auto sess = (*engine)->open_session({});
+    ASSERT_TRUE(sess) << sess.error().detail;
+    GenerationOptions gopts4;
+    gopts4.max_output_tokens = 4;
+    const std::string long_msg(60, 'x');
+    auto r1 = (*sess)->submit(make_user_msg(long_msg), gopts4);
+    ASSERT_TRUE(r1) << r1.error().detail;
+    const auto& res1 = r1->wait();
+    EXPECT_TRUE(saw_unconfirmed_chunk.load(std::memory_order_acquire));
+    EXPECT_EQ(res1.finish_reason, FinishReason::kEosToken);
+    EXPECT_FALSE((*sess)->cache_handle_id().has_value())
+        << "missing prefix chunk followed by later success must not publish a "
+           "reusable cache handle";
+
+    // Next turn on the same session must replay from 0 (never past the gap).
+    auto r2 = (*sess)->submit(make_user_msg("follow-up"), gopts4);
+    ASSERT_TRUE(r2) << r2.error().detail;
+    const auto& res2 = r2->wait();
+    EXPECT_EQ(res2.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(res2.resume_plan.resume_position, 0ULL);
+  }
+
+  // Case B: Resumed turn where Turn 1 committed handle H1 (pinned as source),
+  // Turn 2 resumes from H1 and fails to confirm its first new chunk then
+  // confirms later chunks -> Turn 2 publishes no handle, the pinned source H1
+  // remains live and intact, and Turn 3 cannot resume past Turn 2's gap.
+  {
+    auto exec = std::make_shared<ScriptedBatchExecutor>(
+        ScriptedBatchExecutor::Config{.default_tokens = {65, 66, 258}});
+    std::atomic<bool> fail_next_first_prefill{false};
+    std::atomic<bool> injected{false};
+    ScriptedBatchExecutor::CallbackGuard guard(*exec);
+    exec->set_outcome_hook([&](const ObservedSubmission& obs,
+                               std::size_t row_idx, BatchRowOutcome& out) {
+      const ObservedBatchRow& r = obs.rows[row_idx];
+      if (r.phase == BatchRowPhase::kPrefillChunk &&
+          fail_next_first_prefill.load(std::memory_order_acquire) &&
+          !injected.exchange(true, std::memory_order_acq_rel)) {
+        out.state_confirmed = false;
+        out.storage_generation = 0;
+      }
+    });
+
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    EngineConfig cfg;
+    cfg.model = f.model;
+    cfg.tokenizer = f.tokenizer;
+    cfg.load_plan = *assessed.plan;
+    cfg.cache_pool = pool;
+    cfg.batch_executor = exec;
+    auto engine = InferenceEngine::create(std::move(cfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    auto sess = (*engine)->open_session({});
+    ASSERT_TRUE(sess) << sess.error().detail;
+    GenerationOptions gopts4;
+    gopts4.max_output_tokens = 4;
+    auto r1 =
+        (*sess)->submit(make_user_msg("turn-one-confirmed-prefix"), gopts4);
+    ASSERT_TRUE(r1) << r1.error().detail;
+    ASSERT_EQ(r1->wait().finish_reason, FinishReason::kEosToken);
+    const auto h1 = (*sess)->cache_handle_id();
+    if (!h1.has_value()) {
+      GTEST_FAIL() << "expected committed handle for Turn 1";
+    }
+    const std::uint64_t h1_id = *h1;
+    auto h1_pin = pool->pin(h1_id);
+    ASSERT_TRUE(h1_pin);
+    const std::uint64_t h1_pos = h1_pin->processed_tokens;
+
+    fail_next_first_prefill.store(true, std::memory_order_release);
+    const std::string t2_msg(55, 'y');
+    auto r2 = (*sess)->submit(make_user_msg(t2_msg), gopts4);
+    ASSERT_TRUE(r2) << r2.error().detail;
+    const auto& res2 = r2->wait();
+    EXPECT_TRUE(injected.load(std::memory_order_acquire));
+    EXPECT_EQ(res2.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(res2.resume_plan.resume_position, h1_pos);
+    // Poisoned Turn 2 must NOT publish a reusable handle, while the pinned
+    // source H1 remains live and intact.
+    EXPECT_FALSE((*sess)->cache_handle_id().has_value());
+    EXPECT_TRUE(pool->is_live(h1_id));
+    EXPECT_EQ(h1_pin->processed_tokens, h1_pos);
+
+    // Turn 3 must not resume past Turn 2's gap (replays from 0 since no
+    // unpoisoned private handle was published).
+    fail_next_first_prefill.store(false, std::memory_order_release);
+    auto r3 = (*sess)->submit(make_user_msg("turn-three"), gopts4);
+    ASSERT_TRUE(r3) << r3.error().detail;
+    const auto& res3 = r3->wait();
+    EXPECT_EQ(res3.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(res3.resume_plan.resume_position, 0ULL);
+  }
 }
 
 }  // namespace

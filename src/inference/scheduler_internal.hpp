@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "inference/cache_resource_internal.hpp"
 #include "metallm/core/error.hpp"
 #include "metallm/inference/host_storage.hpp"
 #include "metallm/inference/scheduler.hpp"
@@ -24,6 +25,7 @@ namespace metallm::inference::scheduler_internal {
 
 inline constexpr std::size_t kSchedulerErrorDetailCap = 256;
 inline constexpr std::size_t kMaxSavedAdmissionCandidates = 8;
+inline constexpr std::size_t kMaxPhysicalGroups = 16;
 
 // Computes exact host bytes for the preallocated coordinator tables (waiting
 // queue + saved admission candidates, active turn records, KV block pool and
@@ -47,6 +49,7 @@ struct QueuedTurnInput {
   // incremental prompt formatting (avoids recomparing unchanged prefix tokens).
   std::optional<std::size_t> private_known_match;
   std::string_view shared_prefix_scope;
+  std::optional<std::uint64_t> known_branch_point;
   ResumePlan* resume_plan_out = nullptr;
   SequenceCachePool::Lease* base_cache_lease_out = nullptr;
 };
@@ -179,12 +182,18 @@ class HostScheduler {
   // Synthesizes per-owner confirmed state snapshots (once at turn commit, NOT
   // per token) from the prepared state layout, confirmed uniform row progress,
   // and any independent owner deltas, plus copies retained prefix/write block
-  // IDs into caller-owned preallocated buffers (zero heap allocations).
-  // Returns true iff every required owner in the prepared layout is confirmed.
+  // IDs and per-group physical pages into caller-owned preallocated buffers
+  // (zero heap allocations). Returns true iff every required owner in the
+  // prepared layout is confirmed.
   bool copy_confirmed_state_owners(
       std::uint32_t worker_idx, std::vector<StateOwnerCheckpoint>& out_owners,
       std::vector<std::vector<std::uint64_t>>& out_checkpoints,
-      std::vector<std::uint32_t>* out_retained_blocks = nullptr) const;
+      std::vector<std::uint32_t>* out_retained_blocks = nullptr,
+      std::vector<PhysicalGroupPages>* out_retained_groups = nullptr,
+      std::vector<std::vector<std::uint32_t>>* out_retained_group_storage =
+          nullptr,
+      std::vector<std::vector<PhysicalCheckpointSlot>>*
+          out_retained_group_checkpoints = nullptr) const;
 
   // --- Shared worker release & operational metrics -------------------------
 
@@ -242,28 +251,66 @@ class HostScheduler {
 
   template <typename T>
   struct FixedCapacityList {
+    // Mirrored ring storage of size `2 * logical_cap`: `push_back`,
+    // `pop_back`, `erase_front`, and contiguous `view()` are strict O(1)
+    // worst-case with zero element shifting on sliding-window retirement.
     std::vector<T> storage;
+    std::size_t logical_cap = 0;
+    std::size_t head = 0;
     std::size_t count = 0;
 
     void allocate(std::size_t cap) {
-      storage.resize(cap);
+      logical_cap = cap;
+      storage.resize(cap * 2U);
+      head = 0;
       count = 0;
     }
-    void clear() noexcept { count = 0; }
+    void clear() noexcept {
+      head = 0;
+      count = 0;
+    }
     bool empty() const noexcept { return count == 0; }
     std::size_t size() const noexcept { return count; }
-    std::size_t capacity() const noexcept { return storage.size(); }
+    std::size_t capacity() const noexcept { return logical_cap; }
     void push_back(const T& v) noexcept {
-      if (count < storage.size()) {
-        storage[count++] = v;
+      if (count < logical_cap && logical_cap > 0) {
+        std::size_t idx = head + count;
+        if (idx >= logical_cap) {
+          idx -= logical_cap;
+        }
+        storage[idx] = v;
+        storage[idx + logical_cap] = v;
+        ++count;
       }
     }
-    T pop_back() noexcept { return storage[--count]; }
-    std::span<const T> view() const noexcept {
-      return std::span<const T>(storage.data(), count);
+    T pop_back() noexcept {
+      --count;
+      std::size_t idx = head + count;
+      if (idx >= logical_cap) {
+        idx -= logical_cap;
+      }
+      return storage[idx];
     }
-    const T* begin() const noexcept { return storage.data(); }
-    const T* end() const noexcept { return storage.data() + count; }
+    void erase_front(std::size_t n) noexcept {
+      if (n == 0) {
+        return;
+      }
+      if (n >= count) {
+        head = 0;
+        count = 0;
+        return;
+      }
+      head += n;
+      if (head >= logical_cap) {
+        head -= logical_cap;
+      }
+      count -= n;
+    }
+    std::span<const T> view() const noexcept {
+      return std::span<const T>(storage.data() + head, count);
+    }
+    const T* begin() const noexcept { return storage.data() + head; }
+    const T* end() const noexcept { return storage.data() + head + count; }
   };
 
   // Preallocated physical/logical sequence state backing slice bindings.
@@ -281,6 +328,48 @@ class HostScheduler {
     std::optional<std::uint32_t> primary_output_placement;
   };
 
+  struct PhysicalGroupConfig {
+    std::uint32_t group_id = 0;
+    runtime::CachePhysicalGroupKind kind =
+        runtime::CachePhysicalGroupKind::kFullHistoryPages;
+    runtime::CacheStorageAccess access =
+        runtime::CacheStorageAccess::kPrivateGpu;
+    std::uint32_t page_tokens = 16;
+    std::uint64_t window_tokens = 0;
+    std::uint64_t overlap_tokens = 0;
+    std::size_t capacity = 0;
+    std::size_t max_pages_per_turn = 1;
+    bool direct_ane_compatible = false;
+    bool planned_strict_pages = false;
+    bool planned_strict_slots = false;
+  };
+
+  struct GroupTurnState {
+    std::uint32_t group_id = 0;
+    runtime::CachePhysicalGroupKind kind =
+        runtime::CachePhysicalGroupKind::kFullHistoryPages;
+    runtime::CacheStorageAccess access =
+        runtime::CacheStorageAccess::kPrivateGpu;
+    std::uint32_t page_tokens = 16;
+    std::uint64_t window_tokens = 0;
+    std::uint64_t first_logical_page = 0;
+    std::uint64_t page_table_version = 0;
+    FixedCapacityList<std::uint32_t> read_pages;
+    FixedCapacityList<std::uint32_t> write_pages;
+    FixedCapacityList<std::uint32_t> page_table;
+    std::optional<std::uint32_t> cow_source_page;
+    bool exclusive_tail_in_place = false;
+    bool direct_ane_contiguous = false;
+    std::uint32_t direct_ane_start_page = 0;
+    std::uint32_t direct_ane_page_count = 0;
+    std::uint32_t direct_ane_padded_tokens = 0;
+    std::optional<std::uint32_t> read_fixed_slot;
+    std::optional<std::uint32_t> write_fixed_slot;
+    std::optional<std::uint32_t> capture_fixed_slot;
+    std::optional<std::uint64_t> capture_checkpoint_position;
+    bool capture_confirmed = false;
+  };
+
   struct ActiveTurn {
     std::uint64_t turn_id = 0;
     void* slot_cookie = nullptr;
@@ -295,12 +384,14 @@ class HostScheduler {
     std::uint64_t prefill_completed_position = 0;
     std::size_t error_detail_len = 0;
     std::span<const std::uint32_t> prompt_tokens;
+    std::optional<std::uint64_t> known_branch_point;
+    PrefillHandoffRoute prefill_route = PrefillHandoffRoute::kMetal;
     // Independent per-owner overrides + flat preallocated checkpoint buffer.
     std::vector<OwnerOverrideState> owner_overrides;
     std::vector<std::uint64_t> owner_override_checkpoints;
-    // Direct-indexed block table + copy-on-write pending copy list.
-    FixedCapacityList<std::uint32_t> read_prefix_blocks;
-    FixedCapacityList<std::uint32_t> write_blocks;
+    // Per-physical-group page/checkpoint bindings + copy-on-write copy list.
+    std::vector<GroupTurnState> groups;
+    std::vector<BatchPhysicalGroupBinding> group_bindings;
     FixedCapacityList<BatchStateCopy> pending_copies;
     std::condition_variable worker_cv;
 
@@ -309,7 +400,6 @@ class HostScheduler {
     std::uint32_t next_decode_token = 0;
     std::uint32_t pending_token_id = 0;
     std::optional<std::uint32_t> backing_slot_idx;
-    std::optional<std::uint32_t> cow_source_block;
     std::optional<std::uint32_t> private_retained_logits_slot;
     std::optional<std::uint32_t> confirmed_retained_logits_slot;
     std::optional<std::uint32_t> base_retained_logits_slot;
@@ -325,6 +415,7 @@ class HostScheduler {
     bool prefill_notified = false;
     bool last_has_next_token_logits = false;
     bool has_confirmed_owners = false;
+    bool state_poisoned = false;
     bool any_owner_override = false;
     TurnStage stage = TurnStage::kIdle;
     bool worker_assigned = false;
@@ -350,6 +441,7 @@ class HostScheduler {
     // per-submission initialization).
     std::vector<BatchStateOwnerDelta> row_owner_deltas;
     std::vector<std::uint64_t> row_owner_delta_checkpoints;
+    std::vector<BatchPhysicalGroupBinding> row_group_bindings;
     std::vector<BatchScratchLease> scratch_leases;
     std::vector<std::uint32_t> scratch_lease_indices;
     std::vector<ReservedRowHandoffs> row_reserved_handoffs;
@@ -379,15 +471,32 @@ class HostScheduler {
     bool has_saved_candidates = false;
   };
 
+  struct PreparedGroupState {
+    std::uint32_t group_id = 0;
+    std::uint64_t first_logical_page = 0;
+    std::size_t read_count = 0;
+    std::size_t write_count = 0;
+    std::optional<std::uint32_t> cow_source_page;
+    bool exclusive_tail_in_place = false;
+    bool direct_ane_contiguous = false;
+    std::uint32_t direct_ane_start_page = 0;
+    std::uint32_t direct_ane_page_count = 0;
+    std::uint32_t direct_ane_padded_tokens = 0;
+    std::optional<std::uint32_t> read_fixed_slot;
+    std::optional<std::uint32_t> write_fixed_slot;
+    bool acquired = false;
+  };
+
   struct AdmissionPrepared {
     std::uint64_t needed_tokens = 0;
     std::optional<std::uint32_t> backing_slot_idx;
     std::uint64_t backing_id = 0;
-    std::size_t read_block_count = 0;
-    std::size_t write_block_count = 0;
-    std::optional<std::uint32_t> cow_source_block;
+    std::array<PreparedGroupState, kMaxPhysicalGroups> groups{};
+    std::size_t group_count = 0;
     std::optional<std::uint32_t> private_logits_slot;
     std::optional<std::uint32_t> base_logits_slot;
+    PrefillHandoffRoute prefill_route = PrefillHandoffRoute::kMetal;
+    bool force_metal_fallback = false;
     bool resources_acquired = false;
   };
 
@@ -465,6 +574,26 @@ class HostScheduler {
   runtime::ExecutionTarget select_prefill_target(
       const ActiveTurn& turn,
       const runtime::PhaseSchedule*& out_schedule) const noexcept;
+  std::uint32_t count_active_gpu_decode_turns_locked() const noexcept;
+  struct RowBindingQuery {
+    std::size_t row_idx = 0;
+    BatchRowPhase phase = BatchRowPhase::kDecodeStep;
+    std::uint64_t start_position = 0;
+    std::uint32_t padded_tokens = 0;
+  };
+  struct SlidingChunkQuery {
+    std::uint64_t start_position = 0;
+    std::uint32_t desired_valid = 0;
+  };
+  std::uint32_t count_active_ane_prefill_turns_locked() const noexcept;
+  void rebuild_group_binding_locked(ActiveTurn& turn, std::size_t g) noexcept;
+  void refresh_turn_group_bindings_locked(ActiveTurn& turn) noexcept;
+  std::span<const BatchPhysicalGroupBinding> bind_row_physical_groups_locked(
+      SubmissionRecord& sub, const ActiveTurn& turn,
+      RowBindingQuery query) noexcept;
+  void retire_passed_sliding_pages_locked(ActiveTurn& turn) noexcept;
+  std::uint32_t fit_sliding_group_chunk_locked(
+      ActiveTurn& turn, SlidingChunkQuery query) noexcept;
 
   const models::ResolvedModel* model_ = nullptr;
   const runtime::PreparedModel* prepared_model_ = nullptr;
@@ -482,6 +611,9 @@ class HostScheduler {
   std::size_t max_blocks_per_seq_ = 1;
   // Zero for logical and fixed-state-only executors.
   std::size_t planned_kv_blocks_ = 0;
+  std::vector<PhysicalGroupConfig> physical_groups_;
+  std::size_t primary_paged_group_idx_ = kMaxPhysicalGroups;
+  std::size_t fixed_group_idx_ = kMaxPhysicalGroups;
 
   mutable std::mutex mutex_;
   std::condition_variable coord_cv_;
@@ -523,8 +655,13 @@ class HostScheduler {
   std::vector<std::uint32_t> scratch_turn_indices_;
   std::vector<std::uint32_t> scratch_lease_indices_;
   std::vector<BatchScratchLease> scratch_leases_;
-  std::vector<std::uint32_t> scratch_read_blocks_;
-  std::vector<std::uint32_t> scratch_write_blocks_;
+  std::vector<std::vector<std::uint32_t>> scratch_group_read_;
+  std::vector<std::vector<std::uint32_t>> scratch_group_write_;
+  std::vector<SequenceCachePool::ResourcePoolAccess::GroupRelease>
+      scratch_group_releases_;
+  std::vector<std::uint32_t> scratch_retire_read_;
+  std::vector<std::uint32_t> scratch_retire_write_;
+  std::vector<std::uint32_t> scratch_replenish_pages_;
 
   std::thread coordinator_thread_;
 

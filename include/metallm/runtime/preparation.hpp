@@ -60,6 +60,8 @@ struct PreparedStateOwnerRange {
   std::uint32_t owner_id = 0;
   std::uint32_t primary_state_id = 0;
   std::vector<std::uint32_t> alias_state_ids;
+  std::uint32_t physical_group_id = 0;
+  CacheStorageAccess storage_access = CacheStorageAccess::kPrivateGpu;
   std::uint32_t buffer = 0;  // Device buffer index in this PreparedModel.
   std::uint64_t offset = 0;  // Aligned byte offset within `buffer`.
   std::uint64_t per_sequence_bytes = 0;
@@ -67,8 +69,70 @@ struct PreparedStateOwnerRange {
   std::uint64_t alignment = 1;
   Encoding encoding = Encoding::kF16;
   std::uint32_t block_tokens = 0;
+  std::uint32_t token_to_row_divisor = 1;
   std::uint64_t block_stride_bytes = 0;
   std::uint32_t block_count = 0;
+  std::uint32_t first_plane_index = 0;
+  std::uint32_t plane_count = 0;
+};
+
+// One realized physical cache plane bound at load to a real Metal buffer and
+// GPU address. For `access == kSharedCpuGpu`, the underlying Metal buffer is
+// allocated with `MTL::ResourceStorageModeShared` so interior views can be
+// bound directly by Core ML without copying.
+struct PreparedCachePlane {
+  std::uint32_t plane_index = 0;
+  std::uint32_t owner_index = 0;
+  std::uint32_t owner_id = 0;
+  std::uint32_t primary_state_id = 0;
+  std::uint32_t physical_group_id = 0;
+  CachePlaneKind kind = CachePlaneKind::kKey;
+  CachePlaneOrder order = CachePlaneOrder::kPageTokenHeadChannel;
+  CacheStorageAccess access = CacheStorageAccess::kPrivateGpu;
+  Encoding encoding = Encoding::kF16;
+  std::uint32_t buffer = 0;       // Live device buffer index in PreparedModel.
+  std::uint64_t base_offset = 0;  // Aligned byte offset within `buffer`.
+  std::uint64_t gpu_address = 0;  // Live MTL::Buffer::gpuAddress() + offset.
+  std::uint64_t total_bytes = 0;
+  std::uint64_t alignment = 1;
+  std::uint32_t logical_page_tokens = kDefaultCachePageTokens;
+  std::uint32_t token_to_row_divisor = 1;
+  std::uint32_t rows_per_page = kDefaultCachePageTokens;
+  std::uint32_t heads = 0;
+  std::uint32_t head_dim = 0;
+  std::uint64_t row_stride_bytes = 0;
+  std::uint64_t page_or_slot_stride_bytes = 0;
+  std::uint32_t page_or_slot_count = 0;
+  std::uint64_t window_tokens = 0;
+  bool cpu_visible = false;
+  bool direct_ane_compatible = false;
+};
+
+// Preallocated shared Metal buffer slice for one cache transfer staging slot
+// (either bound into a planned `ScratchBufferRole::kStaging` scratch arena or
+// into the dedicated budgeted `cache_transfer_bytes` shared buffer).
+struct PreparedCacheStagingSlice {
+  std::uint32_t buffer = 0;  // Live Metal buffer index in PreparedModel.
+  std::uint64_t offset = 0;
+  std::uint64_t size_bytes = 0;
+};
+
+// Preallocated shared Metal buffer slices for one cache transfer command slot's
+// parameter buffer, plane descriptor table, and device page table.
+struct PreparedCacheCommandMetadataSlice {
+  std::uint32_t buffer = 0;  // Live Metal buffer index in PreparedModel.
+  std::uint64_t params_offset = 0;
+  std::uint64_t params_bytes = 0;
+  std::uint64_t plane_descs_offset = 0;
+  std::uint64_t plane_descs_bytes = 0;
+  std::uint64_t page_table_offset = 0;
+  std::uint64_t page_table_bytes = 0;
+};
+
+struct PreparedCacheTransferResources {
+  CacheTransferResourceSpec spec;
+  std::vector<PreparedCacheStagingSlice> staging_slices;
+  std::vector<PreparedCacheCommandMetadataSlice> command_metadata_slices;
 };
 
 // Persistent Metal device buffer range holding independent retained next-token
@@ -123,6 +187,9 @@ class PreparedModel : public std::enable_shared_from_this<PreparedModel> {
   const std::vector<PreparedWeight>& weights() const;
   const std::vector<PreparedScratchArena>& scratch_arenas() const;
   const std::vector<PreparedStateOwnerRange>& state_owner_ranges() const;
+  const std::vector<PreparedCachePlane>& cache_planes() const;
+  const CachePoolGeometry& cache_geometry() const;
+  const PreparedCacheTransferResources& cache_transfer_resources() const;
   const PreparedRetainedLogitsPool& retained_logits_pool() const;
   const std::vector<std::shared_ptr<const PreparedProgramAsset>>&
   bound_programs() const;

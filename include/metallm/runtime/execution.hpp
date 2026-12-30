@@ -93,6 +93,12 @@ std::string_view execution_phase_name(ExecutionPhase phase) noexcept;
 struct MeasuredPlacementEvidence {
   bool prefers_ane_fresh = false;
   bool prefers_ane_resumed = false;
+  // Measured prompt-length envelope [min_overlap_prompt_tokens,
+  // max_overlap_prompt_tokens] where overlapping ANE fresh prefill with active
+  // GPU decode wins under `AnePrefillPolicy::kAuto` (0 means unbounded on that
+  // side).
+  std::uint32_t min_overlap_prompt_tokens = 0;
+  std::uint32_t max_overlap_prompt_tokens = 0;
   std::optional<double> ane_ttft_ms;
   std::optional<double> metal_ttft_ms;
   std::optional<double> ongoing_decode_p95_delta_ms;
@@ -110,6 +116,11 @@ struct MeasuredPlacementEvidence {
 //    last-chunk padding masking, and positive chunk length.
 //  - Prefix import from Metal for resumed turns is gated independently via
 //    `imports_prefix_from_metal`.
+//  - Direct shared output (`direct_shared_backing`) requires compatible shared
+//    FP16 planes (`kv_output_encoding == kF16`, dense strides, aligned base);
+//    staged scatter (`supports_staged_transfer` or `handoff_staging_bytes > 0`)
+//    budgets bounded staging for conversion/scatter when direct runs cannot be
+//    bound.
 //  - Output projection, sampling and decode always stay on Metal.
 //  - `ane_weight_bytes` is charged separately from Metal weights unless
 //    `shares_resident_weights_with_metal` is true.
@@ -120,6 +131,9 @@ struct AnePrefillCapability {
   bool masks_last_chunk_padding = false;
   bool imports_prefix_from_metal = false;
   bool direct_shared_backing = false;
+  bool supports_staged_transfer = false;
+  Encoding kv_output_encoding = Encoding::kF16;
+  std::uint64_t kv_output_alignment = 256;
   std::uint32_t max_chunk_tokens = 0;
   std::uint64_t ane_weight_bytes = 0;
   bool shares_resident_weights_with_metal = false;
@@ -302,12 +316,48 @@ using StateRetentionRequirement =
     std::variant<FullHistoryStateAllocation, WindowBoundedStateAllocation,
                  FixedSizeStateAllocation>;
 
+// Physical storage access mode for a persistent cache pool or plane.
+// Metal-only cache defaults to kPrivateGpu; direct ANE shared output uses
+// kSharedCpuGpu over Metal-owned shared FP16 buffers.
+enum class CacheStorageAccess : std::uint8_t {
+  kPrivateGpu,
+  kSharedCpuGpu,
+};
+
+// Logical role of one physical cache plane inside a PhysicalStateGroup.
+enum class CachePlaneKind : std::uint8_t {
+  kKey,
+  kValue,
+  kCompressedIndexKey,
+  kFixedTensor,
+};
+
+// Axis ordering for one physical cache plane.
+// Baseline KV uses separate token-major K and V planes ordered by:
+//   [physical_page, token_in_page, kv_head, channel] (channels contiguous).
+enum class CachePlaneOrder : std::uint8_t {
+  kPageTokenHeadChannel,
+  kFixedTensor,
+};
+
+// Physical lifetime class of a group sharing page IDs or fixed checkpoint
+// slots. Distinct from StateProgressGroup (owners may advance in lockstep while
+// recycling pages on independent lifetimes, e.g. Gemma 4 global vs sliding).
+enum class CachePhysicalGroupKind : std::uint8_t {
+  kFullHistoryPages,
+  kSlidingWindowPages,
+  kFixedCheckpointSlots,
+};
+
+// Baseline logical tokens per KV page (independent of attention work tile).
+inline constexpr std::uint32_t kDefaultCachePageTokens = 16;
+
 // Physical storage requirement for one models::StateSpec entry.
 // Non-alias states must carry distinct `owner_id` values. An alias requires a
 // matching semantic `models::StateSpec::alias_of_state` declaration, compatible
 // geometry/reset semantics, and identical physical owner, encoding, alignment,
-// fixed_metadata_bytes and retention so independent mutable state can never be
-// silently erased.
+// fixed_metadata_bytes, storage_access and retention so independent mutable
+// state can never be silently erased.
 struct StateRequirement {
   std::uint32_t state_id = 0;  // Matches models::StateSpec::id.
   std::uint32_t owner_id = 0;  // Physical allocation owner identity.
@@ -316,6 +366,10 @@ struct StateRequirement {
   std::uint64_t fixed_metadata_bytes = 0;  // Per-sequence metadata cost.
   StateRetentionRequirement retention;
   std::optional<std::uint32_t> alias_of_state_id;
+  CacheStorageAccess storage_access = CacheStorageAccess::kPrivateGpu;
+  // Optional kernel attention work tile (0 = unspecified), explicitly
+  // independent of logical page length `block_tokens`.
+  std::uint32_t attention_tile_tokens = 0;
   friend bool operator==(const StateRequirement&,
                          const StateRequirement&) = default;
 };

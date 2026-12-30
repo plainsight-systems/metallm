@@ -277,6 +277,10 @@ struct SequenceCachePool::Lease::State {
     SequenceExecutionIdentity identity;
     std::vector<std::uint32_t> cached_tokens;
     std::vector<std::uint32_t> retained_block_ids;
+    std::vector<std::vector<std::uint32_t>> retained_group_page_storage;
+    std::vector<std::vector<PhysicalCheckpointSlot>>
+        retained_group_checkpoint_storage;
+    std::vector<PhysicalGroupPages> retained_group_views;
     std::vector<std::vector<std::uint64_t>> owner_checkpoints;
     std::vector<StateOwnerCheckpoint> owner_views;
     // Published joint restore checkpoints (sorted descending, computed once).
@@ -324,6 +328,13 @@ struct SequenceCachePool::Lease::State {
     bool in_free = false;
     std::uint32_t free_prev = kInvalidResource;
     std::uint32_t free_next = kInvalidResource;
+  };
+
+  struct GroupPool {
+    SequenceCachePool::ResourcePoolAccess::GroupPoolGeometry geom{};
+    std::vector<BlockEntry> entries;
+    std::uint32_t free_head = kInvalidResource;
+    std::size_t free_count = 0;
   };
 
   struct LogitsSlotEntry {
@@ -444,6 +455,32 @@ struct SequenceCachePool::Lease::State {
     if (max_blocks_per_entry > 0) {
       s.retained_block_ids.reserve(max_blocks_per_entry);
     }
+    const std::size_t group_cap = std::max<std::size_t>(4U, group_pools.size());
+    if (s.retained_group_page_storage.size() < group_cap) {
+      s.retained_group_page_storage.resize(group_cap);
+    }
+    if (s.retained_group_checkpoint_storage.size() < group_cap) {
+      s.retained_group_checkpoint_storage.resize(group_cap);
+    }
+    const std::size_t page_cap =
+        std::max<std::size_t>({max_blocks_per_entry, reserved_checkpoints_cap,
+                               static_cast<std::size_t>(8U)});
+    const std::size_t ckpt_slot_cap =
+        std::max<std::size_t>(reserved_checkpoints_cap, 8U);
+    for (std::size_t g = 0; g < s.retained_group_page_storage.size(); ++g) {
+      std::size_t cap_g = page_cap;
+      if (g < group_pools.size() &&
+          group_pools[g].geom.kind !=
+              runtime::CachePhysicalGroupKind::kFixedCheckpointSlots) {
+        const std::uint32_t pt =
+            std::max<std::uint32_t>(1U, group_pools[g].geom.page_tokens);
+        const std::size_t by_tokens = (reserved_tokens_cap + pt - 1U) / pt + 2U;
+        cap_g = std::max(cap_g, by_tokens);
+      }
+      s.retained_group_page_storage[g].reserve(cap_g);
+      s.retained_group_checkpoint_storage[g].reserve(ckpt_slot_cap);
+    }
+    s.retained_group_views.reserve(group_cap);
     s.joint_checkpoints.reserve(summary_cp_cap);
     s.cp_node_indices.reserve(summary_cp_cap);
     if (reserved_owners_cap > 0) {
@@ -570,6 +607,52 @@ struct SequenceCachePool::Lease::State {
     }
   }
 
+  GroupPool* find_group_pool_locked(std::uint32_t group_id) noexcept {
+    for (GroupPool& gp : group_pools) {
+      if (gp.geom.group_id == group_id) {
+        return &gp;
+      }
+    }
+    return nullptr;
+  }
+
+  const GroupPool* find_group_pool_locked(
+      std::uint32_t group_id) const noexcept {
+    for (const GroupPool& gp : group_pools) {
+      if (gp.geom.group_id == group_id) {
+        return &gp;
+      }
+    }
+    return nullptr;
+  }
+
+  void retain_group_entry_snapshot_locked(GroupPool& gp,
+                                          std::uint32_t idx) noexcept {
+    if (idx >= gp.entries.size()) {
+      return;
+    }
+    BlockEntry& be = gp.entries[idx];
+    if (be.in_free) {
+      resource_unlink_free(gp.entries, {gp.free_head, gp.free_count}, idx);
+    }
+    ++be.snapshot_refs;
+  }
+
+  void release_group_entry_snapshot_locked(GroupPool& gp,
+                                           std::uint32_t idx) noexcept {
+    if (idx >= gp.entries.size()) {
+      return;
+    }
+    BlockEntry& be = gp.entries[idx];
+    if (be.snapshot_refs > 0) {
+      --be.snapshot_refs;
+      if (be.snapshot_refs == 0 && be.active_read_refs == 0 &&
+          !be.active_writer) {
+        resource_push_free(gp.entries, {gp.free_head, gp.free_count}, idx);
+      }
+    }
+  }
+
   void retain_snapshot_resources_locked(const Slot& s) noexcept {
     if (const auto slice =
             decode_managed_slice({.backing_id = s.handle.backing_id,
@@ -584,14 +667,47 @@ struct SequenceCachePool::Lease::State {
         ++bs.snapshot_refs;
       }
     }
-    for (const std::uint32_t b : s.retained_block_ids) {
-      if (b < block_entries.size()) {
-        BlockEntry& be = block_entries[b];
-        if (be.in_free) {
-          resource_unlink_free(block_entries,
-                               {block_free_head, block_free_count}, b);
+    if (!s.retained_group_views.empty()) {
+      for (const PhysicalGroupPages& gp_view : s.retained_group_views) {
+        GroupPool* gp = find_group_pool_locked(gp_view.physical_group_id);
+        if (gp == nullptr) {
+          continue;
         }
-        ++be.snapshot_refs;
+        if (gp->geom.kind ==
+            runtime::CachePhysicalGroupKind::kFixedCheckpointSlots) {
+          std::array<std::uint32_t, 64> seen{};
+          std::size_t seen_n = 0;
+          auto retain_unique = [&](std::uint32_t id) noexcept {
+            for (std::size_t k = 0; k < seen_n; ++k) {
+              if (seen[k] == id) {
+                return;
+              }
+            }
+            if (seen_n < seen.size()) {
+              seen[seen_n++] = id;
+            }
+            retain_group_entry_snapshot_locked(*gp, id);
+          };
+          for (const std::uint32_t id : gp_view.page_ids) {
+            retain_unique(id);
+          }
+          for (const PhysicalCheckpointSlot cs : gp_view.checkpoint_slots) {
+            retain_unique(cs.slot_id);
+          }
+          if (const auto fixed_slot = gp_view.fixed_checkpoint_slot;
+              fixed_slot.has_value()) {
+            retain_unique(*fixed_slot);
+          }
+        } else {
+          for (const std::uint32_t id : gp_view.page_ids) {
+            retain_group_entry_snapshot_locked(*gp, id);
+          }
+        }
+      }
+    } else if (primary_paged_group_idx < group_pools.size()) {
+      GroupPool& gp = group_pools[primary_paged_group_idx];
+      for (const std::uint32_t b : s.retained_block_ids) {
+        retain_group_entry_snapshot_locked(gp, b);
       }
     }
     if (s.handle.has_next_token_logits &&
@@ -623,17 +739,47 @@ struct SequenceCachePool::Lease::State {
         }
       }
     }
-    for (const std::uint32_t b : s.retained_block_ids) {
-      if (b < block_entries.size()) {
-        BlockEntry& be = block_entries[b];
-        if (be.snapshot_refs > 0) {
-          --be.snapshot_refs;
-          if (be.snapshot_refs == 0 && be.active_read_refs == 0 &&
-              !be.active_writer) {
-            resource_push_free(block_entries,
-                               {block_free_head, block_free_count}, b);
+    if (!s.retained_group_views.empty()) {
+      for (const PhysicalGroupPages& gp_view : s.retained_group_views) {
+        GroupPool* gp = find_group_pool_locked(gp_view.physical_group_id);
+        if (gp == nullptr) {
+          continue;
+        }
+        if (gp->geom.kind ==
+            runtime::CachePhysicalGroupKind::kFixedCheckpointSlots) {
+          std::array<std::uint32_t, 64> seen{};
+          std::size_t seen_n = 0;
+          auto release_unique = [&](std::uint32_t id) noexcept {
+            for (std::size_t k = 0; k < seen_n; ++k) {
+              if (seen[k] == id) {
+                return;
+              }
+            }
+            if (seen_n < seen.size()) {
+              seen[seen_n++] = id;
+            }
+            release_group_entry_snapshot_locked(*gp, id);
+          };
+          for (const std::uint32_t id : gp_view.page_ids) {
+            release_unique(id);
+          }
+          for (const PhysicalCheckpointSlot cs : gp_view.checkpoint_slots) {
+            release_unique(cs.slot_id);
+          }
+          if (const auto fixed_slot = gp_view.fixed_checkpoint_slot;
+              fixed_slot.has_value()) {
+            release_unique(*fixed_slot);
+          }
+        } else {
+          for (const std::uint32_t id : gp_view.page_ids) {
+            release_group_entry_snapshot_locked(*gp, id);
           }
         }
+      }
+    } else if (primary_paged_group_idx < group_pools.size()) {
+      GroupPool& gp = group_pools[primary_paged_group_idx];
+      for (const std::uint32_t b : s.retained_block_ids) {
+        release_group_entry_snapshot_locked(gp, b);
       }
     }
     if (s.handle.has_next_token_logits &&
@@ -672,15 +818,58 @@ struct SequenceCachePool::Lease::State {
                          static_cast<std::uint32_t>(i - 1U));
     }
 
-    block_entries.assign(geom.total_kv_blocks, BlockEntry{});
-    block_free_head = kInvalidResource;
-    block_free_count = 0;
-    for (std::size_t i = geom.total_kv_blocks; i > 0; --i) {
-      resource_push_free(block_entries, {block_free_head, block_free_count},
-                         static_cast<std::uint32_t>(i - 1U));
+    group_pools.clear();
+    primary_paged_group_idx = kInvalidResource;
+    fixed_group_idx = kInvalidResource;
+    if (!geom.groups.empty()) {
+      group_pools.resize(geom.groups.size());
+      for (std::size_t g = 0; g < geom.groups.size(); ++g) {
+        GroupPool& gp = group_pools[g];
+        gp.geom = geom.groups[g];
+        gp.entries.assign(gp.geom.capacity, BlockEntry{});
+        gp.free_head = kInvalidResource;
+        gp.free_count = 0;
+        for (std::size_t i = gp.geom.capacity; i > 0; --i) {
+          resource_push_free(gp.entries, {gp.free_head, gp.free_count},
+                             static_cast<std::uint32_t>(i - 1U));
+        }
+        if (gp.geom.kind ==
+                runtime::CachePhysicalGroupKind::kFullHistoryPages ||
+            gp.geom.kind ==
+                runtime::CachePhysicalGroupKind::kSlidingWindowPages) {
+          if (primary_paged_group_idx == kInvalidResource) {
+            primary_paged_group_idx = static_cast<std::uint32_t>(g);
+          }
+        } else if (gp.geom.kind ==
+                   runtime::CachePhysicalGroupKind::kFixedCheckpointSlots) {
+          if (fixed_group_idx == kInvalidResource) {
+            fixed_group_idx = static_cast<std::uint32_t>(g);
+          }
+        }
+      }
+    } else if (geom.total_kv_blocks > 0) {
+      group_pools.resize(1);
+      GroupPool& gp = group_pools[0];
+      gp.geom.group_id = 0;
+      gp.geom.kind = runtime::CachePhysicalGroupKind::kFullHistoryPages;
+      gp.geom.page_tokens = kv_block_tokens;
+      gp.geom.capacity = geom.total_kv_blocks;
+      gp.entries.assign(geom.total_kv_blocks, BlockEntry{});
+      gp.free_head = kInvalidResource;
+      gp.free_count = 0;
+      for (std::size_t i = geom.total_kv_blocks; i > 0; --i) {
+        resource_push_free(gp.entries, {gp.free_head, gp.free_count},
+                           static_cast<std::uint32_t>(i - 1U));
+      }
+      primary_paged_group_idx = 0;
     }
 
     strict_physical_logits_bounds = geom.strict_physical_logits_bounds;
+    for (Slot& s : slots) {
+      if (!s.live && s.pin_count == 0) {
+        reserve_slot_storage(s);
+      }
+    }
     for (const Slot& s : slots) {
       if (s.live && !s.handle.evicted) {
         retain_snapshot_resources_locked(s);
@@ -1308,8 +1497,60 @@ struct SequenceCachePool::Lease::State {
     };
 
     if (state_layout.sparse_checkpoint_owner_count > 0) {
+      // If a fixed-checkpoint physical pool is configured, verify that this
+      // snapshot retains live GPU checkpoint backing and restrict summarized
+      // checkpoints to positions paired with a valid physical slot.
+      const PhysicalGroupPages* fixed_view = nullptr;
+      std::size_t fixed_pool_cap = 0;
+      if (fixed_group_idx < group_pools.size()) {
+        const GroupPool& fgp = group_pools[fixed_group_idx];
+        fixed_pool_cap = fgp.entries.size();
+        for (const PhysicalGroupPages& v : s.retained_group_views) {
+          if (v.physical_group_id == fgp.geom.group_id) {
+            fixed_view = &v;
+            break;
+          }
+        }
+        bool has_live_backing = false;
+        if (fixed_view != nullptr) {
+          for (const PhysicalCheckpointSlot cs : fixed_view->checkpoint_slots) {
+            if (cs.slot_id < fixed_pool_cap) {
+              has_live_backing = true;
+              break;
+            }
+          }
+          if (!has_live_backing &&
+              fixed_view->fixed_checkpoint_slot.has_value() &&
+              *fixed_view->fixed_checkpoint_slot < fixed_pool_cap &&
+              fixed_view->checkpoint_position > 0) {
+            has_live_backing = true;
+          }
+        } else if (s.handle.backing_id != 0) {
+          has_live_backing = true;
+        }
+        if (!has_live_backing) {
+          return;
+        }
+      }
+      auto position_has_fixed_slot = [&](std::uint64_t pos) noexcept -> bool {
+        if (fixed_view == nullptr) {
+          return true;
+        }
+        if (!fixed_view->checkpoint_slots.empty()) {
+          for (const PhysicalCheckpointSlot cs : fixed_view->checkpoint_slots) {
+            if (cs.position == pos && cs.slot_id < fixed_pool_cap) {
+              return true;
+            }
+          }
+          return false;
+        }
+        return fixed_view->fixed_checkpoint_slot.has_value() &&
+               *fixed_view->fixed_checkpoint_slot < fixed_pool_cap &&
+               fixed_view->checkpoint_position == pos;
+      };
       // Intersect explicit saved checkpoints across all FixedTensorState owners
-      // and filter by common_wm + sliding-window rules.
+      // and filter by common_wm, exact fixed-slot backing, and sliding-window
+      // rules.
       std::size_t first_sparse = n_owners;
       for (std::size_t i = 0; i < n_owners; ++i) {
         if (state_layout.owners[i].restore_rule ==
@@ -1322,7 +1563,7 @@ struct SequenceCachePool::Lease::State {
       const auto& first_cps =
           publish_owner_ptrs[first_sparse]->checkpoint_positions;
       for (const std::uint64_t cp : first_cps) {
-        if (cp == 0 || cp > common_wm) {
+        if (cp == 0 || cp > common_wm || !position_has_fixed_slot(cp)) {
           continue;
         }
         bool ok = true;
@@ -1605,18 +1846,47 @@ struct SequenceCachePool::Lease::State {
     if (sharing_scope.size() > kSharingScopeCap ||
         update.cached_tokens.size() > reserved_tokens_cap ||
         update.state_owners.size() > reserved_owners_cap ||
-        update.retained_block_ids.size() > max_blocks_per_entry) {
+        update.retained_block_ids.size() > max_blocks_per_entry ||
+        update.retained_group_pages.size() >
+            std::max<std::size_t>(4U, group_pools.size())) {
       return {kInvalidSlot, PopulateStatus::kUpdateTooLarge};
     }
     const bool backed_logits =
         update.has_next_token_logits && update.retained_logits_slot.has_value();
     if (shared) {
-      // External shared publication cannot alias a block or retained-logits
-      // slot currently owned as an exclusive writable destination by an active
-      // turn.
-      for (const std::uint32_t b : update.retained_block_ids) {
-        if (b < block_entries.size() && block_entries[b].active_writer) {
-          return {kInvalidSlot, PopulateStatus::kResourceBusy};
+      // External shared publication cannot alias a page, fixed checkpoint slot,
+      // or retained-logits slot currently owned as an exclusive writable
+      // destination by an active turn.
+      if (!update.retained_group_pages.empty()) {
+        for (const PhysicalGroupPages& gp_upd : update.retained_group_pages) {
+          const GroupPool* gp =
+              find_group_pool_locked(gp_upd.physical_group_id);
+          if (gp == nullptr) {
+            continue;
+          }
+          for (const std::uint32_t id : gp_upd.page_ids) {
+            if (id < gp->entries.size() && gp->entries[id].active_writer) {
+              return {kInvalidSlot, PopulateStatus::kResourceBusy};
+            }
+          }
+          for (const PhysicalCheckpointSlot cs : gp_upd.checkpoint_slots) {
+            if (cs.slot_id < gp->entries.size() &&
+                gp->entries[cs.slot_id].active_writer) {
+              return {kInvalidSlot, PopulateStatus::kResourceBusy};
+            }
+          }
+          if (const auto fslot = gp_upd.fixed_checkpoint_slot;
+              fslot.has_value() && *fslot < gp->entries.size() &&
+              gp->entries[*fslot].active_writer) {
+            return {kInvalidSlot, PopulateStatus::kResourceBusy};
+          }
+        }
+      } else if (primary_paged_group_idx < group_pools.size()) {
+        const GroupPool& gp = group_pools[primary_paged_group_idx];
+        for (const std::uint32_t b : update.retained_block_ids) {
+          if (b < gp.entries.size() && gp.entries[b].active_writer) {
+            return {kInvalidSlot, PopulateStatus::kResourceBusy};
+          }
         }
       }
       if (backed_logits &&
@@ -1642,10 +1912,23 @@ struct SequenceCachePool::Lease::State {
     if (sharing_scope.size() > slot.sharing_scope.capacity() ||
         update.cached_tokens.size() > slot.cached_tokens.capacity() ||
         update.retained_block_ids.size() > slot.retained_block_ids.capacity() ||
+        update.retained_group_pages.size() >
+            slot.retained_group_page_storage.size() ||
+        update.retained_group_pages.size() >
+            slot.retained_group_views.capacity() ||
         update.state_owners.size() > slot.owner_views.capacity() ||
         update.state_owners.size() > slot.owner_checkpoints.size()) {
       push_free_locked(slot_idx);
       return {kInvalidSlot, PopulateStatus::kUpdateTooLarge};
+    }
+    for (std::size_t g = 0; g < update.retained_group_pages.size(); ++g) {
+      if (update.retained_group_pages[g].page_ids.size() >
+              slot.retained_group_page_storage[g].capacity() ||
+          update.retained_group_pages[g].checkpoint_slots.size() >
+              slot.retained_group_checkpoint_storage[g].capacity()) {
+        push_free_locked(slot_idx);
+        return {kInvalidSlot, PopulateStatus::kUpdateTooLarge};
+      }
     }
     for (std::size_t i = 0; i < update.state_owners.size(); ++i) {
       if (update.state_owners[i].checkpoint_positions.size() >
@@ -1665,6 +1948,33 @@ struct SequenceCachePool::Lease::State {
                               update.cached_tokens.end());
     slot.retained_block_ids.assign(update.retained_block_ids.begin(),
                                    update.retained_block_ids.end());
+    slot.retained_group_views.clear();
+    for (std::size_t g = 0; g < update.retained_group_pages.size(); ++g) {
+      const auto& src = update.retained_group_pages[g];
+      auto& dst_ids = slot.retained_group_page_storage[g];
+      auto& dst_cps = slot.retained_group_checkpoint_storage[g];
+      dst_ids.assign(src.page_ids.begin(), src.page_ids.end());
+      dst_cps.assign(src.checkpoint_slots.begin(), src.checkpoint_slots.end());
+      slot.retained_group_views.push_back(
+          PhysicalGroupPages{.physical_group_id = src.physical_group_id,
+                             .base_logical_page = src.base_logical_page,
+                             .page_ids = dst_ids,
+                             .fixed_checkpoint_slot = src.fixed_checkpoint_slot,
+                             .checkpoint_position = src.checkpoint_position,
+                             .checkpoint_slots = dst_cps});
+    }
+    if (slot.retained_block_ids.empty() && !slot.retained_group_views.empty() &&
+        primary_paged_group_idx < group_pools.size()) {
+      const std::uint32_t prim_gid =
+          group_pools[primary_paged_group_idx].geom.group_id;
+      for (const PhysicalGroupPages& v : slot.retained_group_views) {
+        if (v.physical_group_id == prim_gid &&
+            v.page_ids.size() <= slot.retained_block_ids.capacity()) {
+          slot.retained_block_ids.assign(v.page_ids.begin(), v.page_ids.end());
+          break;
+        }
+      }
+    }
     slot.owner_views.clear();
     for (std::size_t i = 0; i < update.state_owners.size(); ++i) {
       const auto& src = update.state_owners[i];
@@ -1695,6 +2005,7 @@ struct SequenceCachePool::Lease::State {
     h.storage_generation = update.storage_generation;
     h.backing_id = update.backing_id;
     h.retained_block_ids = slot.retained_block_ids;
+    h.retained_group_pages = slot.retained_group_views;
 
     slot.handle_id = new_id;
     slot.pin_count = 0;
@@ -1944,7 +2255,6 @@ struct SequenceCachePool::Lease::State {
 #endif
   std::size_t backing_free_count = 0;
   std::uint64_t next_backing_gen = 1;
-  std::size_t block_free_count = 0;
   std::size_t logits_free_count = 0;
 
   std::vector<std::pair<std::uint32_t, std::uint32_t>> state_id_to_owner_idx;
@@ -1956,10 +2266,11 @@ struct SequenceCachePool::Lease::State {
   std::vector<std::uint32_t> active_partitions;
   std::vector<RadixNode> radix_nodes;
   std::vector<CheckpointNode> cp_nodes;
-  // Unified O(1) physical backing-slice, KV block, and retained-logits ledgers
-  // (configured once at engine initialization; zero steady-state allocations).
+  // Unified O(1) physical backing-slice, multi-group page/checkpoint slot, and
+  // retained-logits ledgers (configured once at engine initialization; zero
+  // steady-state allocations).
   std::vector<BackingSliceEntry> backing_slices;
-  std::vector<BlockEntry> block_entries;
+  std::vector<GroupPool> group_pools;
   std::vector<LogitsSlotEntry> logits_entries;
 
   mutable std::mutex mutex;
@@ -1972,7 +2283,8 @@ struct SequenceCachePool::Lease::State {
   std::uint32_t node_free_head = kInvalidNode;
   std::uint32_t cp_free_head = kInvalidCp;
   std::uint32_t backing_free_head = kInvalidResource;
-  std::uint32_t block_free_head = kInvalidResource;
+  std::uint32_t primary_paged_group_idx = kInvalidResource;
+  std::uint32_t fixed_group_idx = kInvalidResource;
   std::uint32_t logits_free_head = kInvalidResource;
   bool strict_physical_logits_bounds = false;
 };
@@ -2409,103 +2721,322 @@ SequenceCachePool::ResourcePoolAccess::acquire_backing_slice(
   return AcquiredBacking{.slice_index = idx, .backing_id = bs.backing_id};
 }
 
-std::optional<SequenceCachePool::ResourcePoolAccess::BlockAcquireResult>
-SequenceCachePool::ResourcePoolAccess::acquire_turn_blocks(
-    SequenceCachePool& pool, const BlockAcquireRequest& req) noexcept {
+std::optional<SequenceCachePool::ResourcePoolAccess::GroupAcquireResult>
+SequenceCachePool::ResourcePoolAccess::acquire_group_pages(
+    SequenceCachePool& pool, const GroupAcquireRequest& req) noexcept {
   auto& st = *pool.state_;
   const std::scoped_lock lock(st.mutex);
-  if (req.total_needed_blocks == 0) {
-    return BlockAcquireResult{};
+  Lease::State::GroupPool* gp = st.find_group_pool_locked(req.group_id);
+  if (gp == nullptr || req.total_needed_pages == 0) {
+    return GroupAcquireResult{};
   }
-  const std::size_t share_n =
-      std::min({req.full_prefix_blocks, req.base_blocks.size(),
-                req.out_read_blocks.size()});
+
+  // Locate the base pages corresponding to `req.first_logical_page`.
+  std::span<const std::uint32_t> aligned_base{};
+  if (!req.base_pages.empty() &&
+      req.first_logical_page >= req.base_first_logical_page) {
+    const std::size_t shift = static_cast<std::size_t>(
+        req.first_logical_page - req.base_first_logical_page);
+    if (shift < req.base_pages.size()) {
+      aligned_base = req.base_pages.subspan(shift);
+    }
+  }
+
+  const std::size_t share_n = std::min(
+      {req.full_prefix_pages, aligned_base.size(), req.out_read_pages.size()});
   const bool has_partial_tail =
-      (req.tail_rows > 0 && req.full_prefix_blocks < req.base_blocks.size());
-  const std::size_t write_needed = req.total_needed_blocks > share_n
-                                       ? (req.total_needed_blocks - share_n)
+      (req.tail_rows > 0 && req.full_prefix_pages < aligned_base.size());
+  const std::size_t write_needed = req.total_needed_pages > share_n
+                                       ? (req.total_needed_pages - share_n)
                                        : 0U;
-  if (write_needed > req.out_write_blocks.size() ||
+  if (write_needed > req.out_write_pages.size() ||
       (has_partial_tail && write_needed == 0)) {
     return std::nullopt;
   }
-  while (st.block_free_count < write_needed) {
+
+  // Check whether the partial tail page qualifies for exclusive in-place
+  // growth: private (not shared), sole pin on base handle, sole snapshot ref,
+  // zero active readers, and no active writer.
+  bool exclusive_tail = false;
+  std::uint32_t tail_page_id = 0;
+  if (has_partial_tail) {
+    tail_page_id = aligned_base[req.full_prefix_pages];
+    if (req.allow_exclusive_tail_in_place && req.base_handle_id != 0 &&
+        tail_page_id < gp->entries.size()) {
+      const auto* base_slot = st.find_live_slot_locked(req.base_handle_id);
+      const auto& be = gp->entries[tail_page_id];
+      if (base_slot != nullptr && !base_slot->handle.immutable_shared &&
+          base_slot->pin_count == 1U && be.snapshot_refs == 1U &&
+          be.active_read_refs == 0U && !be.active_writer) {
+        exclusive_tail = true;
+      }
+    }
+  }
+
+  const std::size_t fresh_write_needed =
+      exclusive_tail ? (write_needed > 0 ? write_needed - 1U : 0U)
+                     : write_needed;
+
+  while (gp->free_count < fresh_write_needed) {
     if (st.lru_head == kInvalidSlot) {
       return std::nullopt;
     }
     st.evict_live_unpinned_slot_locked(st.lru_head);
   }
 
-  BlockAcquireResult res{};
+  GroupAcquireResult res{};
   for (std::size_t i = 0; i < share_n; ++i) {
-    const std::uint32_t b = req.base_blocks[i];
-    if (b < st.block_entries.size()) {
-      auto& be = st.block_entries[b];
+    const std::uint32_t b = aligned_base[i];
+    if (b < gp->entries.size()) {
+      auto& be = gp->entries[b];
       if (be.in_free) {
-        Lease::State::resource_unlink_free(
-            st.block_entries, {st.block_free_head, st.block_free_count}, b);
+        Lease::State::resource_unlink_free(gp->entries,
+                                           {gp->free_head, gp->free_count}, b);
       }
       ++be.active_read_refs;
     }
-    req.out_read_blocks[res.read_count++] = b;
+    req.out_read_pages[res.read_count++] = b;
   }
-  if (has_partial_tail) {
-    const std::uint32_t src_b = req.base_blocks[req.full_prefix_blocks];
-    if (src_b < st.block_entries.size()) {
-      auto& be = st.block_entries[src_b];
+
+  if (has_partial_tail && !exclusive_tail) {
+    if (tail_page_id < gp->entries.size()) {
+      auto& be = gp->entries[tail_page_id];
       if (be.in_free) {
         Lease::State::resource_unlink_free(
-            st.block_entries, {st.block_free_head, st.block_free_count}, src_b);
+            gp->entries, {gp->free_head, gp->free_count}, tail_page_id);
       }
       ++be.active_read_refs;
     }
-    res.cow_source_block = src_b;
+    res.cow_source_page = tail_page_id;
   }
-  // Re-verify free block count after retaining any out-of-band external base
-  // IDs; if retaining them consumed free blocks, roll back atomically!
-  if (st.block_free_count < write_needed) {
-    while (st.block_free_count < write_needed && st.lru_head != kInvalidSlot) {
+
+  // Re-verify free page count after retaining any out-of-band external base
+  // IDs; if retaining them consumed free pages, roll back atomically.
+  if (gp->free_count < fresh_write_needed) {
+    while (gp->free_count < fresh_write_needed && st.lru_head != kInvalidSlot) {
       st.evict_live_unpinned_slot_locked(st.lru_head);
     }
   }
-  if (st.block_free_count < write_needed) {
+  if (gp->free_count < fresh_write_needed) {
     for (std::size_t i = 0; i < res.read_count; ++i) {
-      const std::uint32_t b = req.out_read_blocks[i];
-      if (b < st.block_entries.size() &&
-          st.block_entries[b].active_read_refs > 0) {
-        auto& be = st.block_entries[b];
+      const std::uint32_t b = req.out_read_pages[i];
+      if (b < gp->entries.size() && gp->entries[b].active_read_refs > 0) {
+        auto& be = gp->entries[b];
         --be.active_read_refs;
         if (be.active_read_refs == 0 && be.snapshot_refs == 0 &&
             !be.active_writer) {
-          Lease::State::resource_push_free(
-              st.block_entries, {st.block_free_head, st.block_free_count}, b);
+          Lease::State::resource_push_free(gp->entries,
+                                           {gp->free_head, gp->free_count}, b);
         }
       }
     }
-    if (res.cow_source_block.has_value() &&
-        *res.cow_source_block < st.block_entries.size()) {
-      auto& be = st.block_entries[*res.cow_source_block];
+    if (res.cow_source_page.has_value() &&
+        *res.cow_source_page < gp->entries.size()) {
+      auto& be = gp->entries[*res.cow_source_page];
       if (be.active_read_refs > 0) {
         --be.active_read_refs;
         if (be.active_read_refs == 0 && be.snapshot_refs == 0 &&
             !be.active_writer) {
-          Lease::State::resource_push_free(
-              st.block_entries, {st.block_free_head, st.block_free_count},
-              *res.cow_source_block);
+          Lease::State::resource_push_free(gp->entries,
+                                           {gp->free_head, gp->free_count},
+                                           *res.cow_source_page);
         }
       }
     }
     return std::nullopt;
   }
 
-  for (std::size_t k = 0; k < write_needed; ++k) {
-    const std::uint32_t wb = st.block_free_head;
-    Lease::State::resource_unlink_free(
-        st.block_entries, {st.block_free_head, st.block_free_count}, wb);
-    st.block_entries[wb].active_writer = true;
-    req.out_write_blocks[res.write_count++] = wb;
+  if (exclusive_tail) {
+    auto& be = gp->entries[tail_page_id];
+    if (be.in_free) {
+      Lease::State::resource_unlink_free(
+          gp->entries, {gp->free_head, gp->free_count}, tail_page_id);
+    }
+    be.active_writer = true;
+    req.out_write_pages[res.write_count++] = tail_page_id;
+    res.exclusive_tail_in_place = true;
+  }
+
+  std::size_t remaining_fresh = fresh_write_needed;
+  // Optional contiguous run reservation for direct ANE output (without live
+  // defragmentation): only uses already-free pages. Supports padded ANE output
+  // runs larger than `fresh_write_needed` when `out_write_pages` has capacity.
+  if (!exclusive_tail && req.prefer_contiguous_write_run &&
+      req.contiguous_run_pages > 0 && remaining_fresh > 0 &&
+      req.contiguous_run_pages <= req.out_write_pages.size()) {
+    const std::size_t run_len = req.contiguous_run_pages;
+    if (gp->free_count >= std::max(run_len, remaining_fresh)) {
+      std::size_t cur_run = 0;
+      std::optional<std::uint32_t> run_start;
+      for (std::size_t p = 0; p < gp->entries.size(); ++p) {
+        if (gp->entries[p].in_free) {
+          ++cur_run;
+          if (cur_run >= run_len) {
+            run_start = static_cast<std::uint32_t>(p + 1U - run_len);
+            break;
+          }
+        } else {
+          cur_run = 0;
+        }
+      }
+      if (run_start.has_value()) {
+        for (std::size_t k = 0; k < run_len; ++k) {
+          const std::uint32_t wb = *run_start + static_cast<std::uint32_t>(k);
+          Lease::State::resource_unlink_free(
+              gp->entries, {gp->free_head, gp->free_count}, wb);
+          gp->entries[wb].active_writer = true;
+          req.out_write_pages[res.write_count++] = wb;
+        }
+        remaining_fresh =
+            (remaining_fresh > run_len) ? (remaining_fresh - run_len) : 0U;
+        res.contiguous_write_run = true;
+        res.contiguous_run_start_page = *run_start;
+      }
+    }
+  }
+
+  for (std::size_t k = 0; k < remaining_fresh; ++k) {
+    const std::uint32_t wb = gp->free_head;
+    Lease::State::resource_unlink_free(gp->entries,
+                                       {gp->free_head, gp->free_count}, wb);
+    gp->entries[wb].active_writer = true;
+    req.out_write_pages[res.write_count++] = wb;
   }
   return res;
+}
+
+std::size_t SequenceCachePool::ResourcePoolAccess::acquire_up_to_write_pages(
+    SequenceCachePool& pool,
+    std::uint32_t group_id,  // NOLINT(bugprone-easily-swappable-parameters)
+    std::size_t max_count, std::span<std::uint32_t> out_pages) noexcept {
+  const std::size_t target = std::min(max_count, out_pages.size());
+  if (target == 0) {
+    return 0;
+  }
+  auto& st = *pool.state_;
+  const std::scoped_lock lock(st.mutex);
+  Lease::State::GroupPool* gp = st.find_group_pool_locked(group_id);
+  if (gp == nullptr) {
+    return 0;
+  }
+  while (gp->free_count < target && st.lru_head != kInvalidSlot) {
+    st.evict_live_unpinned_slot_locked(st.lru_head);
+  }
+  const std::size_t take = std::min(target, gp->free_count);
+  for (std::size_t k = 0; k < take; ++k) {
+    const std::uint32_t wb = gp->free_head;
+    Lease::State::resource_unlink_free(gp->entries,
+                                       {gp->free_head, gp->free_count}, wb);
+    gp->entries[wb].active_writer = true;
+    out_pages[k] = wb;
+  }
+  return take;
+}
+
+void SequenceCachePool::ResourcePoolAccess::retire_turn_pages(
+    SequenceCachePool& pool, std::uint32_t group_id,
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+    std::span<const std::uint32_t> retired_read_pages,
+    std::span<const std::uint32_t> retired_write_pages) noexcept {
+  auto& st = *pool.state_;
+  const std::scoped_lock lock(st.mutex);
+  Lease::State::GroupPool* gp = st.find_group_pool_locked(group_id);
+  if (gp == nullptr) {
+    return;
+  }
+  for (const std::uint32_t b : retired_read_pages) {
+    if (b < gp->entries.size() && gp->entries[b].active_read_refs > 0) {
+      auto& be = gp->entries[b];
+      --be.active_read_refs;
+      if (be.active_read_refs == 0 && be.snapshot_refs == 0 &&
+          !be.active_writer) {
+        Lease::State::resource_push_free(gp->entries,
+                                         {gp->free_head, gp->free_count}, b);
+      }
+    }
+  }
+  for (const std::uint32_t wb : retired_write_pages) {
+    if (wb < gp->entries.size()) {
+      auto& be = gp->entries[wb];
+      be.active_writer = false;
+      if (be.snapshot_refs == 0 && be.active_read_refs == 0) {
+        Lease::State::resource_push_free(gp->entries,
+                                         {gp->free_head, gp->free_count}, wb);
+      }
+    }
+  }
+}
+
+std::optional<SequenceCachePool::ResourcePoolAccess::FixedSlotAcquireResult>
+SequenceCachePool::ResourcePoolAccess::acquire_fixed_slot(
+    SequenceCachePool& pool, const FixedSlotAcquireRequest& req) noexcept {
+  auto& st = *pool.state_;
+  const std::scoped_lock lock(st.mutex);
+  Lease::State::GroupPool* gp = st.find_group_pool_locked(req.group_id);
+  if (gp == nullptr || gp->entries.empty()) {
+    return std::nullopt;
+  }
+
+  std::optional<std::uint32_t> retained_read;
+  if (req.base_checkpoint_slot.has_value()) {
+    if (*req.base_checkpoint_slot >= gp->entries.size()) {
+      return std::nullopt;
+    }
+    auto& be = gp->entries[*req.base_checkpoint_slot];
+    if (be.in_free) {
+      Lease::State::resource_unlink_free(gp->entries,
+                                         {gp->free_head, gp->free_count},
+                                         *req.base_checkpoint_slot);
+    }
+    ++be.active_read_refs;
+    retained_read = req.base_checkpoint_slot;
+  }
+
+  while (gp->free_count == 0) {
+    if (st.lru_head == kInvalidSlot) {
+      if (retained_read.has_value()) {
+        auto& be = gp->entries[*retained_read];
+        if (be.active_read_refs > 0) {
+          --be.active_read_refs;
+          if (be.active_read_refs == 0 && be.snapshot_refs == 0 &&
+              !be.active_writer) {
+            Lease::State::resource_push_free(
+                gp->entries, {gp->free_head, gp->free_count}, *retained_read);
+          }
+        }
+      }
+      return std::nullopt;
+    }
+    st.evict_live_unpinned_slot_locked(st.lru_head);
+  }
+
+  const std::uint32_t ws = gp->free_head;
+  Lease::State::resource_unlink_free(gp->entries,
+                                     {gp->free_head, gp->free_count}, ws);
+  gp->entries[ws].active_writer = true;
+  return FixedSlotAcquireResult{.write_slot = ws, .read_slot = retained_read};
+}
+
+std::optional<std::uint32_t>
+SequenceCachePool::ResourcePoolAccess::try_acquire_checkpoint_capture_slot(
+    SequenceCachePool& pool, std::uint32_t group_id) noexcept {
+  auto& st = *pool.state_;
+  const std::scoped_lock lock(st.mutex);
+  Lease::State::GroupPool* gp = st.find_group_pool_locked(group_id);
+  if (gp == nullptr || gp->entries.empty()) {
+    return std::nullopt;
+  }
+  while (gp->free_count == 0) {
+    if (st.lru_head == kInvalidSlot) {
+      return std::nullopt;
+    }
+    st.evict_live_unpinned_slot_locked(st.lru_head);
+  }
+  const std::uint32_t cs = gp->free_head;
+  Lease::State::resource_unlink_free(gp->entries,
+                                     {gp->free_head, gp->free_count}, cs);
+  gp->entries[cs].active_writer = true;
+  return cs;
 }
 
 std::optional<std::uint32_t>
@@ -2568,38 +3099,72 @@ void SequenceCachePool::ResourcePoolAccess::release_turn_resources(
     }
   }
 
-  for (const std::uint32_t b : rel.read_blocks) {
-    if (b < st.block_entries.size() &&
-        st.block_entries[b].active_read_refs > 0) {
-      auto& be = st.block_entries[b];
-      --be.active_read_refs;
-      if (be.active_read_refs == 0 && be.snapshot_refs == 0 &&
-          !be.active_writer) {
-        Lease::State::resource_push_free(
-            st.block_entries, {st.block_free_head, st.block_free_count}, b);
+  for (const GroupRelease& gr : rel.groups) {
+    Lease::State::GroupPool* gp = st.find_group_pool_locked(gr.group_id);
+    if (gp == nullptr) {
+      continue;
+    }
+    for (const std::uint32_t b : gr.read_pages) {
+      if (b < gp->entries.size() && gp->entries[b].active_read_refs > 0) {
+        auto& be = gp->entries[b];
+        --be.active_read_refs;
+        if (be.active_read_refs == 0 && be.snapshot_refs == 0 &&
+            !be.active_writer) {
+          Lease::State::resource_push_free(gp->entries,
+                                           {gp->free_head, gp->free_count}, b);
+        }
       }
     }
-  }
-  if (rel.cow_source_block.has_value() &&
-      *rel.cow_source_block < st.block_entries.size()) {
-    auto& be = st.block_entries[*rel.cow_source_block];
-    if (be.active_read_refs > 0) {
-      --be.active_read_refs;
-      if (be.active_read_refs == 0 && be.snapshot_refs == 0 &&
-          !be.active_writer) {
-        Lease::State::resource_push_free(
-            st.block_entries, {st.block_free_head, st.block_free_count},
-            *rel.cow_source_block);
+    if (const auto cow_pg = gr.cow_source_page;
+        cow_pg.has_value() && *cow_pg < gp->entries.size()) {
+      auto& be = gp->entries[*cow_pg];
+      if (be.active_read_refs > 0) {
+        --be.active_read_refs;
+        if (be.active_read_refs == 0 && be.snapshot_refs == 0 &&
+            !be.active_writer) {
+          Lease::State::resource_push_free(
+              gp->entries, {gp->free_head, gp->free_count}, *cow_pg);
+        }
       }
     }
-  }
-  for (const std::uint32_t wb : rel.write_blocks) {
-    if (wb < st.block_entries.size()) {
-      auto& be = st.block_entries[wb];
+    for (const std::uint32_t wb : gr.write_pages) {
+      if (wb < gp->entries.size()) {
+        auto& be = gp->entries[wb];
+        be.active_writer = false;
+        if (be.snapshot_refs == 0 && be.active_read_refs == 0) {
+          Lease::State::resource_push_free(gp->entries,
+                                           {gp->free_head, gp->free_count}, wb);
+        }
+      }
+    }
+    if (const auto rslot = gr.read_fixed_slot;
+        rslot.has_value() && *rslot < gp->entries.size()) {
+      auto& be = gp->entries[*rslot];
+      if (be.active_read_refs > 0) {
+        --be.active_read_refs;
+        if (be.active_read_refs == 0 && be.snapshot_refs == 0 &&
+            !be.active_writer) {
+          Lease::State::resource_push_free(
+              gp->entries, {gp->free_head, gp->free_count}, *rslot);
+        }
+      }
+    }
+    if (const auto wslot = gr.write_fixed_slot;
+        wslot.has_value() && *wslot < gp->entries.size()) {
+      auto& be = gp->entries[*wslot];
       be.active_writer = false;
       if (be.snapshot_refs == 0 && be.active_read_refs == 0) {
         Lease::State::resource_push_free(
-            st.block_entries, {st.block_free_head, st.block_free_count}, wb);
+            gp->entries, {gp->free_head, gp->free_count}, *wslot);
+      }
+    }
+    if (const auto cslot = gr.capture_fixed_slot;
+        cslot.has_value() && *cslot < gp->entries.size()) {
+      auto& be = gp->entries[*cslot];
+      be.active_writer = false;
+      if (be.snapshot_refs == 0 && be.active_read_refs == 0) {
+        Lease::State::resource_push_free(
+            gp->entries, {gp->free_head, gp->free_count}, *cslot);
       }
     }
   }

@@ -94,25 +94,96 @@ struct BatchRetainedLogitsBinding {
                          const BatchRetainedLogitsBinding&) = default;
 };
 
-// One copy-on-write transfer required before a forked continuation writes into
-// a shared partial KV block or mutable fixed-state checkpoint.
+// Selected physical prefill handoff route chosen at turn admission.
+// Under `AnePrefillPolicy::kAuto`:
+//  - Resumed GPU prefixes always stay on `kMetal`.
+//  - Fresh prompts select `kAneDirect` when measured overlap, active GPU
+//    decode, compatible shared FP16 planes, and a contiguous page run fit;
+//    else `kAneStaged` when qualified staged transfer capacity fits;
+//    else `kMetal` (never compacting live pages).
+enum class PrefillHandoffRoute : std::uint8_t {
+  kMetal,
+  kAneDirect,
+  kAneStaged,
+};
+
+// Per-physical-group page table or fixed checkpoint slot binding leased
+// exclusively to one admitted turn (or shared read-only for complete prefix
+// pages).
 // Invariants:
-//  - Shared immutable prefix blocks are read in place and never copied.
-//  - Only the partial tail block (when `resume_position % kv_block_tokens !=
-//  0`)
-//    or a mutable fixed-state checkpoint slot is listed here before the first
-//    write step; once confirmed by the backend, `pending_copies` is cleared.
+//  - For logical token `t` in `[earliest_retained_token, end_token)`, logical
+//    page `lp = t / logical_page_tokens` maps to
+//    `page_table[lp - page_table_base_logical_page]`.
+//  - `read_prefix_pages` are complete shared prefix pages held read-only
+//    through final device completion.
+//  - `write_pages` are private writable pages owned exclusively by this turn
+//    (or an exclusively owned private tail page when `exclusive_tail_in_place`
+//    is true, where only rows `[tail_rows, B)` are written, leaving `[0,
+//    tail_rows)` untouched for rollback on failure/cancellation).
+//  - When `uses_direct_ane_run` is true, `write_pages` begins with the
+//    contiguous physical page run `[direct_run_start_page,
+//    direct_run_start_page + direct_run_page_count)` covering
+//    `direct_run_padded_tokens` for zero-copy Core ML output, followed by
+//    independent decode growth pages (which may be non-adjacent).
+//  - For `kFixedCheckpointSlots`, `source_checkpoint_slot` (when resuming) is
+//    pinned read-only and `private_working_slot` is exclusively owned for this
+//    turn's mutable writes.
+struct BatchPhysicalGroupBinding {
+  std::uint32_t physical_group_id = 0;
+  runtime::CachePhysicalGroupKind kind =
+      runtime::CachePhysicalGroupKind::kFullHistoryPages;
+  runtime::CacheStorageAccess access = runtime::CacheStorageAccess::kPrivateGpu;
+  std::uint32_t logical_page_tokens = runtime::kDefaultCachePageTokens;
+  std::uint64_t window_tokens = 0;
+  std::uint64_t earliest_retained_token = 0;
+  std::uint64_t page_table_base_logical_page = 0;
+  // Monotonically incremented only when `page_table` contents or
+  // `page_table_base_logical_page` change (constant across unchanged decode
+  // steps so downstream consumers avoid O(context) table rebuilds).
+  std::uint64_t page_table_version = 0;
+  std::span<const std::uint32_t> read_prefix_pages;
+  std::span<const std::uint32_t> write_pages;
+  std::span<const std::uint32_t> page_table;
+  bool exclusive_tail_in_place = false;
+  bool uses_direct_ane_run = false;
+  std::uint32_t direct_run_start_page = 0;
+  std::uint32_t direct_run_page_count = 0;
+  std::uint32_t direct_run_padded_tokens = 0;
+  std::optional<std::uint32_t> source_checkpoint_slot;
+  std::optional<std::uint32_t> private_working_slot;
+};
+
+// One copy-on-write or staged handoff transfer required before dependent reads
+// or writes execute.
+// Invariants:
+//  - Shared immutable complete pages are read in place and never copied.
+//  - `kPartialKvBlock` copies ONLY the `valid_tokens` valid rows of a shared
+//    partial tail page (each plane in `physical_group_id` copies
+//    `valid_tokens / plane.token_to_row_divisor` rows, e.g. 4 rows on KV and 0
+//    completed rows on 4:1 compressed index at position 19, or 4 rows on KV
+//    for a 20-token Qwen3 fork = 448 KiB across 56 FP16 planes).
+//  - `kFixedCheckpoint` copies mutable fixed-size state from a pinned source
+//    checkpoint slot into this turn's private working slot.
+//  - `kStagedScatter` scatters `valid_tokens` valid rows from bounded staging
+//    into the destination group's page table (converting precision if
+//    configured) without overwriting padding or earlier prefix rows.
+//  - All pending copies are ordered BEFORE first consumption via GPU barriers
+//    and cleared once confirmed by the backend.
 struct BatchStateCopy {
   enum class Kind : std::uint8_t {
     kPartialKvBlock,
     kFixedCheckpoint,
+    kStagedScatter,
   };
 
   Kind kind = Kind::kPartialKvBlock;
+  std::uint32_t physical_group_id = 0;
   std::uint32_t owner_id = 0;
   std::uint32_t src_block_or_slot = 0;
   std::uint32_t dst_block_or_slot = 0;
   std::uint32_t valid_rows = 0;
+  std::uint32_t valid_tokens = 0;
+  std::uint32_t token_to_row_divisor = 1;
   std::uint64_t src_backing_id = 0;
   std::uint64_t dst_backing_id = 0;
   friend bool operator==(const BatchStateCopy&,
@@ -155,10 +226,17 @@ struct BatchPrivateStateBinding {
   // Reserved writable token capacity for this turn's sequence state.
   std::uint64_t reserved_tokens = 0;
   std::uint32_t kv_block_tokens = 16;
+  PrefillHandoffRoute prefill_route = PrefillHandoffRoute::kMetal;
   // One writable range per non-alias state owner in `ResolvedModel::state`.
   // Points into coordinator-owned preallocated storage valid through
   // submission completion.
   std::span<const BatchStateOwnerBinding> owners;
+  // Per-physical-group page tables, direct-run reservations, and fixed
+  // checkpoint slots (group 0 mirrors `read_prefix_blocks`/`write_blocks` for
+  // single-group callers).
+  std::span<const BatchPhysicalGroupBinding> physical_groups;
+  // Live prepared cache planes (non-empty when bound to a `PreparedModel`).
+  std::span<const runtime::PreparedCachePlane> cache_planes;
   std::span<const std::uint32_t> read_prefix_blocks;
   std::span<const std::uint32_t> write_blocks;
   std::span<const BatchStateCopy> pending_copies;
@@ -194,6 +272,12 @@ struct BatchRow {
   bool sample_next_token = false;
   bool uses_retained_logits = false;
   bool uses_metal_fallback = false;
+  PrefillHandoffRoute prefill_route = PrefillHandoffRoute::kMetal;
+  // Semantic checkpoint capture requested at a known branch point (never on
+  // periodic page boundaries). When present, the backend copies fixed mutable
+  // state into `checkpoint_capture_slot` at `start_position + valid_tokens`.
+  std::optional<std::uint32_t> checkpoint_capture_slot;
+  std::uint64_t checkpoint_capture_position = 0;
 
   // Pinned read-only base cache handle (if any) held alive across this turn's
   // admission. Continuations never mutate `base_cache` in place.
@@ -341,6 +425,9 @@ struct BatchCapabilities {
   bool supports_block_table_state = true;
   // Optional compatibility identity distinguishing prepared batch variants.
   std::uint64_t variant_compatibility_key = 0;
+  // Maximum compatible rows the backend can accept in a single batch
+  // submission (0 means bounded only by `worker_limit` and `max_batch_tokens`).
+  std::uint32_t max_rows_per_batch = 0;
 };
 
 namespace scheduler_internal {

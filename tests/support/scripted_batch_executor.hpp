@@ -31,6 +31,28 @@
 
 namespace metallm::testing {
 
+struct ObservedPhysicalGroup {
+  std::uint32_t physical_group_id = 0;
+  runtime::CachePhysicalGroupKind kind =
+      runtime::CachePhysicalGroupKind::kFullHistoryPages;
+  runtime::CacheStorageAccess access = runtime::CacheStorageAccess::kPrivateGpu;
+  std::uint32_t logical_page_tokens = 16;
+  std::uint64_t window_tokens = 0;
+  std::uint64_t earliest_retained_token = 0;
+  std::uint64_t page_table_base_logical_page = 0;
+  std::uint64_t page_table_version = 0;
+  std::vector<std::uint32_t> read_prefix_pages;
+  std::vector<std::uint32_t> write_pages;
+  std::vector<std::uint32_t> page_table;
+  std::optional<std::uint32_t> source_checkpoint_slot;
+  std::optional<std::uint32_t> private_working_slot;
+  bool uses_direct_ane_run = false;
+  std::uint32_t direct_run_start_page = 0;
+  std::uint32_t direct_run_page_count = 0;
+  std::uint32_t direct_run_padded_tokens = 0;
+  bool exclusive_tail_in_place = false;
+};
+
 struct ObservedBatchRow {
   std::uint64_t turn_id = 0;
   std::uint32_t slot_index = 0;
@@ -47,6 +69,10 @@ struct ObservedBatchRow {
   std::optional<inference::BatchRetainedLogitsBinding>
       base_retained_logits_binding;
   bool uses_metal_fallback = false;
+  inference::PrefillHandoffRoute prefill_route =
+      inference::PrefillHandoffRoute::kMetal;
+  std::optional<std::uint32_t> checkpoint_capture_slot;
+  std::optional<std::uint64_t> checkpoint_capture_position;
   std::uint64_t base_cache_handle_id = 0;
   std::uint64_t base_cache_backing_id = 0;
   std::uint64_t base_cache_generation = 0;
@@ -59,6 +85,7 @@ struct ObservedBatchRow {
   std::uint32_t kv_block_tokens = 16;
   std::vector<std::uint32_t> read_prefix_blocks;
   std::vector<std::uint32_t> write_blocks;
+  std::vector<ObservedPhysicalGroup> physical_groups;
   std::vector<inference::BatchStateCopy> pending_copies;
   std::vector<inference::BatchStateOwnerBinding> private_owners;
   std::optional<inference::BatchScratchLease> handoff_lease;
@@ -472,6 +499,9 @@ class ScriptedBatchExecutor final : public inference::BatchExecutor {
       orow.base_retained_logits_slot = r.base_retained_logits_slot;
       orow.base_retained_logits_binding = r.base_retained_logits_binding;
       orow.uses_metal_fallback = r.uses_metal_fallback;
+      orow.prefill_route = r.prefill_route;
+      orow.checkpoint_capture_slot = r.checkpoint_capture_slot;
+      orow.checkpoint_capture_position = r.checkpoint_capture_position;
       if (r.base_cache != nullptr) {
         orow.base_cache_handle_id = r.base_cache->handle_id;
         orow.base_cache_backing_id = r.base_cache->backing_id;
@@ -488,6 +518,31 @@ class ScriptedBatchExecutor final : public inference::BatchExecutor {
                                      r.private_state.read_prefix_blocks.end());
       orow.write_blocks.assign(r.private_state.write_blocks.begin(),
                                r.private_state.write_blocks.end());
+      orow.physical_groups.reserve(r.private_state.physical_groups.size());
+      for (const inference::BatchPhysicalGroupBinding& pg :
+           r.private_state.physical_groups) {
+        ObservedPhysicalGroup opg;
+        opg.physical_group_id = pg.physical_group_id;
+        opg.kind = pg.kind;
+        opg.access = pg.access;
+        opg.logical_page_tokens = pg.logical_page_tokens;
+        opg.window_tokens = pg.window_tokens;
+        opg.earliest_retained_token = pg.earliest_retained_token;
+        opg.page_table_base_logical_page = pg.page_table_base_logical_page;
+        opg.page_table_version = pg.page_table_version;
+        opg.read_prefix_pages.assign(pg.read_prefix_pages.begin(),
+                                     pg.read_prefix_pages.end());
+        opg.write_pages.assign(pg.write_pages.begin(), pg.write_pages.end());
+        opg.page_table.assign(pg.page_table.begin(), pg.page_table.end());
+        opg.source_checkpoint_slot = pg.source_checkpoint_slot;
+        opg.private_working_slot = pg.private_working_slot;
+        opg.uses_direct_ane_run = pg.uses_direct_ane_run;
+        opg.direct_run_start_page = pg.direct_run_start_page;
+        opg.direct_run_page_count = pg.direct_run_page_count;
+        opg.direct_run_padded_tokens = pg.direct_run_padded_tokens;
+        opg.exclusive_tail_in_place = pg.exclusive_tail_in_place;
+        orow.physical_groups.push_back(std::move(opg));
+      }
       orow.pending_copies.assign(r.private_state.pending_copies.begin(),
                                  r.private_state.pending_copies.end());
       orow.private_owners.assign(r.private_state.owners.begin(),

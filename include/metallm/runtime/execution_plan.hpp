@@ -62,6 +62,16 @@ struct WorkloadSettings {
   std::uint32_t session_retained_tool_text_bytes = 0;
   std::uint64_t session_shared_prefix_scope_bytes = 0;
 
+  // Explicit GPU-funded retained checkpoint slots beyond per-worker active
+  // fixed-state working slots (e.g., Qwen4 recurrent/conv/indexer-tail/PLE
+  // snapshots). Host `max_cache_entries` bounds metadata records only and
+  // NEVER funds GPU checkpoint storage.
+  std::uint32_t gpu_retained_checkpoint_slots = 0;
+  // Optional extra GPU pages per paged physical group funded beyond the peak
+  // per-worker active context/window requirement (for pinned readers and
+  // retained prefixes). Charged explicitly inside `cache_budget_bytes`.
+  std::uint32_t extra_paged_cache_pages = 0;
+
   // Diagnostic/profiling runs get a distinct plan identity so diagnostic
   // settings never alias or pollute standard production plans.
   bool diagnostic_mode = false;
@@ -75,13 +85,15 @@ struct WorkloadSettings {
 // working set independently; shared Metal buffers count once in unified totals
 // and once in Metal totals because they represent one physical allocation.
 struct MemoryEstimate {
-  std::uint64_t source_weight_bytes = 0;     // Page-aligned mapped spans.
-  std::uint64_t derived_weight_bytes = 0;    // Transformed Metal weights.
-  std::uint64_t state_bytes = 0;             // Persistent sequence state pool.
-  std::uint64_t scratch_bytes = 0;           // Metal scratch & handoff arenas.
-  std::uint64_t ane_weight_bytes = 0;        // Non-shared ANE weights.
-  std::uint64_t ane_scratch_bytes = 0;       // ANE-only scratch & staging.
-  std::uint64_t host_overhead_bytes = 0;     // Steady host-side overhead.
+  std::uint64_t source_weight_bytes = 0;   // Page-aligned mapped spans.
+  std::uint64_t derived_weight_bytes = 0;  // Transformed Metal weights.
+  std::uint64_t state_bytes = 0;           // Persistent sequence state pool.
+  std::uint64_t scratch_bytes = 0;         // Metal scratch & handoff arenas.
+  std::uint64_t cache_transfer_bytes = 0;  // Dedicated cache transfer staging &
+                                           // command metadata buffers.
+  std::uint64_t ane_weight_bytes = 0;      // Non-shared ANE weights.
+  std::uint64_t ane_scratch_bytes = 0;     // ANE-only scratch & staging.
+  std::uint64_t host_overhead_bytes = 0;   // Steady host-side overhead.
   std::uint64_t preparation_peak_bytes = 0;  // Transient unified peak on load.
   std::uint64_t metal_steady_bytes = 0;      // Combined live Metal working set.
   std::uint64_t metal_peak_bytes = 0;        // Transient Metal peak on load.
@@ -265,19 +277,164 @@ struct StateOwnerRange {
   std::uint32_t owner_id = 0;
   std::uint32_t primary_state_id = 0;
   std::vector<std::uint32_t> alias_state_ids;
+  std::uint32_t physical_group_id = 0;
+  CacheStorageAccess storage_access = CacheStorageAccess::kPrivateGpu;
   std::uint32_t buffer_index = 0;  // 0-based state pool buffer index.
   std::uint64_t offset = 0;        // Aligned byte offset within that buffer.
   std::uint64_t per_sequence_bytes = 0;
   std::uint64_t total_bytes =
-      0;  // per_sequence_bytes * effective_max_sequences
+      0;  // Total pool bytes allocated for this owner across all pages/slots.
   std::uint64_t alignment = 1;
   Encoding encoding = Encoding::kF16;
   std::uint32_t block_tokens = 0;
+  std::uint32_t token_to_row_divisor = 1;  // 1 for KV, compress_ratio for idx.
   std::uint64_t block_stride_bytes = 0;
   std::uint32_t block_count = 0;
+  std::uint32_t first_plane_index = 0;
+  std::uint32_t plane_count = 0;
   friend bool operator==(const StateOwnerRange&,
                          const StateOwnerRange&) = default;
 };
+
+// Physical descriptor for one plane (separate K, separate V, compressed index
+// keys, or fixed-size tensor) belonging to one non-alias state owner and one
+// PhysicalStateGroup.
+// Invariants:
+//  - For paged KV planes (`kKey`, `kValue`), layout is token-major
+//    `[physical_page, token_in_page, heads, head_dim]` with contiguous
+//    channels, `token_to_row_divisor == 1`, `rows_per_page ==
+//    logical_page_tokens`, and `row_stride_bytes >= heads * head_dim *
+//    elem_bytes`.
+//  - For compressed index planes (`kCompressedIndexKey`), `token_to_row_divisor
+//    == compress_ratio` (e.g., 4), `rows_per_page == logical_page_tokens /
+//    token_to_row_divisor`, and logical page IDs are shared with the full-
+//    history KV group.
+//  - Physical page/slot ID `p < page_or_slot_count` maps to byte offset
+//    `base_offset + p * page_or_slot_stride_bytes` inside state pool buffer
+//    `buffer_index`.
+//  - `direct_ane_compatible` is true iff `access == kSharedCpuGpu`,
+//    `encoding == kF16`, `order == kPageTokenHeadChannel`, and
+//    `page_or_slot_stride_bytes == rows_per_page * row_stride_bytes` so a
+//    contiguous run of `R` pages forms one dense `[R * rows_per_page, heads,
+//    head_dim]` Core ML view without copying.
+struct CachePlaneSpec {
+  std::uint32_t plane_index = 0;
+  std::uint32_t owner_index = 0;
+  std::uint32_t owner_id = 0;
+  std::uint32_t primary_state_id = 0;
+  std::uint32_t physical_group_id = 0;
+  CachePlaneKind kind = CachePlaneKind::kKey;
+  CachePlaneOrder order = CachePlaneOrder::kPageTokenHeadChannel;
+  CacheStorageAccess access = CacheStorageAccess::kPrivateGpu;
+  Encoding encoding = Encoding::kF16;
+  std::uint32_t buffer_index = 0;
+  std::uint64_t base_offset = 0;
+  std::uint64_t total_bytes = 0;
+  std::uint64_t alignment = 1;
+  std::uint32_t logical_page_tokens = kDefaultCachePageTokens;
+  std::uint32_t token_to_row_divisor = 1;
+  std::uint32_t rows_per_page = kDefaultCachePageTokens;
+  std::uint32_t heads = 0;
+  std::uint32_t head_dim = 0;
+  std::uint64_t row_stride_bytes = 0;
+  std::uint64_t page_or_slot_stride_bytes = 0;
+  std::uint32_t page_or_slot_count = 0;
+  std::uint64_t window_tokens = 0;
+  bool direct_ane_compatible = false;
+  friend bool operator==(const CachePlaneSpec&,
+                         const CachePlaneSpec&) = default;
+};
+
+// One physical storage lifetime group sharing group-relative page IDs (for
+// full-history or sliding-window paged pools) or checkpoint slot IDs (for
+// fixed-size recurrent, convolution, indexer-tail, and n-gram state).
+// Independent of `StateProgressGroup`: owners that advance together may reside
+// in separate physical groups to retire pages on different lifetimes.
+struct PhysicalStateGroup {
+  std::uint32_t group_id = 0;
+  CachePhysicalGroupKind kind = CachePhysicalGroupKind::kFullHistoryPages;
+  CacheStorageAccess access = CacheStorageAccess::kPrivateGpu;
+  std::uint32_t logical_page_tokens = kDefaultCachePageTokens;
+  std::uint64_t window_tokens = 0;
+  std::uint64_t overlap_tokens = 0;
+  // Minimum live pages (or working slots = 1) per active sequence at peak
+  // context/window + overlap.
+  std::uint32_t min_live_per_sequence = 0;
+  // Total physical pages or fixed slots allocated for this group.
+  std::uint32_t capacity_count = 0;
+  // For kFixedCheckpointSlots: active worker slots vs explicitly GPU-funded
+  // retained checkpoint slots (`capacity_count == working_slot_count +
+  // retained_checkpoint_slot_count`).
+  std::uint32_t working_slot_count = 0;
+  std::uint32_t retained_checkpoint_slot_count = 0;
+  std::uint64_t bytes_per_page_or_slot = 0;
+  std::uint64_t total_group_bytes = 0;
+  std::vector<std::uint32_t> owner_indices;
+  std::vector<std::uint32_t> plane_indices;
+  friend bool operator==(const PhysicalStateGroup&,
+                         const PhysicalStateGroup&) = default;
+};
+
+// Planned GPU cache transfer backing (staging slices, command parameter
+// buffers, plane descriptor tables, and device page tables) sized once from
+// the assessed plan, charged in `MemoryEstimate` and `ReservationLedger`, and
+// allocated once during `prepare()` so `MetalCacheRuntime` binds strictly to
+// budgeted `PreparedModel` buffers with zero ad-hoc allocations.
+struct CacheTransferResourceSpec {
+  std::uint32_t command_slot_count = 2;
+  std::uint32_t staging_slot_count = 2;
+  std::uint64_t staging_bytes_per_slot = 0;
+  std::uint64_t total_staging_bytes = 0;
+  std::uint32_t max_dispatches_per_slot = 64;
+  std::uint32_t plane_descs_per_slot = 0;
+  std::uint32_t page_table_entries_per_slot = 0;
+  std::uint64_t command_metadata_bytes_per_slot = 0;
+  std::uint64_t total_command_metadata_bytes = 0;
+  // True when staging slices bind directly into planned `ScratchBufferRole::
+  // kStaging` scratch arenas (charged in `MemoryEstimate::scratch_bytes`).
+  bool uses_planned_scratch_staging = false;
+  // Additional shared Metal buffer bytes allocated inside `PreparedModel`
+  // beyond `scratch_arenas` (command metadata + dedicated staging when
+  // `uses_planned_scratch_staging == false`); matches
+  // `MemoryEstimate::cache_transfer_bytes` byte-for-byte.
+  std::uint64_t dedicated_buffer_bytes = 0;
+  friend bool operator==(const CacheTransferResourceSpec&,
+                         const CacheTransferResourceSpec&) = default;
+};
+
+// Complete persisted physical cache geometry compiled once at configuration,
+// validated at reopen/assessment, bound to real Metal buffers at load, and
+// consumed directly by admission and execution without re-discovery.
+struct CachePoolGeometry {
+  std::uint32_t logical_page_tokens = kDefaultCachePageTokens;
+  // Independent kernel attention work tile (0 when unspecified); never coupled
+  // to `logical_page_tokens`.
+  std::uint32_t attention_tile_tokens = 0;
+  // Host VM page size kept explicitly separate from logical cache page length.
+  std::uint64_t vm_page_size = 0;
+  std::vector<PhysicalStateGroup> physical_groups;
+  std::vector<CachePlaneSpec> planes;
+  CacheTransferResourceSpec transfer_resources;
+  std::uint64_t total_page_pool_bytes = 0;
+  std::uint64_t total_fixed_working_bytes = 0;
+  std::uint64_t total_retained_checkpoint_bytes = 0;
+  std::uint64_t total_metadata_bytes = 0;
+  std::uint64_t total_pool_bytes = 0;
+  bool supports_direct_ane_kv = false;
+  bool supports_staged_ane_kv = false;
+  std::uint64_t geometry_digest = 0;
+  friend bool operator==(const CachePoolGeometry&,
+                         const CachePoolGeometry&) = default;
+};
+
+// Computes the worst-case distinct `page_tokens`-sized pages required across
+// all positions `<= max_context_tokens` for a sliding window of width
+// `window_tokens` with `overlap_tokens` concurrent append tokens (accounting
+// for partial-page wrap at misaligned positions such as 1,025 -> 65 pages and
+// 1,025 + 256 -> 81 pages for W=1024, B=16).
+std::optional<std::uint64_t> checked_peak_window_pages(
+    std::uint64_t max_context_tokens, std::uint64_t window_tokens,
+    std::uint64_t overlap_tokens, std::uint32_t page_tokens) noexcept;
 
 // Persisted physical allocation range for persistent retained-logits rows in
 // the model's GPU state pool (independent of reusable projection scratch).
@@ -325,6 +482,9 @@ struct PreparedStateOwner {
   StateRestoreRule restore_rule = StateRestoreRule::kFullHistory;
   std::uint64_t window_tokens = 0;  // Positive iff kSlidingWindow.
   std::uint32_t progress_group = 0;
+  std::uint32_t physical_group_id = 0;
+  std::uint32_t first_plane_index = 0;
+  std::uint32_t plane_count = 0;
   // True when a successful row step advances this owner uniformly by
   // `consumed_tokens` (sliding-window earliest updates deterministically as
   // `max(0, pos - window_tokens)` unless overridden by an explicit owner
@@ -347,30 +507,39 @@ struct StateProgressGroup {
                          const StateProgressGroup&) = default;
 };
 
-// Immutable compiled state-owner layout, alias map, restore rules, and progress
-// groups persisted inside `ExecutionPlan` and bound into
-// `SequenceExecutionIdentity` and `SequenceCachePool` at load.
+// Immutable compiled structural state-owner layout, alias map, restore rules,
+// progress groups, and physical group/plane topology persisted inside
+// `ExecutionPlan` and bound into `SequenceExecutionIdentity` and
+// `SequenceCachePool` at load. Independent of pool capacity (`worker_limit` /
+// `cache_budget_bytes`) so resizing pools preserves structural layout identity
+// while changes to owners, aliases, restore rules, page size, precision, order,
+// row transforms, or access change `layout_digest`.
 struct PreparedStateLayout {
   std::vector<PreparedStateOwner> owners;
   std::vector<StateProgressGroup> groups;
+  std::uint32_t logical_page_tokens = kDefaultCachePageTokens;
+  std::uint32_t attention_tile_tokens = 0;
   std::uint32_t full_history_owner_count = 0;
   std::uint32_t sliding_window_owner_count = 0;
   std::uint32_t sparse_checkpoint_owner_count = 0;
   bool all_uniform_full_history = true;
   // Deterministic 64-bit digest over canonical owners, aliases, restore rules,
-  // window widths, and progress groups. Bound into `SequenceExecutionIdentity`
-  // so incompatible layouts never match cached snapshots.
+  // window widths, progress groups, and structural physical cache geometry.
+  // Bound into `SequenceExecutionIdentity` so incompatible layouts never match
+  // cached snapshots.
   std::uint64_t layout_digest = 0;
   friend bool operator==(const PreparedStateLayout&,
                          const PreparedStateLayout&) = default;
 };
 
 // Compiles a canonical `PreparedStateLayout` from `model.state` (and optional
-// planned `StateOwnerRange` physical IDs), resolving aliases, direct dense
-// owner indices, restore rules, progress groups, and `layout_digest` once.
+// planned `StateOwnerRange` / `CachePoolGeometry`), resolving aliases, direct
+// dense owner indices, restore rules, progress groups, physical groups, and
+// `layout_digest` once.
 PreparedStateLayout compile_prepared_state_layout(
     const models::ResolvedModel& model,
-    std::span<const StateOwnerRange> ranges = {});
+    std::span<const StateOwnerRange> ranges = {},
+    const CachePoolGeometry* cache_geometry = nullptr);
 
 // One ordered scheduled operation inside a compiled prefill or decode phase
 // schedule, referencing logical graph op IDs, weight bindings, physical state
@@ -496,6 +665,7 @@ class ExecutionPlan {
   const std::vector<std::string>& program_assets() const;
   const ExecutionRequirements& requirements() const;
   const std::vector<StateOwnerRange>& state_owner_ranges() const;
+  const CachePoolGeometry& cache_geometry() const;
   const RetainedLogitsPoolSpec& retained_logits_pool() const;
   const PreparedStateLayout& state_layout() const;
   const PhaseSchedule& prefill_schedule() const;

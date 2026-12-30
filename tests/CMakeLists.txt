@@ -36,4 +36,17 @@ if(METALLM_GPU_TESTS)
     gtest_discover_tests(metallm_preparation_gpu_tests
         PROPERTIES LABELS gpu TIMEOUT 30
         DISCOVERY_TIMEOUT 30)
+
+    # Common cache memory layout GPU + Core ML MLMultiArray device verification.
+    add_executable(metallm_cache_memory_gpu_tests integration/cache_memory_gpu_test.mm)
+    target_link_libraries(metallm_cache_memory_gpu_tests PRIVATE
+        metallm::metallm metallm_build_options GTest::gtest_main
+        "-framework CoreML" "-framework Foundation")
+    target_include_directories(metallm_cache_memory_gpu_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/tests")
+    set_source_files_properties(integration/cache_memory_gpu_test.mm PROPERTIES
+        COMPILE_OPTIONS "-fobjc-arc")
+    gtest_discover_tests(metallm_cache_memory_gpu_tests
+        PROPERTIES LABELS gpu TIMEOUT 60
+        DISCOVERY_TIMEOUT 30)
 endif()

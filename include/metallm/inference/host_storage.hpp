@@ -37,6 +37,11 @@ struct HostStorageSpec {
   std::size_t max_scratch_placements = 64;
   std::uint32_t kv_block_tokens = 16;
   std::size_t max_retained_logits_slots = 0;
+  // Number of distinct physical state groups (full-history pages, sliding-
+  // window pages, fixed checkpoint slots) and explicitly GPU-funded fixed
+  // checkpoint slots (working + retained).
+  std::uint32_t physical_group_count = 1;
+  std::uint32_t max_gpu_checkpoint_slots = 0;
   friend bool operator==(const HostStorageSpec&,
                          const HostStorageSpec&) = default;
 };

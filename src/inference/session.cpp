@@ -366,6 +366,10 @@ struct GenerationRequest::Slot {
   std::uint64_t staged_storage_generation = 0;
   std::uint64_t staged_backing_id = 0;
   std::vector<std::uint32_t> staged_retained_blocks;
+  std::vector<std::vector<std::uint32_t>> staged_retained_group_storage;
+  std::vector<std::vector<PhysicalCheckpointSlot>>
+      staged_retained_group_checkpoints;
+  std::vector<PhysicalGroupPages> staged_retained_groups;
   std::vector<std::vector<std::uint64_t>> staged_checkpoints;
   std::vector<StateOwnerCheckpoint> staged_owners;
 
@@ -373,6 +377,7 @@ struct GenerationRequest::Slot {
   std::uint32_t max_output_tokens = 0;
   std::size_t effective_max_output_text_bytes = 0;
   bool skip_special_tokens = true;
+  std::optional<std::uint64_t> known_branch_point;
 
   // Terminal result backed directly by this slot's buffers.
   std::array<char, kErrorDetailCap> error_detail_buf{};
@@ -410,6 +415,20 @@ struct GenerationRequest::Slot {
   const std::size_t max_blocks_per_seq = static_cast<std::size_t>(
       (spec.max_context_tokens + block_tokens - 1ULL) / block_tokens);
   staged_retained_blocks.reserve(max_blocks_per_seq);
+  const std::size_t group_cap =
+      std::max<std::size_t>(4U, spec.physical_group_count);
+  staged_retained_group_storage.resize(group_cap);
+  staged_retained_group_checkpoints.resize(group_cap);
+  const std::size_t per_group_cap =
+      std::max<std::size_t>({max_blocks_per_seq, spec.max_checkpoints_per_owner,
+                             static_cast<std::size_t>(8U)});
+  const std::size_t per_group_ckpt_cap =
+      std::max<std::size_t>(spec.max_checkpoints_per_owner, 8U);
+  for (std::size_t g = 0; g < group_cap; ++g) {
+    staged_retained_group_storage[g].reserve(per_group_cap);
+    staged_retained_group_checkpoints[g].reserve(per_group_ckpt_cap);
+  }
+  staged_retained_groups.reserve(group_cap);
   staged_checkpoints.resize(spec.max_state_owners);
   for (auto& cp : staged_checkpoints) {
     cp.reserve(spec.max_checkpoints_per_owner);
@@ -566,10 +585,12 @@ struct GenerationRequest::Pool {
     slot->staged_storage_generation = 0;
     slot->staged_backing_id = 0;
     slot->staged_retained_blocks.clear();
+    slot->staged_retained_groups.clear();
     slot->staged_owners.clear();
     slot->max_output_tokens = 0;
     slot->effective_max_output_text_bytes = 0;
     slot->skip_special_tokens = true;
+    slot->known_branch_point.reset();
     slot->error_detail_len = 0;
     slot->matched_stop_index.reset();
     slot->result = GenerationResult{};
@@ -1139,9 +1160,17 @@ HostStorageRequirements compute_host_storage_requirements(
       static_cast<std::uint64_t>(spec.max_stop_strings) *
           (sizeof(std::string) + sizeof(std::string_view) +
            spec.max_stop_string_bytes);
+  const std::uint64_t group_cap =
+      std::max<std::uint64_t>(4ULL, spec.physical_group_count);
   const std::uint64_t slot_state_staging =
       spec.max_context_tokens * sizeof(std::uint32_t) +
       max_blocks_per_seq * sizeof(std::uint32_t) +
+      group_cap *
+          (sizeof(PhysicalGroupPages) + sizeof(std::vector<std::uint32_t>) +
+           sizeof(std::vector<PhysicalCheckpointSlot>) +
+           max_blocks_per_seq * sizeof(std::uint32_t) +
+           std::max<std::size_t>(spec.max_checkpoints_per_owner, 8U) *
+               sizeof(PhysicalCheckpointSlot)) +
       static_cast<std::uint64_t>(spec.max_state_owners) *
           (sizeof(std::vector<std::uint64_t>) + sizeof(StateOwnerCheckpoint) +
            spec.max_checkpoints_per_owner * sizeof(std::uint64_t));
@@ -1166,6 +1195,11 @@ HostStorageRequirements compute_host_storage_requirements(
       sizeof(SequenceCacheHandle) + sizeof(SequenceExecutionIdentity) +
       spec.max_context_tokens * sizeof(std::uint32_t) +
       max_blocks_per_seq * sizeof(std::uint32_t) +
+      group_cap *
+          (sizeof(PhysicalGroupPages) + sizeof(std::vector<std::uint32_t>) +
+           sizeof(std::vector<PhysicalCheckpointSlot>) +
+           max_blocks_per_seq * sizeof(std::uint32_t) +
+           cache_cp_cap * sizeof(PhysicalCheckpointSlot)) +
       static_cast<std::uint64_t>(summary_cp_cap) * sizeof(std::uint64_t) +
       static_cast<std::uint64_t>(spec.max_state_owners) *
           (sizeof(StateOwnerCheckpoint) + sizeof(std::vector<std::uint64_t>) +
@@ -1360,7 +1394,9 @@ class LiveTurnSink final : public TurnExecutionSink {
     if (update.cached_tokens.size() > slot_.staged_cache_tokens.capacity() ||
         update.state_owners.size() > slot_.staged_checkpoints.size() ||
         update.retained_block_ids.size() >
-            slot_.staged_retained_blocks.capacity()) {
+            slot_.staged_retained_blocks.capacity() ||
+        update.retained_group_pages.size() >
+            slot_.staged_retained_group_storage.size()) {
       return;  // Exceeds reserved staging capacity; skip update safely.
     }
     slot_.staged_cache_tokens.assign(update.cached_tokens.begin(),
@@ -1372,6 +1408,26 @@ class LiveTurnSink final : public TurnExecutionSink {
     slot_.staged_backing_id = update.backing_id;
     slot_.staged_retained_blocks.assign(update.retained_block_ids.begin(),
                                         update.retained_block_ids.end());
+    slot_.staged_retained_groups.clear();
+    for (std::size_t g = 0; g < update.retained_group_pages.size(); ++g) {
+      const auto& src = update.retained_group_pages[g];
+      auto& dst = slot_.staged_retained_group_storage[g];
+      auto& dst_cps = slot_.staged_retained_group_checkpoints[g];
+      if (src.page_ids.size() > dst.capacity() ||
+          src.checkpoint_slots.size() > dst_cps.capacity()) {
+        slot_.has_staged_state = false;
+        return;
+      }
+      dst.assign(src.page_ids.begin(), src.page_ids.end());
+      dst_cps.assign(src.checkpoint_slots.begin(), src.checkpoint_slots.end());
+      slot_.staged_retained_groups.push_back(
+          PhysicalGroupPages{.physical_group_id = src.physical_group_id,
+                             .base_logical_page = src.base_logical_page,
+                             .page_ids = dst,
+                             .fixed_checkpoint_slot = src.fixed_checkpoint_slot,
+                             .checkpoint_position = src.checkpoint_position,
+                             .checkpoint_slots = dst_cps});
+    }
     slot_.staged_owners.clear();
     for (std::size_t i = 0; i < update.state_owners.size(); ++i) {
       const auto& src = update.state_owners[i];
@@ -1537,7 +1593,8 @@ SessionFinalizeOutcome finalize_session_slot(GenerationRequest::Slot& slot,
         .state_owners = slot.staged_owners,
         .storage_generation = slot.staged_storage_generation,
         .backing_id = slot.staged_backing_id,
-        .retained_block_ids = slot.staged_retained_blocks};
+        .retained_block_ids = slot.staged_retained_blocks,
+        .retained_group_pages = slot.staged_retained_groups};
     new_private_id = engine.cache_pool->store_private(engine.execution_identity,
                                                       update, prev_private_id);
   } else if (should_commit) {
@@ -1701,9 +1758,11 @@ void stage_batch_state_update(
     slot.has_staged_state = false;
     return;
   }
-  if (!scheduler.copy_confirmed_state_owners(worker_idx, slot.staged_owners,
-                                             slot.staged_checkpoints,
-                                             &slot.staged_retained_blocks)) {
+  if (!scheduler.copy_confirmed_state_owners(
+          worker_idx, slot.staged_owners, slot.staged_checkpoints,
+          &slot.staged_retained_blocks, &slot.staged_retained_groups,
+          &slot.staged_retained_group_storage,
+          &slot.staged_retained_group_checkpoints)) {
     slot.has_staged_state = false;
     return;
   }
@@ -1748,6 +1807,7 @@ void InferenceEngine::State::enqueue_slot(GenerationRequest::Slot* slot) {
       .private_cache_candidate_id = slot->private_cache_candidate_id,
       .private_known_match = slot->private_known_match,
       .shared_prefix_scope = slot->shared_prefix_scope_view,
+      .known_branch_point = slot->known_branch_point,
       .resume_plan_out = &slot->resume_plan,
       .base_cache_lease_out = &slot->base_cache_lease});
 }
@@ -2235,6 +2295,7 @@ Result<GenerationRequest> Session::submit(tokenizer::PromptMessage user_message,
   slot->max_output_tokens = options.max_output_tokens;
   slot->effective_max_output_text_bytes = reserved_reply_bytes;
   slot->skip_special_tokens = options.skip_special_tokens;
+  slot->known_branch_point = options.known_branch_point;
   slot->session = session;
 #ifdef METALLM_DIAGNOSTICS
   slot->diag_ctx = diag::current_context();
@@ -2648,7 +2709,14 @@ Result<std::shared_ptr<InferenceEngine>> InferenceEngine::create(
           planned_host != nullptr ? planned_host->kv_block_tokens : 16U,
       .max_retained_logits_slots = planned_host != nullptr
                                        ? planned_host->max_retained_logits_slots
-                                       : 0U};
+                                       : 0U,
+      .physical_group_count =
+          planned_host != nullptr
+              ? std::max<std::uint32_t>(1U, planned_host->physical_group_count)
+              : 4U,
+      .max_gpu_checkpoint_slots = planned_host != nullptr
+                                      ? planned_host->max_gpu_checkpoint_slots
+                                      : 0U};
   const HostStorageRequirements reqs = compute_host_storage_requirements(spec);
   if (planned_load != nullptr &&
       reqs.total_host_bytes >
@@ -2971,6 +3039,7 @@ Result<GenerationRequest> InferenceEngine::generate(
   slot->max_output_tokens = gen_options.max_output_tokens;
   slot->effective_max_output_text_bytes = spec.max_output_text_bytes;
   slot->skip_special_tokens = gen_options.skip_special_tokens;
+  slot->known_branch_point = gen_options.known_branch_point;
   slot->session.reset();
 #ifdef METALLM_DIAGNOSTICS
   slot->diag_ctx = diag::current_context();

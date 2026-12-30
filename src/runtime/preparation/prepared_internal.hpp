@@ -34,6 +34,8 @@ struct PreparedModel::State {
   std::vector<PreparedWeight> weights;
   std::vector<PreparedScratchArena> scratch_arenas;
   std::vector<PreparedStateOwnerRange> state_owner_ranges;
+  std::vector<PreparedCachePlane> cache_planes;
+  PreparedCacheTransferResources cache_transfer_resources;
   PreparedRetainedLogitsPool retained_logits_pool;
   std::vector<std::shared_ptr<const PreparedProgramAsset>> bound_programs;
   std::uint32_t state_pool_buffer_count = 0;

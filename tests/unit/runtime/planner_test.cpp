@@ -245,13 +245,17 @@ TEST_F(PlannerTest, EligiblePlanAccountsDeclaredRequirements) {
               handoff_pl->offset + handoff_pl->size_bytes <= body_pl->offset);
   EXPECT_EQ(plan.estimate().host_overhead_bytes,
             plan.host_storage_requirements().total_host_bytes);
+  EXPECT_EQ(plan.estimate().cache_transfer_bytes,
+            plan.cache_geometry().transfer_resources.dedicated_buffer_bytes);
   EXPECT_EQ(plan.estimate().steady_bytes(),
             plan.estimate().source_weight_bytes + 3 * per_sequence(64) +
                 plan.estimate().scratch_bytes +
+                plan.estimate().cache_transfer_bytes +
                 plan.estimate().host_overhead_bytes);
   EXPECT_EQ(plan.estimate().metal_steady_bytes,
             plan.estimate().source_weight_bytes + 3 * per_sequence(64) +
-                plan.estimate().scratch_bytes);
+                plan.estimate().scratch_bytes +
+                plan.estimate().cache_transfer_bytes);
 
   // Deterministic for identical inputs.
   const Assessment again =
@@ -675,8 +679,8 @@ TEST_F(PlannerTest, IndependentStateGrowthAliasingAndCapacity) {
   if (!at9.plan.has_value()) {
     GTEST_FAIL() << "missing plan";
   }
-  EXPECT_EQ(at9.plan->max_sequences(), 2U);  // 2 * 352 = 704 <= 1000 < 3 * 352.
-  EXPECT_EQ(at9.plan->estimate().state_bytes, 704U);
+  EXPECT_EQ(at9.plan->max_sequences(), 2U);  // 2 * 384 = 768 <= 1000 < 3 * 384.
+  EXPECT_EQ(at9.plan->estimate().state_bytes, 768U);
 
   // Add a 4th fixed state that semantically declares alias_of_state = 2:
   // when aliased to state 2 (sharing owner_id 12), totals stay 288 / 352;
@@ -722,7 +726,7 @@ TEST_F(PlannerTest, IndependentStateGrowthAliasingAndCapacity) {
     GTEST_FAIL() << "missing plan";
   }
   EXPECT_EQ(aliased9.plan->max_sequences(), 2U);
-  EXPECT_EQ(aliased9.plan->estimate().state_bytes, 704U);
+  EXPECT_EQ(aliased9.plan->estimate().state_bytes, 768U);
 
   testing::TestOnlyExecution::Options distinct_opts;
   distinct_opts.state_builder = [base_states](const models::ResolvedModel& m) {
@@ -753,7 +757,7 @@ TEST_F(PlannerTest, IndependentStateGrowthAliasingAndCapacity) {
     GTEST_FAIL() << "missing plan";
   }
   EXPECT_EQ(dist9.plan->max_sequences(), 2U);
-  EXPECT_EQ(dist9.plan->estimate().state_bytes, 896U);
+  EXPECT_EQ(dist9.plan->estimate().state_bytes, 960U);
 
   // Non-alias states illegally sharing an owner_id must be rejected.
   testing::TestOnlyExecution::Options illegal_share;
@@ -1877,7 +1881,7 @@ TEST_F(PlannerTest, AnePrefillPlacementMatrixReopenedSchedulesAndCosts) {
        .expected_ane_weight = 64 * kMiB,
        .expected_steady_delta_sign = +1,
        .expected_peak_delta_sign = +1},
-      {.name = "Metal_ANE_ResumedOnly_NoOverlap",
+      {.name = "Auto_RetainsResumedOnMetal_EvenWhenPrefersResumed",
        .policy = AnePrefillPolicy::kAuto,
        .imports_prefix = true,
        .prefers_fresh = false,
@@ -1891,13 +1895,13 @@ TEST_F(PlannerTest, AnePrefillPlacementMatrixReopenedSchedulesAndCosts) {
        .fallback_bytes = 2 * kKiB,
        .ane_prep_peak = 8 * kMiB,
        .expected_fresh = ExecutionTarget::kMetal,
-       .expected_resumed = ExecutionTarget::kAne,
-       .expected_ane_scratch = 8 * kKiB,
-       .expected_ane_weight = 64 * kMiB,
-       .expected_steady_delta_sign = +1,
-       .expected_peak_delta_sign = +1},
-      {.name = "ANE_ANE_SharedWeights_NegativeSteadyDelta",
-       .policy = AnePrefillPolicy::kAuto,
+       .expected_resumed = ExecutionTarget::kMetal,
+       .expected_ane_scratch = 0,
+       .expected_ane_weight = 0,
+       .expected_steady_delta_sign = 0,
+       .expected_peak_delta_sign = 0},
+      {.name = "Enabled_ANE_ANE_SharedWeights_NegativeSteadyDelta",
+       .policy = AnePrefillPolicy::kEnabled,
        .imports_prefix = true,
        .prefers_fresh = true,
        .prefers_resumed = true,
@@ -4200,6 +4204,606 @@ TEST_F(PlannerTest,
   bad_reg.add(std::make_shared<testing::TestOnlyExecution>(bad_opts));
   const Assessment bad_a = assess(*model_, device_, bad_reg, ws_room, ledger);
   EXPECT_EQ(bad_a.status, Assessment::Status::kIneligible);
+}
+
+// Contract: unified CachePoolGeometry across Qwen3-0.6B geometry, Gemma 4
+// hybrid global + sliding window + shared-KV alias, and Qwen4 MoE full KV +
+// 4:1 compressed index + explicit GPU checkpoint slots independent of
+// max_cache_entries.
+TEST_F(PlannerTest,
+       CommonCacheGeometryAllThreeModelFamiliesWrapMathAndExplicitCheckpoints) {
+  constexpr std::uint64_t kMiB = 1ULL << 20;
+  const ReservationLedger ledger(64 * kGiB, 32 * kGiB);
+
+  // Checked sliding-window peak wrap capacity helper.
+  EXPECT_EQ(checked_peak_window_pages(1024, 1024, 0, 16), 64ULL);
+  EXPECT_EQ(checked_peak_window_pages(1025, 1024, 0, 16), 65ULL);
+  EXPECT_EQ(checked_peak_window_pages(1281, 1024, 256, 16), 81ULL);
+  EXPECT_EQ(checked_peak_window_pages(9, 8, 0, 4), 3ULL);
+
+  // 1. Qwen3-0.6B geometry: 28 layers, 8 KV heads, 128 head dim, FP16, B=16.
+  //    56 separate token-major FP16 K/V planes; 4-row tail = 448 KiB.
+  {
+    models::ResolvedModel q3_06b = *model_;
+    q3_06b.max_context = 4096;
+    q3_06b.state.clear();
+    for (std::uint32_t layer = 0; layer < 28U; ++layer) {
+      models::StateSpec st{};
+      st.id = layer;
+      st.layer = layer;
+      st.role = model_->state.front().role;
+      models::FullHistoryKvState kv{};
+      kv.key_value_heads = 8;
+      kv.key_dimension = 128;
+      kv.value_dimension = 128;
+      st.geometry = kv;
+      q3_06b.state.push_back(std::move(st));
+    }
+    WorkloadSettings ws = settings(512 * kMiB, 2, 1024);
+    ws.extra_paged_cache_pages = 32;
+    const Assessment metal_a = assess(q3_06b, device_, registry_, ws, ledger);
+    ASSERT_EQ(metal_a.status, Assessment::Status::kEligible);
+    ASSERT_TRUE(metal_a.plan.has_value());
+    const CachePoolGeometry& cg = metal_a.plan->cache_geometry();
+    EXPECT_EQ(cg.logical_page_tokens, 16U);
+    EXPECT_EQ(cg.vm_page_size, device_.page_size);
+    EXPECT_EQ(cg.physical_groups.size(), 1U);
+    EXPECT_EQ(cg.planes.size(), 56U);
+    EXPECT_FALSE(cg.supports_direct_ane_kv);
+
+    std::uint64_t tail4_bytes = 0;
+    for (const CachePlaneSpec& pl : cg.planes) {
+      EXPECT_EQ(pl.order, CachePlaneOrder::kPageTokenHeadChannel);
+      EXPECT_EQ(pl.access, CacheStorageAccess::kPrivateGpu);
+      EXPECT_EQ(pl.encoding, Encoding::kF16);
+      EXPECT_EQ(pl.logical_page_tokens, 16U);
+      EXPECT_EQ(pl.rows_per_page, 16U);
+      EXPECT_EQ(pl.token_to_row_divisor, 1U);
+      EXPECT_EQ(pl.row_stride_bytes, 2048ULL);
+      EXPECT_EQ(pl.page_or_slot_stride_bytes, 32768ULL);
+      EXPECT_FALSE(pl.direct_ane_compatible);
+      tail4_bytes += 4ULL * pl.row_stride_bytes;
+    }
+    EXPECT_EQ(tail4_bytes, 448ULL * 1024ULL);
+
+    // With ANE direct FP16 capability enabled, planes switch to kSharedCpuGpu
+    // and direct_ane_compatible == true without changing logical page length.
+    testing::TestOnlyExecution::Options ane_opt;
+    AnePrefillCapability ane_cap{};
+    ane_cap.full_graph_coverage = true;
+    ane_cap.exports_all_state_to_metal = true;
+    ane_cap.exports_final_normalized_row = true;
+    ane_cap.masks_last_chunk_padding = true;
+    ane_cap.imports_prefix_from_metal = false;
+    ane_cap.direct_shared_backing = true;
+    ane_cap.supports_staged_transfer = true;
+    ane_cap.kv_output_encoding = Encoding::kF16;
+    ane_cap.kv_output_alignment = 256;
+    ane_cap.max_chunk_tokens = 256;
+    ane_cap.max_concurrent_predictions = 1;
+    ane_cap.supports_overlap_with_decode = true;
+    MeasuredPlacementEvidence ev{};
+    ev.prefers_ane_fresh = true;
+    ev.min_overlap_prompt_tokens = 64;
+    ev.max_overlap_prompt_tokens = 1024;
+    ane_cap.measured_evidence = ev;
+    ane_opt.ane_capability = std::move(ane_cap);
+    ExecutionRegistry ane_reg;
+    ane_reg.add(std::make_shared<testing::TestOnlyExecution>(ane_opt));
+    WorkloadSettings ws_ane = ws;
+    ws_ane.ane_prefill = AnePrefillPolicy::kEnabled;
+    const Assessment ane_a = assess(q3_06b, device_, ane_reg, ws_ane, ledger);
+    ASSERT_EQ(ane_a.status, Assessment::Status::kEligible);
+    ASSERT_TRUE(ane_a.plan.has_value());
+    const CachePoolGeometry& ane_cg = ane_a.plan->cache_geometry();
+    EXPECT_TRUE(ane_cg.supports_direct_ane_kv);
+    EXPECT_EQ(ane_cg.planes.size(), 56U);
+    for (const CachePlaneSpec& pl : ane_cg.planes) {
+      EXPECT_EQ(pl.access, CacheStorageAccess::kSharedCpuGpu);
+      EXPECT_TRUE(pl.direct_ane_compatible);
+    }
+    EXPECT_GT(ane_cg.transfer_resources.staging_slot_count, 0U);
+    EXPECT_GT(ane_cg.transfer_resources.staging_bytes_per_slot, 0ULL);
+    EXPECT_GT(ane_cg.transfer_resources.command_slot_count, 0U);
+    EXPECT_EQ(ane_a.plan->estimate().cache_transfer_bytes,
+              ane_cg.transfer_resources.dedicated_buffer_bytes);
+
+    // Staged ANE 32 MiB plan reuses planned kStaging scratch rather than
+    // double-charging staging in `cache_transfer_bytes`.
+    testing::TestOnlyExecution::Options staged_opt;
+    AnePrefillCapability staged_cap{};
+    staged_cap.full_graph_coverage = true;
+    staged_cap.exports_all_state_to_metal = true;
+    staged_cap.exports_final_normalized_row = true;
+    staged_cap.masks_last_chunk_padding = true;
+    staged_cap.imports_prefix_from_metal = false;
+    staged_cap.direct_shared_backing = false;
+    staged_cap.supports_staged_transfer = true;
+    staged_cap.kv_output_encoding = Encoding::kF16;
+    staged_cap.kv_output_alignment = 256;
+    staged_cap.max_chunk_tokens = 256;
+    staged_cap.max_concurrent_predictions = 1;
+    staged_cap.handoff_staging_bytes = 32ULL * kMiB;
+    staged_cap.supports_overlap_with_decode = true;
+    staged_cap.measured_evidence = ev;
+    staged_opt.ane_capability = std::move(staged_cap);
+    ExecutionRegistry staged_reg;
+    staged_reg.add(std::make_shared<testing::TestOnlyExecution>(staged_opt));
+    const Assessment staged_a =
+        assess(q3_06b, device_, staged_reg, ws_ane, ledger);
+    ASSERT_EQ(staged_a.status, Assessment::Status::kEligible);
+    ASSERT_TRUE(staged_a.plan.has_value());
+    const auto& staged_tr = staged_a.plan->cache_geometry().transfer_resources;
+    EXPECT_TRUE(staged_tr.uses_planned_scratch_staging);
+    EXPECT_GE(staged_tr.staging_bytes_per_slot, 32ULL * kMiB);
+    EXPECT_EQ(staged_a.plan->estimate().cache_transfer_bytes,
+              staged_tr.dedicated_buffer_bytes);
+    EXPECT_LT(staged_tr.dedicated_buffer_bytes, 32ULL * kMiB);
+  }
+
+  // 2. Gemma 4 hybrid geometry: global KV + sliding 1024 KV + shared-KV alias
+  //    counted once across planes and pool bytes.
+  {
+    auto g4 = models::AdapterRegistry::default_adapters().resolve(
+        testing::gemma4_full_schedule_description());
+    ASSERT_TRUE(g4) << g4.error().detail;
+    g4->max_context = 4096;
+    for (auto& st : g4->state) {
+      if (auto* sw = std::get_if<models::SlidingWindowKvState>(&st.geometry)) {
+        sw->window_tokens = 1024;
+      }
+    }
+    // Add one explicit shared-KV semantic alias (Gemma 4 shared KV layer) so
+    // we verify alias collapse charges its planes and pool bytes only once.
+    std::optional<std::uint32_t> first_global_id;
+    std::uint32_t max_state_id = 0;
+    for (const auto& st : g4->state) {
+      max_state_id = std::max(max_state_id, st.id);
+      if (!first_global_id.has_value() &&
+          std::holds_alternative<models::FullHistoryKvState>(st.geometry)) {
+        first_global_id = st.id;
+      }
+    }
+    ASSERT_TRUE(first_global_id.has_value());
+    models::StateSpec shared_alias;
+    for (const auto& st : g4->state) {
+      if (st.id == *first_global_id) {
+        shared_alias = st;
+        break;
+      }
+    }
+    shared_alias.id = max_state_id + 1U;
+    shared_alias.alias_of_state = first_global_id;
+    g4->state.push_back(shared_alias);
+
+    std::size_t non_alias_kv = 0;
+    bool has_alias = false;
+    for (const auto& st : g4->state) {
+      if (st.alias_of_state.has_value()) {
+        has_alias = true;
+      } else if (std::holds_alternative<models::FullHistoryKvState>(
+                     st.geometry) ||
+                 std::holds_alternative<models::SlidingWindowKvState>(
+                     st.geometry)) {
+        ++non_alias_kv;
+      }
+    }
+    EXPECT_TRUE(has_alias);
+
+    WorkloadSettings ws = settings(512 * kMiB, 2, 1025);
+    ws.max_batch_tokens = 256;
+    const Assessment g4_a = assess(*g4, device_, registry_, ws, ledger);
+    ASSERT_EQ(g4_a.status, Assessment::Status::kEligible);
+    ASSERT_TRUE(g4_a.plan.has_value());
+    const CachePoolGeometry& cg = g4_a.plan->cache_geometry();
+    std::size_t kv_planes = 0;
+    const PhysicalStateGroup* global_grp = nullptr;
+    const PhysicalStateGroup* sliding_grp = nullptr;
+    for (const PhysicalStateGroup& g : cg.physical_groups) {
+      if (g.kind == CachePhysicalGroupKind::kFullHistoryPages) {
+        global_grp = &g;
+      } else if (g.kind == CachePhysicalGroupKind::kSlidingWindowPages) {
+        sliding_grp = &g;
+      }
+    }
+    for (const CachePlaneSpec& p : cg.planes) {
+      if (p.kind == CachePlaneKind::kKey || p.kind == CachePlaneKind::kValue) {
+        ++kv_planes;
+      }
+    }
+    ASSERT_NE(global_grp, nullptr);
+    ASSERT_NE(sliding_grp, nullptr);
+    EXPECT_NE(global_grp->group_id, sliding_grp->group_id);
+    // Alias owners are collapsed: exactly 2 planes (K+V) per non-alias KV
+    // owner.
+    EXPECT_EQ(kv_planes, non_alias_kv * 2U);
+    EXPECT_EQ(sliding_grp->window_tokens, 1024ULL);
+    // At context 1025 with overlap, sliding min_live_per_sequence >= 65.
+    EXPECT_GE(sliding_grp->min_live_per_sequence, 65U);
+  }
+
+  // 3. Qwen4 MoE hybrid: full KV + 4:1 compressed index share kFullHistoryPages
+  //    physical group; fixed checkpoints funded explicitly by
+  //    gpu_retained_checkpoint_slots and NOT by max_cache_entries.
+  {
+    auto q4 = models::AdapterRegistry::default_adapters().resolve(
+        testing::qwen4_full_schedule_description());
+    ASSERT_TRUE(q4) << q4.error().detail;
+
+    WorkloadSettings ws0 = settings(512 * kMiB, 2, 256);
+    ws0.max_cache_entries = 16;
+    ws0.gpu_retained_checkpoint_slots = 0;
+    const Assessment a0 = assess(*q4, device_, registry_, ws0, ledger);
+    ASSERT_EQ(a0.status, Assessment::Status::kEligible);
+    ASSERT_TRUE(a0.plan.has_value());
+
+    WorkloadSettings ws_entries = ws0;
+    ws_entries.max_cache_entries = 256;
+    const Assessment a_entries =
+        assess(*q4, device_, registry_, ws_entries, ledger);
+    ASSERT_EQ(a_entries.status, Assessment::Status::kEligible);
+    ASSERT_TRUE(a_entries.plan.has_value());
+
+    WorkloadSettings ws_ckpt = ws0;
+    ws_ckpt.gpu_retained_checkpoint_slots = 4;
+    const Assessment a_ckpt = assess(*q4, device_, registry_, ws_ckpt, ledger);
+    ASSERT_EQ(a_ckpt.status, Assessment::Status::kEligible);
+    ASSERT_TRUE(a_ckpt.plan.has_value());
+
+    auto find_fixed =
+        [](const CachePoolGeometry& cg) -> const PhysicalStateGroup* {
+      for (const auto& g : cg.physical_groups) {
+        if (g.kind == CachePhysicalGroupKind::kFixedCheckpointSlots) {
+          return &g;
+        }
+      }
+      return nullptr;
+    };
+    const auto* f0 = find_fixed(a0.plan->cache_geometry());
+    const auto* f_entries = find_fixed(a_entries.plan->cache_geometry());
+    const auto* f_ckpt = find_fixed(a_ckpt.plan->cache_geometry());
+    ASSERT_NE(f0, nullptr);
+    ASSERT_NE(f_entries, nullptr);
+    ASSERT_NE(f_ckpt, nullptr);
+
+    // Changing max_cache_entries must NOT fund extra GPU checkpoint slots.
+    EXPECT_EQ(f0->working_slot_count, 2U);
+    EXPECT_EQ(f0->retained_checkpoint_slot_count, 0U);
+    EXPECT_EQ(f0->capacity_count, 2U);
+    EXPECT_EQ(f_entries->capacity_count, f0->capacity_count);
+    EXPECT_EQ(a_entries.plan->cache_geometry().total_retained_checkpoint_bytes,
+              0ULL);
+
+    // Explicit gpu_retained_checkpoint_slots=4 funds exactly 4 GPU checkpoint
+    // slots (2 working + 4 retained = 6 total).
+    EXPECT_EQ(f_ckpt->working_slot_count, 2U);
+    EXPECT_EQ(f_ckpt->retained_checkpoint_slot_count, 4U);
+    EXPECT_EQ(f_ckpt->capacity_count, 6U);
+    EXPECT_GT(a_ckpt.plan->cache_geometry().total_retained_checkpoint_bytes,
+              0ULL);
+
+    // Full-history KV and 4:1 compressed index share the same kFullHistoryPages
+    // physical group.
+    std::optional<std::uint32_t> kv_gid;
+    std::optional<std::uint32_t> idx_gid;
+    for (const CachePlaneSpec& p : a_ckpt.plan->cache_geometry().planes) {
+      if (p.kind == CachePlaneKind::kKey) {
+        kv_gid = p.physical_group_id;
+      } else if (p.kind == CachePlaneKind::kCompressedIndexKey) {
+        idx_gid = p.physical_group_id;
+        EXPECT_EQ(p.token_to_row_divisor, 4U);
+        EXPECT_EQ(p.rows_per_page, 4U);
+      }
+    }
+    ASSERT_TRUE(kv_gid.has_value());
+    ASSERT_TRUE(idx_gid.has_value());
+    EXPECT_EQ(*kv_gid, *idx_gid);
+  }
+}
+
+// Contract: format v9 persists and reloads CachePoolGeometry identically,
+// rejects authentic previous-writer plan-v8 stores until reconfigured, and
+// changes PreparedStateLayout::layout_digest on structural geometry changes
+// while preserving PreparedStateLayout across worker_limit capacity resizing.
+TEST_F(PlannerTest,
+       FormatV9CacheGeometryPersistsRejectsPlanV8AndDigestsStructuralChanges) {
+  constexpr std::uint64_t kMiB = 1ULL << 20;
+  const ReservationLedger ledger(16 * kGiB, 8 * kGiB);
+
+  // 1. Authentic previous-writer v8 store fixture rejected until reconfigured.
+  {
+    const testing::TempDir v8_dir;
+    std::filesystem::copy(
+        std::filesystem::path(METALLM_FIXTURE_DIR) / "plan-v8", v8_dir.path(),
+        std::filesystem::copy_options::recursive);
+    models::ModelStore v8_store = testing::open_store(v8_dir.path());
+    auto arts = v8_store.list();
+    ASSERT_TRUE(arts && arts->size() == 1U);
+    const models::ArtifactId id = arts->front();
+    models::ModelCatalog v8_cat(v8_store,
+                                models::AdapterRegistry::default_adapters(),
+                                models::ParseLimits{});
+    auto readiness = inspect_configuration_readiness(
+        v8_store, id, models::ModelSelection{}, device_, &registry_);
+    ASSERT_TRUE(readiness) << readiness.error().detail;
+    EXPECT_EQ(readiness->status, ConfigurationReadiness::Status::kIncompatible);
+
+    auto loaded_stale = v8_cat.load_configuration(id, models::ModelSelection{},
+                                                  device_, registry_, false);
+    ASSERT_FALSE(loaded_stale.has_value());
+    EXPECT_EQ(loaded_stale.error().code, ErrorCode::kInconsistent);
+
+    WorkloadSettings ws = settings(64 * kMiB, 2, 64);
+    ws.gpu_retained_checkpoint_slots = 2;
+    ws.extra_paged_cache_pages = 8;
+    auto rebuilt = v8_cat.configure(id, models::ModelSelection{}, device_,
+                                    registry_, ws, std::stop_token{});
+    if (!rebuilt || !rebuilt->plan.has_value()) {
+      FAIL() << (rebuilt ? "missing rebuilt plan" : rebuilt.error().detail);
+      return;
+    }
+    const ExecutionPlan& rebuilt_plan = *rebuilt->plan;
+
+    models::ModelStore reopened = testing::open_store(v8_dir.path());
+    const models::ModelCatalog reopened_cat(
+        reopened, models::AdapterRegistry::default_adapters(),
+        models::ParseLimits{});
+    auto reloaded = reopened_cat.load_configuration(
+        id, models::ModelSelection{}, device_, registry_, false);
+    ASSERT_TRUE(reloaded) << reloaded.error().detail;
+    EXPECT_EQ(reloaded->cache_geometry(), rebuilt_plan.cache_geometry());
+    EXPECT_EQ(reloaded->settings().gpu_retained_checkpoint_slots, 2U);
+    EXPECT_EQ(reloaded->settings().extra_paged_cache_pages, 8U);
+  }
+
+  // 2. Structural digest changes vs capacity resize invariance.
+  const WorkloadSettings ws_2 = settings(64 * kMiB, 2, 64);
+  const WorkloadSettings ws_4 = settings(128 * kMiB, 4, 64);
+  const Assessment a_w2 = assess(*model_, device_, registry_, ws_2, ledger);
+  const Assessment a_w4 = assess(*model_, device_, registry_, ws_4, ledger);
+  ASSERT_EQ(a_w2.status, Assessment::Status::kEligible);
+  ASSERT_EQ(a_w4.status, Assessment::Status::kEligible);
+  if (!a_w2.plan.has_value() || !a_w4.plan.has_value()) {
+    FAIL() << "expected eligible plans for resize invariance check";
+    return;
+  }
+  const LoadPlan& plan_w2 = *a_w2.plan;
+  const LoadPlan& plan_w4 = *a_w4.plan;
+  EXPECT_EQ(plan_w2.state_layout(), plan_w4.state_layout());
+  EXPECT_NE(plan_w2.cache_geometry(), plan_w4.cache_geometry());
+
+  // Changing encoding (F16 -> BF16) changes structural layout_digest.
+  testing::TestOnlyExecution::Options bf16_opt;
+  bf16_opt.state_builder = [](const models::ResolvedModel& m) {
+    std::vector<StateRequirement> reqs;
+    for (const auto& st : m.state) {
+      StateRequirement r{};
+      r.state_id = st.id;
+      r.owner_id = st.alias_of_state.value_or(st.id);
+      r.alias_of_state_id = st.alias_of_state;
+      r.encoding = Encoding::kBF16;
+      r.alignment = 256;
+      if (const auto* kv =
+              std::get_if<models::FullHistoryKvState>(&st.geometry)) {
+        const std::uint64_t row_bytes =
+            static_cast<std::uint64_t>(kv->key_value_heads) *
+            static_cast<std::uint64_t>(kv->key_dimension +
+                                       kv->value_dimension) *
+            2ULL;
+        r.retention = FullHistoryStateAllocation{
+            .bytes_per_block = row_bytes * 16ULL, .block_tokens = 16};
+      }
+      reqs.push_back(r);
+    }
+    return reqs;
+  };
+  ExecutionRegistry bf16_reg;
+  bf16_reg.add(std::make_shared<testing::TestOnlyExecution>(bf16_opt));
+  const Assessment a_bf16 = assess(*model_, device_, bf16_reg, ws_2, ledger);
+  ASSERT_EQ(a_bf16.status, Assessment::Status::kEligible);
+  if (!a_bf16.plan.has_value()) {
+    FAIL() << "expected eligible BF16 plan";
+    return;
+  }
+  EXPECT_NE(plan_w2.state_layout().layout_digest,
+            a_bf16.plan->state_layout().layout_digest);
+
+  // Changing storage access (kPrivateGpu -> kSharedCpuGpu) changes digest.
+  testing::TestOnlyExecution::Options shared_opt;
+  AnePrefillCapability shared_cap{};
+  shared_cap.full_graph_coverage = true;
+  shared_cap.exports_all_state_to_metal = true;
+  shared_cap.exports_final_normalized_row = true;
+  shared_cap.masks_last_chunk_padding = true;
+  shared_cap.direct_shared_backing = true;
+  shared_cap.kv_output_encoding = Encoding::kF16;
+  shared_cap.max_chunk_tokens = 64;
+  shared_cap.supports_overlap_with_decode = true;
+  MeasuredPlacementEvidence shared_ev{};
+  shared_ev.prefers_ane_fresh = true;
+  shared_cap.measured_evidence = shared_ev;
+  shared_opt.ane_capability = std::move(shared_cap);
+  ExecutionRegistry shared_reg;
+  shared_reg.add(std::make_shared<testing::TestOnlyExecution>(shared_opt));
+  WorkloadSettings ws_shared = ws_2;
+  ws_shared.ane_prefill = AnePrefillPolicy::kEnabled;
+  const Assessment a_shared =
+      assess(*model_, device_, shared_reg, ws_shared, ledger);
+  ASSERT_EQ(a_shared.status, Assessment::Status::kEligible);
+  if (!a_shared.plan.has_value()) {
+    FAIL() << "expected eligible shared ANE plan";
+    return;
+  }
+  EXPECT_NE(plan_w2.state_layout().layout_digest,
+            a_shared.plan->state_layout().layout_digest);
+}
+
+TEST_F(PlannerTest,
+       StagedSplitSlotFeasibilityAndMultiRowBatchTransferBudgeting) {
+  constexpr std::uint64_t kMiB = 1ULL << 20;
+  ReservationLedger ledger(32 * kGiB, 16 * kGiB);
+
+  // 1. Qwen3-0.6B geometry (56 FP16 planes -> 28 MiB per 256-row chunk):
+  //    32 MiB handoff staging with 1 slot fits (32 MiB >= 28 MiB); splitting
+  //    32 MiB across 2 slots (16 MiB/slot) is infeasible and must be
+  //    disqualified during planning rather than advertising an impossible
+  //    route.
+  models::ResolvedModel q3 = *model_;
+  q3.max_context = 512;
+  q3.hidden_size = 1024;
+  q3.state.clear();
+  for (std::uint32_t layer = 0; layer < 28U; ++layer) {
+    models::StateSpec st{};
+    st.id = layer + 1U;
+    st.layer = layer;
+    st.role = models::StateRole::kKeyValueCache;
+    st.geometry = models::FullHistoryKvState{
+        .key_value_heads = 8,
+        .key_dimension = 128,
+        .value_dimension = 128,
+        .distinct_k_and_v = true,
+    };
+    q3.state.push_back(std::move(st));
+  }
+
+  auto make_staged_reg = [](std::uint32_t slots) {
+    testing::TestOnlyExecution::Options opt;
+    AnePrefillCapability cap{};
+    cap.full_graph_coverage = true;
+    cap.exports_all_state_to_metal = true;
+    cap.exports_final_normalized_row = true;
+    cap.masks_last_chunk_padding = true;
+    cap.direct_shared_backing = false;
+    cap.supports_staged_transfer = true;
+    cap.handoff_staging_bytes = 32 * kMiB;
+    cap.staging_slots = slots;
+    cap.kv_output_encoding = Encoding::kF16;
+    cap.kv_output_alignment = 256;
+    cap.max_chunk_tokens = 256;
+    cap.max_concurrent_predictions = 1;
+    cap.supports_overlap_with_decode = true;
+    MeasuredPlacementEvidence ev{};
+    ev.prefers_ane_fresh = true;
+    cap.measured_evidence = ev;
+    opt.ane_capability = std::move(cap);
+    ExecutionRegistry reg;
+    reg.add(std::make_shared<testing::TestOnlyExecution>(opt));
+    return reg;
+  };
+
+  WorkloadSettings ws_en = settings(256 * kMiB, 2, 512);
+  ws_en.max_batch_tokens = 256;
+  ws_en.ane_prefill = AnePrefillPolicy::kEnabled;
+
+  // Single 32 MiB slot qualifies and reuses planned scratch staging.
+  const ExecutionRegistry reg_s1 = make_staged_reg(1U);
+  const Assessment a_s1 = assess(q3, device_, reg_s1, ws_en, ledger);
+  ASSERT_EQ(a_s1.status, Assessment::Status::kEligible);
+  if (!a_s1.plan.has_value()) {
+    FAIL() << "expected eligible single-slot 32 MiB staged plan";
+    return;
+  }
+  const LoadPlan& plan_s1 = *a_s1.plan;
+  EXPECT_TRUE(plan_s1.cache_geometry().supports_staged_ane_kv);
+  EXPECT_TRUE(
+      plan_s1.cache_geometry().transfer_resources.uses_planned_scratch_staging);
+  EXPECT_GE(plan_s1.cache_geometry().transfer_resources.staging_bytes_per_slot,
+            56ULL * 256ULL * 2048ULL);
+
+  // Split 2x16 MiB slots cannot hold a 28 MiB chunk -> kEnabled is ineligible.
+  const ExecutionRegistry reg_s2 = make_staged_reg(2U);
+  const Assessment a_s2_en = assess(q3, device_, reg_s2, ws_en, ledger);
+  EXPECT_EQ(a_s2_en.status, Assessment::Status::kIneligible);
+  EXPECT_FALSE(a_s2_en.plan.has_value());
+
+  // Under kAuto, split 2x16 MiB slots fall back cleanly to Metal without
+  // advertising staged ANE KV, and budget full dedicated staging.
+  WorkloadSettings ws_auto = ws_en;
+  ws_auto.ane_prefill = AnePrefillPolicy::kAuto;
+  const Assessment a_s2_auto = assess(q3, device_, reg_s2, ws_auto, ledger);
+  ASSERT_EQ(a_s2_auto.status, Assessment::Status::kEligible);
+  if (!a_s2_auto.plan.has_value()) {
+    FAIL() << "expected eligible Metal fallback plan under kAuto";
+    return;
+  }
+  const LoadPlan& plan_s2_auto = *a_s2_auto.plan;
+  EXPECT_EQ(plan_s2_auto.prefill_preview().selected_fresh_target,
+            ExecutionTarget::kMetal);
+  EXPECT_FALSE(plan_s2_auto.cache_geometry().supports_staged_ane_kv);
+  EXPECT_FALSE(plan_s2_auto.cache_geometry()
+                   .transfer_resources.uses_planned_scratch_staging);
+  EXPECT_GE(
+      plan_s2_auto.cache_geometry().transfer_resources.staging_bytes_per_slot,
+      56ULL * 256ULL * 2048ULL);
+
+  // 2. Two-worker Qwen4 model-scale fixed + paged workload remains eligible
+  //    at the configured two workers under the planned budget without assuming
+  //    internal staging-slot packing or descriptor multiplicity.
+  models::ResolvedModel q4 = *model_;
+  q4.max_context = 512;
+  q4.state.clear();
+  std::uint32_t sid = 1U;
+  for (std::uint32_t l = 0; l < 10U; ++l) {
+    models::StateSpec kv{};
+    kv.id = sid++;
+    kv.layer = l;
+    kv.role = models::StateRole::kKeyValueCache;
+    kv.geometry = models::FullHistoryKvState{
+        .key_value_heads = 2, .key_dimension = 256, .value_dimension = 256};
+    q4.state.push_back(std::move(kv));
+  }
+  for (std::uint32_t l = 0; l < 30U; ++l) {
+    models::StateSpec rec{};
+    rec.id = sid++;
+    rec.layer = 10U + l;
+    rec.role = models::StateRole::kRecurrentMatrix;
+    rec.geometry = models::FixedTensorState{
+        .shape = {32, 128, 128}, .preferred_encoding = Encoding::kF32};
+    q4.state.push_back(std::move(rec));
+    models::StateSpec conv{};
+    conv.id = sid++;
+    conv.layer = 10U + l;
+    conv.role = models::StateRole::kConvolutionHistory;
+    conv.geometry = models::FixedTensorState{
+        .shape = {8192, 4}, .preferred_encoding = Encoding::kBF16};
+    q4.state.push_back(std::move(conv));
+  }
+  WorkloadSettings ws_q4 = settings(2 * kGiB, 2, 32);
+  ws_q4.max_context_tokens = 256;
+  ws_q4.gpu_retained_checkpoint_slots = 4;
+  const Assessment a_q4 = assess(q4, device_, registry_, ws_q4, ledger);
+  ASSERT_EQ(a_q4.status, Assessment::Status::kEligible);
+  if (!a_q4.plan.has_value()) {
+    FAIL() << "expected eligible Qwen4 plan";
+    return;
+  }
+  const LoadPlan& q4_plan = *a_q4.plan;
+  EXPECT_EQ(q4_plan.max_sequences(), 2U);
+  EXPECT_EQ(q4_plan.max_context_tokens(), 256U);
+  EXPECT_LE(q4_plan.estimate().state_bytes, ws_q4.cache_budget_bytes);
+
+  // Under a ledger matching the planned budget, the configured two-worker
+  // workload remains eligible and reservable; strictly below the planned peak
+  // it is rejected.
+  ReservationLedger exact_ledger(q4_plan.estimate().peak_bytes(),
+                                 q4_plan.estimate().metal_peak());
+  const Assessment a_q4_exact =
+      assess(q4, device_, registry_, ws_q4, exact_ledger);
+  ASSERT_EQ(a_q4_exact.status, Assessment::Status::kEligible);
+  if (!a_q4_exact.plan.has_value()) {
+    FAIL() << "expected eligible Qwen4 plan at planned budget";
+    return;
+  }
+  EXPECT_EQ(a_q4_exact.plan->max_sequences(), 2U);
+  auto q4_res = exact_ledger.reserve(*a_q4_exact.plan);
+  ASSERT_TRUE(q4_res) << q4_res.error().detail;
+
+  ReservationLedger tight_ledger(q4_plan.estimate().peak_bytes() - 1ULL,
+                                 q4_plan.estimate().metal_peak());
+  const Assessment a_q4_tight =
+      assess(q4, device_, registry_, ws_q4, tight_ledger);
+  EXPECT_EQ(a_q4_tight.status, Assessment::Status::kIneligible);
+  EXPECT_FALSE(a_q4_tight.plan.has_value());
 }
 
 }  // namespace

@@ -46,10 +46,19 @@
 #include "core/alloc_diag.hpp"
 #include "metallm/inference/scheduler.hpp"
 #include "metallm/inference/session.hpp"
+#include "metallm/metal/runtime.hpp"
 #include "metallm/models/adapter.hpp"
 #include "metallm/models/store.hpp"
+#include "metallm/runtime/planner.hpp"
+#include "metallm/runtime/preparation.hpp"
 #include "metallm/tokenizer/tokenizer.hpp"
 #include "support/fixtures.hpp"
+#include "support/gemma4_fixture.hpp"
+#include "support/metal_cache_test_producer.hpp"
+#include "support/minimal_tokenizer_fixture.hpp"
+#include "support/qwen3_fixture.hpp"
+#include "support/qwen4_fixture.hpp"
+#include "support/test_execution.hpp"
 
 namespace diag = metallm::diag;
 namespace testing = metallm::testing;
@@ -71,6 +80,8 @@ using metallm::inference::EngineConfig;
 using metallm::inference::FinishReason;
 using metallm::inference::GenerationOptions;
 using metallm::inference::InferenceEngine;
+using metallm::inference::PhysicalCheckpointSlot;
+using metallm::inference::PhysicalGroupPages;
 using metallm::inference::SequenceCachePool;
 using metallm::inference::SequenceCacheUpdate;
 using metallm::inference::SessionOptions;
@@ -104,6 +115,8 @@ namespace fs = std::filesystem;
 namespace {
 
 thread_local bool g_in_alloc_hook = false;
+std::atomic<std::uint64_t> g_cpp_new_calls{0};
+std::atomic<std::uint64_t> g_cpp_new_bytes{0};
 
 }  // namespace
 
@@ -120,6 +133,11 @@ void* operator new(std::size_t sz) {
   const bool top = !g_in_alloc_hook;
   if (top) {
     g_in_alloc_hook = true;
+    if (diag::window_active() &&
+        diag::current_context().owner == diag::AllocOwner::kMetallm) {
+      g_cpp_new_calls.fetch_add(1, std::memory_order_relaxed);
+      g_cpp_new_bytes.fetch_add(sz, std::memory_order_relaxed);
+    }
     diag::record_host_alloc(sz);
   }
   void* p = std::malloc(sz == 0 ? 1 : sz);
@@ -134,6 +152,11 @@ void* operator new(std::size_t sz, std::align_val_t al) {
   const bool top = !g_in_alloc_hook;
   if (top) {
     g_in_alloc_hook = true;
+    if (diag::window_active() &&
+        diag::current_context().owner == diag::AllocOwner::kMetallm) {
+      g_cpp_new_calls.fetch_add(1, std::memory_order_relaxed);
+      g_cpp_new_bytes.fetch_add(sz, std::memory_order_relaxed);
+    }
     diag::record_host_alloc(sz);
   }
   void* p = nullptr;
@@ -547,11 +570,60 @@ struct HarnessState {
       }
     }
   }
+  // Reports a live Metal 4 GPU scenario using the same attribution rule as
+  // `metal_segment_diag`: enforces 0 C++ operator new calls across ALL threads,
+  // 0 metallm allocations across all instrumented phases, and 0 device backing
+  // allocations, while reporting Apple Metal's internal GCD completion-thread
+  // C allocations (`kUnattributed`) separately.
+  void report_gpu(std::string_view label, const diag::AllocSnapshot& snap,
+                  std::uint64_t cpp_new_calls, std::uint64_t cpp_new_bytes,
+                  bool outcome_ok, std::string_view outcome_detail) {
+    std::uint64_t phase_calls = 0;
+    std::uint64_t phase_bytes = 0;
+    std::uint64_t bg_calls = 0;
+    std::uint64_t bg_bytes = 0;
+    std::uint64_t fw_calls = 0;
+    std::uint64_t fw_bytes = 0;
+    std::uint64_t dev_calls = 0;
+    std::uint64_t dev_bytes = 0;
+    for (std::size_t p = 0; p < diag::kPhaseCount; ++p) {
+      const auto& m = snap.by_owner_phase[0][p];
+      const auto& f = snap.by_owner_phase[1][p];
+      if (p == static_cast<std::size_t>(diag::AllocPhase::kUnattributed)) {
+        bg_calls += m.alloc_calls;
+        bg_bytes += m.alloc_bytes;
+      } else {
+        phase_calls += m.alloc_calls;
+        phase_bytes += m.alloc_bytes;
+      }
+      fw_calls += f.alloc_calls;
+      fw_bytes += f.alloc_bytes;
+      dev_calls += m.device_alloc_calls;
+      dev_bytes += m.device_alloc_bytes;
+    }
+    const bool alloc_ok = (cpp_new_calls == 0 && phase_calls == 0 &&
+                           dev_calls == 0 && dev_bytes == 0);
+    const bool ok = alloc_ok && outcome_ok;
+    if (ok) {
+      ++passed;
+    } else {
+      ++failed;
+    }
+    std::cout << (ok ? "[PASS] " : "[FAIL] ") << label << "\n"
+              << "  metallm_phases=" << phase_calls << "/" << phase_bytes
+              << "B | cpp_new=" << cpp_new_calls << "/" << cpp_new_bytes
+              << "B | framework=" << fw_calls << "/" << fw_bytes
+              << "B | metal_gcd_bg=" << bg_calls << "/" << bg_bytes
+              << "B | device=" << dev_calls << "/" << dev_bytes
+              << "B | outcome=" << outcome_detail << "\n";
+  }
 };
 
 template <typename Fn>
 diag::AllocSnapshot measure_scenario(Fn&& fn) {
   diag::reset_stats();
+  g_cpp_new_calls.store(0, std::memory_order_relaxed);
+  g_cpp_new_bytes.store(0, std::memory_order_relaxed);
   diag::set_current_context(
       diag::DiagContext{.owner = diag::AllocOwner::kCaller,
                         .phase = diag::AllocPhase::kUnattributed,
@@ -2241,6 +2313,689 @@ void run_scheduler_suite(HarnessState& hs, std::string_view tag,
   }
 }
 
+void run_cache_memory_layout_diag_suite(
+    HarnessState& hs, std::vector<char>& read_buf,
+    const std::shared_ptr<const PreparedTokenizer>& q4_tok) {
+  namespace rt = metallm::runtime;
+  namespace models = metallm::models;
+  constexpr std::uint64_t kMiB = 1ULL << 20U;
+  constexpr std::uint64_t kGiB = 1ULL << 30U;
+
+  // Helper: deterministic 28-layer Qwen3-0.6B model backed by a temp store.
+  auto make_qwen3_06b = [](models::ModelStore& store) {
+    testing::Qwen3Shape shape;
+    shape.context = 4096;
+    shape.vocabulary = 262;
+    shape.include_tokenizer = false;
+    auto files = testing::qwen3_safetensors(shape);
+    files.push_back(testing::InMemoryFile{
+        "tokenizer.json",
+        testing::to_bytes(testing::minimal_qwen3_tokenizer_json())});
+    files.push_back(testing::InMemoryFile{
+        "tokenizer_config.json",
+        testing::to_bytes(testing::minimal_qwen3_tokenizer_config_json())});
+    const auto id = testing::publish_files(store, files).manifest().id;
+    auto idx = models::describe(store, id, models::ParseLimits{}).value();
+    auto resolved =
+        AdapterRegistry::default_adapters().resolve(*idx.inspection).value();
+    resolved.max_context = 4096;
+    resolved.hidden_size = 1024;
+    resolved.tokenizer.eos_tokens = {258U};
+    resolved.tokenizer.bos_token.reset();
+    resolved.tokenizer.pad_token = 256U;
+    resolved.state.clear();
+    for (std::uint32_t layer = 0; layer < 28U; ++layer) {
+      models::StateSpec st{};
+      st.id = layer + 1U;
+      st.layer = layer;
+      st.role = models::StateRole::kKeyValueCache;
+      st.geometry = models::FullHistoryKvState{
+          .key_value_heads = 8,
+          .key_dimension = 128,
+          .value_dimension = 128,
+          .distinct_k_and_v = true,
+      };
+      resolved.state.push_back(std::move(st));
+    }
+    return resolved;
+  };
+
+  // A. Device-backed Qwen4 multi-group checkpoint capture, pinning, LRU
+  //    eviction under pressure, and recovery/reuse after pin release on a real
+  //    prepared Metal 4 GPU pool + production `create_cache_batch_executor`.
+  if (auto dev = rt::query_default_device(); dev.has_value()) {
+    testing::TempDir tmp;
+    auto store = testing::open_store(tmp.path());
+    testing::Qwen4Shape q4s{};
+    q4s.context = 512;
+    const auto q4_id =
+        testing::publish_files(store, testing::qwen4_safetensors(q4s))
+            .manifest()
+            .id;
+    auto q4_idx = models::describe(store, q4_id, models::ParseLimits{}).value();
+    auto q4_model =
+        AdapterRegistry::default_adapters().resolve(*q4_idx.inspection).value();
+    q4_model.tokenizer.eos_tokens = {258U};
+    q4_model.tokenizer.bos_token.reset();
+    q4_model.tokenizer.pad_token = 256U;
+
+    testing::TestOnlyExecution impl;
+    rt::ExecutionRegistry reg;
+    reg.add(std::shared_ptr<const rt::ExecutionImplementation>(
+        &impl, [](const rt::ExecutionImplementation*) {}));
+    rt::WorkloadSettings ws{};
+    ws.cache_budget_bytes = 256ULL * kMiB;
+    ws.worker_limit = 2;
+    ws.reserved_sessions = 8;
+    ws.max_context_tokens = 256;
+    ws.max_batch_tokens = 32;
+    ws.gpu_retained_checkpoint_slots = 4;
+    rt::ReservationLedger ledger(16ULL * kGiB, 12ULL * kGiB);
+    auto a = rt::assess(q4_model, *dev, reg, ws, ledger, q4_tok->resources());
+    if (!a.plan.has_value()) {
+      throw std::runtime_error("Qwen4 alloc_diag assessment ineligible");
+    }
+    const rt::LoadPlan& plan = *a.plan;
+    auto res = ledger.reserve(plan).value();
+    auto prepared = rt::prepare(q4_model, plan, std::move(res), impl, store,
+                                std::stop_token{})
+                        .value();
+    auto q4_rt = metallm::metal::MetalCacheRuntime::create(prepared).value();
+    std::uint32_t q4_paged_gid = 0;
+    for (const auto& pg : plan.cache_geometry().physical_groups) {
+      if (pg.kind == rt::CachePhysicalGroupKind::kFullHistoryPages) {
+        q4_paged_gid = pg.group_id;
+        break;
+      }
+    }
+    Encoding q4_native_enc = Encoding::kF16;
+    for (const auto& pl : prepared->cache_planes()) {
+      if (pl.physical_group_id == q4_paged_gid) {
+        q4_native_enc = pl.encoding;
+        break;
+      }
+    }
+    auto q4_prod = std::make_shared<testing::ControlledCacheRowProducer>(
+        testing::ControlledCacheRowProducer::Config{
+            .prepared_model = prepared,
+            .scripted_tokens = {65U, 66U, 258U},
+            .staged_encoding = q4_native_enc});
+    auto q4_exec =
+        metallm::metal::create_cache_batch_executor(q4_rt, q4_prod).value();
+    auto pool = std::make_shared<SequenceCachePool>(SequenceCachePool::Config{
+        .max_entries = 16,
+        .max_tokens_per_entry = 256,
+        .max_state_owners =
+            std::max<std::size_t>(plan.state_layout().owners.size(), 1U),
+        .max_checkpoints_per_owner = 8});
+    EngineConfig q4_ecfg{};
+    q4_ecfg.model = q4_model;
+    q4_ecfg.tokenizer = q4_tok;
+    q4_ecfg.prepared_model = prepared;
+    q4_ecfg.cache_pool = pool;
+    q4_ecfg.batch_executor = q4_exec;
+    auto q4_eng = InferenceEngine::create(std::move(q4_ecfg)).value();
+
+    // Pre-open sessions and warm up one turn so framework/Metal one-time init
+    // completes before steady-state allocation measurement.
+    auto s_warm = q4_eng->open_session({}).value();
+    auto s_pin = q4_eng->open_session({}).value();
+    auto s_churn_a = q4_eng->open_session({}).value();
+    auto s_churn_b = q4_eng->open_session({}).value();
+    auto s_churn_c = q4_eng->open_session({}).value();
+    auto s_recover = q4_eng->open_session({}).value();
+    std::array<char, 256> q4_read_buf{};
+    GenerationOptions q4_gopts{};
+    q4_gopts.max_output_tokens = 4;
+    q4_gopts.known_branch_point = 19ULL;
+
+    auto make_q4_user = [](std::string_view text) {
+      PromptMessage pm{};
+      pm.role = MessageRole::kUser;
+      pm.content = text;
+      return pm;
+    };
+    const PromptMessage p_pin =
+        make_q4_user("qwen4-device-backed-pinned-ckpt-0123456789");
+    const PromptMessage p_a =
+        make_q4_user("qwen4-device-backed-churn-alpha-0123456789");
+    const PromptMessage p_b =
+        make_q4_user("qwen4-device-backed-churn-betaz-9876543210");
+    const PromptMessage p_c =
+        make_q4_user("qwen4-device-backed-churn-gamma-1122334455");
+    const PromptMessage p_rec =
+        make_q4_user("qwen4-device-backed-recover-slot-5555555555");
+
+    // Warm-up turn to prime framework/Metal pipeline caches.
+    {
+      auto rw = s_warm->submit(p_rec, q4_gopts).value();
+      while (rw.next_output(q4_read_buf)) {
+      }
+      (void)rw.wait();
+      s_warm->close();
+      (void)pool->evict_idle();
+    }
+
+    bool ok = true;
+    std::uint64_t pinned_handle_id = 0;
+    std::uint64_t recovered_handle_id = 0;
+    bool pinned_had_19 = false;
+    bool recovered_had_19 = false;
+    auto snap = measure_scenario([&] {
+      // 1. Real GPU turn captures checkpoint 19 into a device-backed slot; pin
+      //    it so LRU eviction under pressure cannot reclaim its physical slots.
+      {
+        auto r_pin = s_pin->submit(p_pin, q4_gopts).value();
+        while (r_pin.next_output(q4_read_buf)) {
+        }
+        const auto& res_pin = r_pin.wait();
+        if (!res_pin.turn_committed || !s_pin->cache_handle_id().has_value()) {
+          ok = false;
+          return;
+        }
+      }
+      pinned_handle_id = *s_pin->cache_handle_id();
+      auto pin_guard = pool->pin(pinned_handle_id);
+      if (!pin_guard) {
+        ok = false;
+        return;
+      }
+      for (std::uint64_t cp : pin_guard->joint_checkpoints) {
+        if (cp == 19ULL) pinned_had_19 = true;
+      }
+
+      // 2. Drive real device-backed Qwen4 checkpoint pressure across fresh
+      //    sessions triggering LRU eviction of unpinned checkpoint handles
+      //    while verifying the pinned handle stays live and protected.
+      {
+        auto ra = s_churn_a->submit(p_a, q4_gopts).value();
+        while (ra.next_output(q4_read_buf)) {
+        }
+        if (!ra.wait().turn_committed) ok = false;
+      }
+      {
+        auto rb = s_churn_b->submit(p_b, q4_gopts).value();
+        while (rb.next_output(q4_read_buf)) {
+        }
+        if (!rb.wait().turn_committed) ok = false;
+      }
+      {
+        auto rc = s_churn_c->submit(p_c, q4_gopts).value();
+        while (rc.next_output(q4_read_buf)) {
+        }
+        if (!rc.wait().turn_committed) ok = false;
+      }
+
+      if (!pool->is_live(pinned_handle_id) ||
+          pool->pin_count(pinned_handle_id) < 1U) {
+        ok = false;
+      }
+
+      // 3. Release pin & close churn/pin sessions, evict idle handles to
+      //    reclaim device-backed slots, then verify recovery and reuse via a
+      //    fresh GPU Qwen4 turn on `s_recover`.
+      s_churn_a->close();
+      s_churn_b->close();
+      s_churn_c->close();
+      s_pin->close();
+      pin_guard = SequenceCachePool::Lease{};
+      while (pool->evict_idle() > 0U) {
+      }
+      if (pool->live_count() != 0U) {
+        ok = false;
+      }
+
+      {
+        auto r_rec = s_recover->submit(p_rec, q4_gopts).value();
+        while (r_rec.next_output(q4_read_buf)) {
+        }
+        const auto& res_rec = r_rec.wait();
+        if (!res_rec.turn_committed ||
+            !s_recover->cache_handle_id().has_value()) {
+          ok = false;
+          return;
+        }
+      }
+      recovered_handle_id = *s_recover->cache_handle_id();
+      auto rec_lease = pool->pin(recovered_handle_id);
+      if (!rec_lease) {
+        ok = false;
+        return;
+      }
+      for (std::uint64_t cp : rec_lease->joint_checkpoints) {
+        if (cp == 19ULL) recovered_had_19 = true;
+      }
+    });
+
+    // Post-measurement byte check on the recovered device-backed handle via
+    // GPU `kPagedGather` to prove real device bytes survived recovery & reuse.
+    bool bytes_ok = false;
+    if (ok && recovered_handle_id != 0) {
+      auto rl = pool->pin(recovered_handle_id);
+      if (rl && rl->processed_tokens > 0) {
+        const auto& h = rl.handle();
+        std::span<const std::uint32_t> paged_pt = h.retained_block_ids;
+        for (const auto& rg : h.retained_group_pages) {
+          if (rg.physical_group_id == q4_paged_gid && !rg.page_ids.empty()) {
+            paged_pt = rg.page_ids;
+            break;
+          }
+        }
+        const std::uint32_t check_rows = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(h.processed_tokens, 16ULL));
+        std::uint64_t total_gather_bytes = 0;
+        for (const auto& pl : prepared->cache_planes()) {
+          if (pl.physical_group_id == q4_paged_gid) {
+            const std::uint32_t div =
+                std::max<std::uint32_t>(1U, pl.token_to_row_divisor);
+            total_gather_bytes +=
+                (static_cast<std::uint64_t>(check_rows) / div) *
+                pl.row_stride_bytes;
+          }
+        }
+        auto gl = q4_rt->acquire_staging_lease(total_gather_bytes);
+        if (gl && !paged_pt.empty() && total_gather_bytes > 0) {
+          metallm::metal::CacheTransferDescriptor gdesc{};
+          gdesc.op = metallm::metal::CacheTransferDescriptor::Op::kPagedGather;
+          gdesc.physical_group_id = q4_paged_gid;
+          gdesc.start_token = 0ULL;
+          gdesc.valid_tokens = check_rows;
+          gdesc.page_table_base_logical_page = 0ULL;
+          gdesc.page_table = paged_pt;
+          gdesc.staging_slot = gl->slot_index();
+          gdesc.staging_byte_length = total_gather_bytes;
+          if (q4_rt->execute_transfers(std::span(&gdesc, 1)).has_value()) {
+            bytes_ok = true;
+            std::uint64_t off = 0;
+            std::vector<std::byte> exp;
+            for (std::uint32_t pi = 0; pi < prepared->cache_planes().size();
+                 ++pi) {
+              const auto& pl = prepared->cache_planes()[pi];
+              if (pl.physical_group_id != q4_paged_gid) continue;
+              const std::uint32_t div =
+                  std::max<std::uint32_t>(1U, pl.token_to_row_divisor);
+              const std::uint64_t r_cnt = check_rows / div;
+              exp.resize(static_cast<std::size_t>(pl.row_stride_bytes));
+              for (std::uint64_t r = 0; r < r_cnt; ++r) {
+                const std::uint64_t rep_pos = r * div + (div - 1U);
+                testing::fill_cache_test_row_bytes(
+                    exp,
+                    testing::ControlledCacheRowProducer::token_tag(
+                        h.cached_tokens[static_cast<std::size_t>(rep_pos)]),
+                    pi, r);
+                if (std::memcmp(
+                        gl->bytes().data() + off, exp.data(),
+                        static_cast<std::size_t>(pl.row_stride_bytes)) != 0) {
+                  bytes_ok = false;
+                  break;
+                }
+                off += pl.row_stride_bytes;
+              }
+              if (!bytes_ok) break;
+            }
+          }
+        }
+      }
+    }
+    const bool final_ok = ok && pinned_had_19 && recovered_had_19 && bytes_ok;
+    hs.report_gpu("cache_layout_qwen4_multigroup_checkpoint_lru_evict", snap,
+                  g_cpp_new_calls.load(std::memory_order_relaxed),
+                  g_cpp_new_bytes.load(std::memory_order_relaxed), final_ok,
+                  "ok=" + std::to_string(final_ok) +
+                      " pin19=" + std::to_string(pinned_had_19) +
+                      " rec19=" + std::to_string(recovered_had_19) +
+                      " bytes=" + std::to_string(bytes_ok));
+  }
+
+  // B. Live Metal 4 GPU steady-state cache transfers + direct ANE views
+  //    using DEFAULT planned MetalCacheRuntime::create(prepared) (zero
+  //    unbudgeted staging allocations, zero metallm heap allocations).
+  if (auto dev = rt::query_default_device(); dev.has_value()) {
+    testing::TempDir tmp;
+    auto store = testing::open_store(tmp.path());
+    auto model = make_qwen3_06b(store);
+    auto tok = PreparedTokenizer::load(store, model).value();
+
+    testing::TestOnlyExecution::Options opt;
+    rt::AnePrefillCapability cap{};
+    cap.full_graph_coverage = true;
+    cap.exports_all_state_to_metal = true;
+    cap.exports_final_normalized_row = true;
+    cap.masks_last_chunk_padding = true;
+    cap.imports_prefix_from_metal = false;
+    cap.direct_shared_backing = true;
+    cap.supports_staged_transfer = true;
+    cap.kv_output_encoding = Encoding::kF16;
+    cap.kv_output_alignment = 256;
+    cap.max_chunk_tokens = 256;
+    cap.max_concurrent_predictions = 1;
+    cap.supports_overlap_with_decode = true;
+    rt::MeasuredPlacementEvidence ev{};
+    ev.prefers_ane_fresh = true;
+    ev.min_overlap_prompt_tokens = 64;
+    ev.max_overlap_prompt_tokens = 1024;
+    cap.measured_evidence = ev;
+    opt.ane_capability = std::move(cap);
+    testing::TestOnlyExecution impl(opt);
+    rt::ExecutionRegistry reg;
+    reg.add(std::shared_ptr<const rt::ExecutionImplementation>(
+        &impl, [](const rt::ExecutionImplementation*) {}));
+
+    rt::WorkloadSettings ws{};
+    ws.cache_budget_bytes = 256ULL * kMiB;
+    ws.worker_limit = 3;
+    ws.max_context_tokens = 512;
+    ws.max_batch_tokens = 256;
+    ws.ane_prefill = rt::AnePrefillPolicy::kEnabled;
+    ws.reserved_sessions = 4;
+    ws.session_shared_prefix_scope_bytes = 64;
+    rt::ReservationLedger ledger(16ULL * kGiB, 12ULL * kGiB);
+    auto a = rt::assess(model, *dev, reg, ws, ledger, tok->resources());
+    if (!a.plan.has_value()) {
+      throw std::runtime_error("Metal4 alloc_diag assessment ineligible");
+    }
+    const rt::LoadPlan& plan = *a.plan;
+    auto res = ledger.reserve(plan).value();
+    auto prepared =
+        rt::prepare(model, plan, std::move(res), impl, store, std::stop_token{})
+            .value();
+    auto cache_rt = metallm::metal::MetalCacheRuntime::create(prepared).value();
+
+    std::array<metallm::metal::DirectAnePlaneView, 64> views{};
+    std::array<const void*, 64> ptrs{};
+    const std::array<std::uint32_t, 16> pt = {
+        0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U};
+    const std::uint64_t rows16_bytes = 56ULL * 16ULL * 2048ULL;
+    const std::uint64_t rows32_bytes = 56ULL * 32ULL * 2048ULL;
+
+    {
+      auto l_warm =
+          cache_rt->acquire_staging_lease(rows16_bytes + rows32_bytes).value();
+      std::array<metallm::metal::CacheTransferDescriptor, 3> xfers{};
+      xfers[0].op =
+          metallm::metal::CacheTransferDescriptor::Op::kCopyPartialTail;
+      xfers[0].physical_group_id = 0U;
+      xfers[0].src_page_or_slot = 1U;
+      xfers[0].dst_page_or_slot = 2U;
+      xfers[0].valid_tokens = 4U;
+
+      xfers[1].op = metallm::metal::CacheTransferDescriptor::Op::kPagedAppend;
+      xfers[1].physical_group_id = 0U;
+      xfers[1].start_token = 0ULL;
+      xfers[1].valid_tokens = 16U;
+      xfers[1].page_table_base_logical_page = 0ULL;
+      xfers[1].page_table = pt;
+      xfers[1].source_encoding = Encoding::kF16;
+      xfers[1].staging_slot = l_warm.slot_index();
+      xfers[1].staging_offset_bytes = 0ULL;
+      xfers[1].staging_byte_length = rows16_bytes;
+
+      xfers[2].op = metallm::metal::CacheTransferDescriptor::Op::kStagedScatter;
+      xfers[2].physical_group_id = 0U;
+      xfers[2].start_token = 0ULL;
+      xfers[2].valid_tokens = 32U;
+      xfers[2].padded_tokens = 32U;
+      xfers[2].page_table_base_logical_page = 0ULL;
+      xfers[2].page_table = pt;
+      xfers[2].source_encoding = Encoding::kF16;
+      xfers[2].staging_slot = l_warm.slot_index();
+      xfers[2].staging_offset_bytes = rows16_bytes;
+      xfers[2].staging_byte_length = rows32_bytes;
+      (void)cache_rt->execute_transfers(xfers).value();
+    }
+
+    bool gpu_ok = true;
+    auto snap = measure_scenario([&] {
+      for (int i = 0; i < 8; ++i) {
+        auto n = cache_rt->bind_direct_ane_output_views(0U, 2U, 16U, views);
+        if (!n || *n != 56U) {
+          gpu_ok = false;
+          break;
+        }
+        for (std::size_t k = 0; k < *n; ++k) {
+          ptrs[k] = views[k].data;
+        }
+        if (!metallm::metal::MetalCacheRuntime::
+                accept_direct_ane_output_backing(std::span(views.data(), *n),
+                                                 std::span(ptrs.data(), *n))) {
+          gpu_ok = false;
+          break;
+        }
+        auto lease =
+            cache_rt->try_acquire_staging_lease(rows16_bytes + rows32_bytes);
+        if (!lease) {
+          gpu_ok = false;
+          break;
+        }
+        std::array<metallm::metal::CacheTransferDescriptor, 3> xfers{};
+        xfers[0].op =
+            metallm::metal::CacheTransferDescriptor::Op::kCopyPartialTail;
+        xfers[0].physical_group_id = 0U;
+        xfers[0].src_page_or_slot = 1U;
+        xfers[0].dst_page_or_slot = 2U;
+        xfers[0].valid_tokens = 4U;
+
+        xfers[1].op = metallm::metal::CacheTransferDescriptor::Op::kPagedAppend;
+        xfers[1].physical_group_id = 0U;
+        xfers[1].start_token = 0ULL;
+        xfers[1].valid_tokens = 16U;
+        xfers[1].page_table_base_logical_page = 0ULL;
+        xfers[1].page_table = pt;
+        xfers[1].source_encoding = Encoding::kF16;
+        xfers[1].staging_slot = lease->slot_index();
+        xfers[1].staging_offset_bytes = 0ULL;
+        xfers[1].staging_byte_length = rows16_bytes;
+
+        xfers[2].op =
+            metallm::metal::CacheTransferDescriptor::Op::kStagedScatter;
+        xfers[2].physical_group_id = 0U;
+        xfers[2].start_token = 0ULL;
+        xfers[2].valid_tokens = 32U;
+        xfers[2].padded_tokens = 32U;
+        xfers[2].page_table_base_logical_page = 0ULL;
+        xfers[2].page_table = pt;
+        xfers[2].source_encoding = Encoding::kF16;
+        xfers[2].staging_slot = lease->slot_index();
+        xfers[2].staging_offset_bytes = rows16_bytes;
+        xfers[2].staging_byte_length = rows32_bytes;
+
+        auto m = cache_rt->execute_transfers(xfers);
+        if (!m || m->dispatches_encoded == 0U) {
+          gpu_ok = false;
+          break;
+        }
+      }
+    });
+    hs.report_gpu("cache_layout_metal4_gpu_steady_state_transfers_and_views",
+                  snap, g_cpp_new_calls.load(std::memory_order_relaxed),
+                  g_cpp_new_bytes.load(std::memory_order_relaxed), gpu_ok,
+                  "ok=" + std::to_string(gpu_ok));
+
+    // C. End-to-end InferenceEngine with production
+    // `create_cache_batch_executor`
+    //    and `ControlledCacheRowProducer`: explicit shared-prefix publication,
+    //    real GPU fork CoW hit (`shared_prefix_hit && resume_position > 0`),
+    //    and exclusive tail growth with zero metallm heap/device allocations.
+    auto producer = std::make_shared<testing::ControlledCacheRowProducer>(
+        testing::ControlledCacheRowProducer::Config{
+            .prepared_model = prepared,
+            .scripted_tokens = {65U, 66U, 258U},
+            .staged_encoding = Encoding::kF16});
+    auto exec =
+        metallm::metal::create_cache_batch_executor(cache_rt, producer).value();
+    auto eng_pool = std::make_shared<SequenceCachePool>(16);
+    EngineConfig ecfg{};
+    ecfg.model = model;
+    ecfg.tokenizer = tok;
+    ecfg.prepared_model = prepared;
+    ecfg.cache_pool = eng_pool;
+    ecfg.batch_executor = exec;
+    auto eng = InferenceEngine::create(std::move(ecfg)).value();
+
+    PromptMessage sys{};
+    sys.role = MessageRole::kSystem;
+    sys.content = "shared-system-prefix-for-steady-state-alloc-diag";
+    SessionOptions sopts{};
+    sopts.initial_messages = std::span(&sys, 1);
+    sopts.shared_prefix_scope = "alloc-gpu-scope";
+    auto s1 = eng->open_session(sopts).value();
+    auto s2 = eng->open_session(sopts).value();
+
+    PromptMessage u1{};
+    u1.role = MessageRole::kUser;
+    u1.content = "branch-one";
+    PromptMessage u2{};
+    u2.role = MessageRole::kUser;
+    u2.content = "branch-two";
+    GenerationOptions gopts{};
+    gopts.max_output_tokens = 4;
+
+    std::uint64_t orig_hid = 0;
+    std::vector<std::uint32_t> orig_tokens;
+    std::vector<std::uint32_t> orig_pages;
+    {
+      auto rw = s1->submit(u1, gopts).value();
+      while (rw.next_output(read_buf)) {
+      }
+      (void)rw.wait();
+      const auto s1_hid = s1->cache_handle_id();
+      if (!s1_hid.has_value()) {
+        throw std::runtime_error("alloc_diag s1 missing cache handle");
+      }
+      auto s1_lease = eng_pool->pin(*s1_hid);
+      if (!s1_lease) {
+        throw std::runtime_error("alloc_diag s1 pin failed");
+      }
+      const auto& h = s1_lease.handle();
+      orig_tokens.assign(h.cached_tokens.begin(), h.cached_tokens.end());
+      orig_pages.assign(h.retained_block_ids.begin(),
+                        h.retained_block_ids.end());
+      orig_hid = eng_pool
+                     ->publish_shared_prefix(
+                         "alloc-gpu-scope", eng->execution_identity(),
+                         SequenceCacheUpdate{
+                             .cached_tokens = h.cached_tokens,
+                             .processed_tokens = h.processed_tokens,
+                             .has_next_token_logits = h.has_next_token_logits,
+                             .retained_logits_slot = h.retained_logits_slot,
+                             .state_owners = h.state_owners,
+                             .storage_generation = h.storage_generation,
+                             .backing_id = h.backing_id,
+                             .retained_block_ids = h.retained_block_ids,
+                             .retained_group_pages = h.retained_group_pages})
+                     .value();
+    }
+
+    // Keep the published original shared-prefix handle pinned across the
+    // steady-state fork & continuation measurement so we can verify its GPU
+    // bytes remain 100% untouched alongside both diverging branches.
+    auto orig_pin = eng_pool->pin(orig_hid);
+    if (!orig_pin) {
+      throw std::runtime_error("alloc_diag orig_hid pin failed");
+    }
+
+    bool eng_ok = true;
+    std::uint64_t fork_resume_pos = 0;
+    auto eng_snap = measure_scenario([&] {
+      auto r2 = s2->submit(u2, gopts).value();
+      while (r2.next_output(read_buf)) {
+      }
+      const auto& res2 = r2.wait();
+      auto r1_next = s1->submit(u1, gopts).value();
+      while (r1_next.next_output(read_buf)) {
+      }
+      const auto& res1 = r1_next.wait();
+      fork_resume_pos = res2.resume_plan.resume_position;
+      eng_ok = (res2.finish_reason == FinishReason::kEosToken &&
+                res2.resume_plan.shared_prefix_hit &&
+                res2.resume_plan.resume_position > 0ULL &&
+                res1.finish_reason == FinishReason::kEosToken &&
+                res1.resume_plan.resume_position > 0ULL);
+    });
+
+    // Post-measurement byte-exact GPU readback of preserved original prefix,
+    // Session 1 continuation, and Session 2 forked branch via `kPagedGather`.
+    auto verify_gpu_rows = [&](std::span<const std::uint32_t> toks,
+                               std::span<const std::uint32_t> pages,
+                               std::uint64_t n_rows) -> bool {
+      if (n_rows == 0 || toks.size() < n_rows || pages.empty()) return false;
+      const auto& planes = prepared->cache_planes();
+      const std::uint64_t row_bytes_all =
+          static_cast<std::uint64_t>(planes.size()) * 2048ULL;
+      const std::uint64_t slot_cap = cache_rt->staging_slot_capacity_bytes(0);
+      const std::uint32_t chunk_cap = static_cast<std::uint32_t>(
+          std::max<std::uint64_t>(1ULL, slot_cap / row_bytes_all));
+      std::vector<std::byte> exp(2048U);
+      for (std::uint64_t start = 0; start < n_rows;) {
+        const std::uint32_t take = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(chunk_cap, n_rows - start));
+        auto gl = cache_rt->acquire_staging_lease(row_bytes_all * take);
+        if (!gl) return false;
+        metallm::metal::CacheTransferDescriptor gd{};
+        gd.op = metallm::metal::CacheTransferDescriptor::Op::kPagedGather;
+        gd.physical_group_id = 0U;
+        gd.start_token = start;
+        gd.valid_tokens = take;
+        gd.page_table_base_logical_page = 0ULL;
+        gd.page_table = pages;
+        gd.staging_slot = gl->slot_index();
+        gd.staging_byte_length = row_bytes_all * take;
+        if (!cache_rt->execute_transfers(std::span(&gd, 1)).has_value()) {
+          return false;
+        }
+        std::uint64_t off = 0;
+        for (std::uint32_t pi = 0; pi < planes.size(); ++pi) {
+          for (std::uint32_t r = 0; r < take; ++r) {
+            const std::uint64_t abs_r = start + r;
+            testing::fill_cache_test_row_bytes(
+                exp,
+                testing::ControlledCacheRowProducer::token_tag(
+                    toks[static_cast<std::size_t>(abs_r)]),
+                pi, abs_r);
+            if (std::memcmp(gl->bytes().data() + off, exp.data(), 2048U) != 0) {
+              return false;
+            }
+            off += 2048U;
+          }
+        }
+        start += take;
+      }
+      return true;
+    };
+
+    bool iso_ok = false;
+    if (eng_ok && orig_hid != 0 && s1->cache_handle_id().has_value() &&
+        s2->cache_handle_id().has_value()) {
+      auto l_s1 = eng_pool->pin(*s1->cache_handle_id());
+      auto l_s2 = eng_pool->pin(*s2->cache_handle_id());
+      if (orig_pin && l_s1 && l_s2) {
+        const bool orig_intact =
+            verify_gpu_rows(orig_tokens, orig_pages, orig_tokens.size());
+        const bool s1_ok =
+            verify_gpu_rows(l_s1->cached_tokens, l_s1->retained_block_ids,
+                            l_s1->processed_tokens);
+        const bool s2_ok =
+            verify_gpu_rows(l_s2->cached_tokens, l_s2->retained_block_ids,
+                            l_s2->processed_tokens);
+        const bool diverged =
+            (l_s1->cached_tokens.size() > fork_resume_pos &&
+             l_s2->cached_tokens.size() > fork_resume_pos &&
+             l_s1->cached_tokens[static_cast<std::size_t>(fork_resume_pos)] !=
+                 l_s2->cached_tokens[static_cast<std::size_t>(
+                     fork_resume_pos)]);
+        iso_ok = orig_intact && s1_ok && s2_ok && diverged;
+      }
+    }
+    hs.report_gpu("cache_layout_metal4_engine_fork_and_exclusive_tail",
+                  eng_snap, g_cpp_new_calls.load(std::memory_order_relaxed),
+                  g_cpp_new_bytes.load(std::memory_order_relaxed),
+                  eng_ok && iso_ok,
+                  "ok=" + std::to_string(eng_ok && iso_ok) +
+                      " fork_resume=" + std::to_string(fork_resume_pos) +
+                      " gpu_iso=" + std::to_string(iso_ok));
+  }
+}
+
 int main(int argc, char** argv) try {
   fs::path fixtures_root = fs::current_path() / "research-raw";
   bool require_real_fixtures = false;
@@ -2312,6 +3067,7 @@ int main(int argc, char** argv) try {
     run_capacity_refusal_suite(hs, "synthetic_qwen3", synth_q3, synth_reply,
                                read_buf);
     run_scheduler_suite(hs, "synthetic_qwen3", synth_q3, synth_reply, read_buf);
+    run_cache_memory_layout_diag_suite(hs, read_buf, synth_q4.tokenizer);
   }
 
   // Part 2: Real pinned model fixtures when available.

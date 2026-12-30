@@ -20,7 +20,7 @@ namespace metallm::runtime {
 
 namespace planning_internal {
 
-inline constexpr std::uint32_t kExecutionPlanFormatVersion = 8;
+inline constexpr std::uint32_t kExecutionPlanFormatVersion = 9;
 
 // Schedule-class membership matching `build_phase_schedule`:
 //  - Prefill-side schedules (fresh, resumed, fallback) consume `kPrefill`,
@@ -114,6 +114,7 @@ struct ExecutionPlan::Data {
   std::vector<std::string> program_assets;
   ExecutionRequirements requirements;
   std::vector<StateOwnerRange> state_owner_ranges;
+  CachePoolGeometry cache_geometry;
   RetainedLogitsPoolSpec retained_logits_pool;
   PreparedStateLayout state_layout;
   std::shared_ptr<const PhaseSchedule> prefill_schedule;
@@ -272,6 +273,27 @@ CompiledCandidatePlan compile_candidate_plan(
 // Shared JSON serialization/deserialization helpers for persisted artifacts.
 std::string serialize_execution_plan(const ExecutionPlan& plan);
 Result<ExecutionPlan> parse_execution_plan(std::string_view text);
+
+// Exact worst-case per-submission cache transfer resource requirements for a
+// legal live batch (simultaneous paged + fixed + 256-byte slice alignment,
+// plus worst-case dispatch, plane-descriptor, and active page-table counts).
+struct BatchTransferRequirements {
+  std::uint64_t ane_staged_chunk_bytes = 0;
+  std::uint64_t batch_staging_bytes = 0;
+  std::uint32_t max_dispatches_per_slot = 0;
+  std::uint32_t plane_descs_per_slot = 0;
+  std::uint32_t page_table_entries_per_slot = 0;
+};
+
+Result<BatchTransferRequirements> compute_batch_transfer_requirements(
+    const CachePoolGeometry& geometry, const WorkloadSettings& settings,
+    std::uint32_t effective_sequences,
+    const std::optional<AnePrefillCapability>& ane_cap);
+
+Result<void> validate_cache_transfer_feasibility(
+    const CachePoolGeometry& geometry, const ScratchLayoutPlan& scratch_layout,
+    const WorkloadSettings& settings, std::uint32_t effective_sequences,
+    const std::optional<AnePrefillCapability>& ane_cap);
 
 }  // namespace planning_internal
 }  // namespace metallm::runtime

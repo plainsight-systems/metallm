@@ -196,6 +196,273 @@ create_metal_batch_executor(
     std::shared_ptr<const runtime::PreparedModel> prepared_model,
     MetalExecutorOptions options = {});
 
+// Zero-copy interior view into a Metal-owned shared FP16 cache plane for
+// direct Core ML / ANE prefill output over a contiguous reserved page run.
+// Invariants:
+//  - `data` points into a `MTL::ResourceStorageModeShared` buffer retained by
+//    the owning `PreparedModel` (`ActiveUse` must remain live through producer
+//    completion).
+//  - `padded_tokens` covers the complete compiled chunk run (`page_count *
+//    logical_page_tokens`), while `valid_tokens <= padded_tokens` marks the
+//    rows actually populated.
+//  - Direct output is accepted ONLY when the producer actually returned `data`
+//    unchanged (`accept_direct_ane_output_backing`); if backing differs, the
+//    caller routes through prebudgeted staged scatter or intact Metal recovery.
+struct DirectAnePlaneView {
+  std::uint32_t plane_index = 0;
+  std::uint32_t owner_id = 0;
+  runtime::CachePlaneKind kind = runtime::CachePlaneKind::kKey;
+  Encoding encoding = Encoding::kF16;
+  void* data = nullptr;
+  std::uint64_t byte_length = 0;
+  std::uint32_t start_page = 0;
+  std::uint32_t page_count = 0;
+  std::uint32_t padded_tokens = 0;
+  std::uint32_t heads = 0;
+  std::uint32_t head_dim = 0;
+  std::uint64_t row_stride_bytes = 0;
+};
+
+// Describes one GPU cache memory operation executed on a `PreparedModel`'s
+// preallocated Metal 4 state pools (copy-on-write partial tail, fixed-state
+// checkpoint copy, paged append, staged ANE scatter with optional FP16->BF16
+// conversion, or paged gather readback).
+struct CacheTransferDescriptor {
+  enum class Op : std::uint8_t {
+    kCopyPartialTail,
+    kCopyFixedCheckpoint,
+    kPagedAppend,
+    kStagedScatter,
+    kPagedGather,
+  };
+  Op op = Op::kCopyPartialTail;
+  std::uint32_t physical_group_id = 0;
+  std::uint32_t src_page_or_slot = 0;
+  std::uint32_t dst_page_or_slot = 0;
+  std::uint64_t start_token = 0;
+  std::uint32_t valid_tokens = 0;
+  std::uint32_t padded_tokens = 0;
+  std::uint64_t page_table_base_logical_page = 0;
+  std::span<const std::uint32_t> page_table;
+  // Source encoding for kPagedAppend / kStagedScatter (supports FP16 -> BF16
+  // conversion when destination planes use BF16).
+  Encoding source_encoding = Encoding::kF16;
+  // Disjoint leased staging buffer slice (`staging_slot` from a live
+  // `StagingLease`, byte range `[staging_offset_bytes, staging_offset_bytes +
+  // staging_byte_length)`). When `staging_byte_length == 0`, uses the remainder
+  // of `staging_slot` from `staging_offset_bytes`. Distinct transfers within
+  // one batch or across concurrent submissions use disjoint slices/slots so
+  // payloads never collide at byte zero.
+  std::uint32_t staging_slot = 0;
+  std::uint64_t staging_offset_bytes = 0;
+  std::uint64_t staging_byte_length = 0;
+};
+
+// Outcome of one Metal 4 cache command batch.
+struct CacheExecutionMetrics {
+  std::uint64_t bytes_transferred = 0;
+  std::uint32_t dispatches_encoded = 0;
+  double gpu_time_ms = 0.0;
+};
+
+// Options for constructing a `MetalCacheRuntime` bound to a `PreparedModel`.
+// Zero fields inherit exact planned capacities from
+// `prepared_model->cache_transfer_resources()` (already charged in
+// `MemoryEstimate` and allocated in `PreparedModel`). Explicit values must not
+// exceed the prepared plan's budgeted capacities.
+struct MetalCacheRuntimeOptions {
+  // Optional cap on concurrent Metal 4 command slots (0 inherits planned
+  // `command_slot_count`).
+  std::uint32_t command_slots = 0;
+};
+
+// Asynchronous completion callback for `MetalCacheRuntime::submit_transfers`.
+// Invoked exactly once per accepted submission from the Metal 4 commit
+// feedback handler (zero heap allocation).
+using CacheTransferCallback = void (*)(
+    void* ctx, bool gpu_ok, const CacheExecutionMetrics& metrics) noexcept;
+
+class CacheRowProducer;
+
+// Production Metal 4 cache memory execution engine bound to one
+// `PreparedModel`. Binds directly to the prepared model's budgeted state
+// pools, planned staging slices, and planned command metadata buffers so
+// runtime creation and steady-state transfers perform zero unbudgeted device
+// allocations and zero steady-state metallm heap allocations.
+// Invariants:
+//  - Owns and drains all submitted GPU work before destruction.
+//  - Never performs live defragmentation or device-wide waits on the hot path.
+//  - Disjoint `StagingLease` slices prevent payload aliasing across rows in a
+//    batch and across concurrently in-flight GPU submissions.
+//  - Direct Core ML output views bind interior slices of Metal-owned shared
+//    FP16 buffers and are accepted ONLY after verifying the returned backing
+//    matches the requested view pointer.
+class MetalCacheRuntime {
+ public:
+  struct State;
+
+  // Move-only RAII lease over one preallocated shared staging slot owned by
+  // `MetalCacheRuntime` (and backed by `PreparedModel`). Remains valid until
+  // `release()` or destruction; returning a lease immediately makes the slot
+  // available to waiting producers without heap or device allocations.
+  class StagingLease {
+   public:
+    StagingLease() = default;
+    StagingLease(StagingLease&& other) noexcept;
+    StagingLease& operator=(StagingLease&& other) noexcept;
+    StagingLease(const StagingLease&) = delete;
+    StagingLease& operator=(const StagingLease&) = delete;
+    ~StagingLease();
+
+    explicit operator bool() const noexcept { return state_ != nullptr; }
+    std::uint32_t slot_index() const noexcept { return slot_index_; }
+    std::span<std::byte> bytes() const noexcept { return view_; }
+    std::uint64_t capacity_bytes() const noexcept { return view_.size(); }
+    void release() noexcept;
+
+   private:
+    friend class MetalCacheRuntime;
+    friend struct State;
+    StagingLease(std::shared_ptr<State> state, std::uint32_t slot_index,
+                 std::span<std::byte> view) noexcept;
+    std::shared_ptr<State> state_;
+    std::uint32_t slot_index_ = 0;
+    std::span<std::byte> view_;
+  };
+
+  static Result<std::shared_ptr<MetalCacheRuntime>> create(
+      std::shared_ptr<const runtime::PreparedModel> prepared_model,
+      MetalCacheRuntimeOptions options = {});
+
+  ~MetalCacheRuntime();
+  MetalCacheRuntime(const MetalCacheRuntime&) = delete;
+  MetalCacheRuntime& operator=(const MetalCacheRuntime&) = delete;
+
+  // Binds zero-copy interior views over Metal-owned shared FP16 planes for a
+  // contiguous reserved page run (`[start_page, start_page + page_count)`) in
+  // `physical_group_id`. Fails with kUnsupported if any plane in the group is
+  // not `direct_ane_compatible` or `kSharedCpuGpu`, or kInvalidArgument if out
+  // of bounds. Zero heap allocations into caller-provided `out_views`.
+  Result<std::size_t> bind_direct_ane_output_views(
+      std::uint32_t physical_group_id, std::uint32_t start_page,
+      std::uint32_t page_count,
+      std::span<DirectAnePlaneView> out_views) const noexcept;
+
+  // Verifies that every Core ML / ANE output buffer pointer returned by
+  // prediction matches the exact Metal-owned shared view pointer requested in
+  // `requested_views`. Returns true iff direct zero-copy output is accepted.
+  static bool accept_direct_ane_output_backing(
+      std::span<const DirectAnePlaneView> requested_views,
+      std::span<const void* const> returned_data_ptrs) noexcept;
+
+  // Planned staging pool geometry.
+  std::uint32_t staging_slot_count() const noexcept;
+  std::uint64_t staging_slot_capacity_bytes(
+      std::uint32_t slot_index = 0) const noexcept;
+  std::uint32_t command_slot_count() const noexcept;
+
+  // Acquires an exclusive preallocated staging slot whose capacity is at least
+  // `min_bytes`. `try_acquire_staging_lease` never blocks;
+  // `acquire_staging_lease` waits until an in-flight lease is returned or
+  // shutdown begins. Fails with `kLimitExceeded` if no planned slot is large
+  // enough for `min_bytes`.
+  Result<StagingLease> try_acquire_staging_lease(
+      std::uint64_t min_bytes = 0) const noexcept;
+  Result<StagingLease> acquire_staging_lease(std::uint64_t min_bytes = 0) const;
+
+  // Executes an ordered sequence of GPU cache transfers (with explicit Metal 4
+  // intrapass barriers between transfers) on the persistent Metal 4 queue and
+  // waits on that single submission's commit feedback (no device-wide wait).
+  // Always collects GPU timing metrics. Zero metallm heap or device
+  // allocations in steady state.
+  Result<CacheExecutionMetrics> execute_transfers(
+      std::span<const CacheTransferDescriptor> transfers) const;
+
+  // Submits an ordered sequence of GPU cache transfers asynchronously on a
+  // preallocated Metal 4 command slot. Invokes `on_complete(ctx, gpu_ok,
+  // metrics)` once on commit feedback. When `collect_timing` is false, skips
+  // GPU start/end timestamp queries on the feedback path. Zero metallm heap or
+  // device allocations in steady state.
+  Result<void> submit_transfers(
+      std::span<const CacheTransferDescriptor> transfers,
+      CacheTransferCallback on_complete, void* ctx,
+      bool collect_timing = false) const;
+
+  explicit MetalCacheRuntime(std::shared_ptr<State> state);
+
+ private:
+  friend Result<std::shared_ptr<const inference::BatchExecutor>>
+  create_cache_batch_executor(std::shared_ptr<MetalCacheRuntime> runtime,
+                              std::shared_ptr<const CacheRowProducer> producer);
+  std::shared_ptr<State> state_;
+};
+
+// Result of one row produced by a `CacheRowProducer` bound to
+// `create_cache_batch_executor`.
+struct CacheProducedRow {
+  // True iff every required state group for this row was genuinely produced
+  // (or verified direct-backed) and may be confirmed once GPU transfers finish.
+  // False leaves `state_confirmed = false` and `storage_generation = 0` so no
+  // reusable cache generation is ever created from missing/unsupported work.
+  bool produced_state = false;
+  // Encoding of staged KV/index bytes written into the leased staging range.
+  Encoding source_encoding = Encoding::kF16;
+  // True when `produced_state` for a `kProjectAndSample` or `kDecodeStep` row
+  // also produced a sampled token ID.
+  bool produced_token = false;
+  std::uint32_t sampled_token_id = 0;
+  bool sampled_token_processed = false;
+};
+
+// Production producer hook consumed by `create_cache_batch_executor`.
+// Supplies real produced row payloads into leased staging buffers or bound
+// direct shared FP16 views and performs sampling; production never fabricates
+// scripted tokens or confirms unproduced state.
+class CacheRowProducer {
+ public:
+  virtual ~CacheRowProducer() = default;
+
+  // Produces direct shared FP16 outputs for a `kAneDirect` prefill chunk into
+  // `views`, writing each plane's actually returned backing pointer into
+  // `out_returned_ptrs` (`out_returned_ptrs.size() == views.size()`).
+  // `create_cache_batch_executor` independently verifies
+  // `accept_direct_ane_output_backing(views, out_returned_ptrs)` before
+  // accepting direct output.
+  virtual Result<CacheProducedRow> produce_direct_ane_row(
+      const inference::BatchRow& row, std::uint32_t physical_group_id,
+      std::span<const DirectAnePlaneView> views,
+      std::span<const void*> out_returned_ptrs) const = 0;
+
+  // Produces staged payload bytes for `physical_group_id` into the caller's
+  // disjoint leased `dst_staging` buffer (for `kMetal` prefill, `kAneStaged`
+  // scatter, `kDecodeStep`, or `kFixedCheckpointSlots` advancement).
+  // `out_bytes_written` reports bytes populated inside `dst_staging`.
+  virtual Result<CacheProducedRow> produce_staged_group_row(
+      const inference::BatchRow& row, std::uint32_t physical_group_id,
+      std::span<std::byte> dst_staging,
+      std::uint64_t& out_bytes_written) const = 0;
+
+  // Samples next token for `kProjectAndSample` or `kDecodeStep`.
+  virtual Result<CacheProducedRow> sample_row(
+      const inference::BatchRow& row) const = 0;
+};
+
+// Creates a production `BatchExecutor` combining `MetalCacheRuntime` with a
+// real `CacheRowProducer`.
+// Invariants:
+//  - Refuses construction (`kInvalidArgument`) if `runtime` or `producer` is
+//    null.
+//  - Executes every row's `pending_copies` (CoW partial tail, fixed checkpoint
+//    copy), validates `accept_direct_ane_output_backing` for `kAneDirect`
+//    (degrading to leased `kStagedScatter` ONLY when the plan supports staged
+//    transfer and the producer supplies staged bytes; otherwise failing without
+//    confirming state), leases disjoint staging slices per row/submission, and
+//    confirms `storage_generation` ONLY after GPU commit feedback succeeds on
+//    genuinely produced rows.
+Result<std::shared_ptr<const inference::BatchExecutor>>
+create_cache_batch_executor(std::shared_ptr<MetalCacheRuntime> runtime,
+                            std::shared_ptr<const CacheRowProducer> producer);
+
 #ifdef METALLM_DIAGNOSTICS
 // Copies one BF16 final hidden row (`hidden_size * 2` bytes) into a planned
 // CPU-visible Metal `ExecutionPhase::kHandoff` lease owned by `prepared_model`

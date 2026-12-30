@@ -41,6 +41,35 @@ struct StateOwnerCheckpoint {
   std::uint64_t earliest_retained_position = 0;
 };
 
+// Pairs one explicit sparse checkpoint token position with the live physical
+// fixed-state slot backing that exact position in a `kFixedCheckpointSlots`
+// group. Restoration at `position` requires a matching entry; slots are never
+// substituted across mismatched token positions.
+struct PhysicalCheckpointSlot {
+  std::uint64_t position = 0;
+  std::uint32_t slot_id = 0;
+  friend bool operator==(const PhysicalCheckpointSlot&,
+                         const PhysicalCheckpointSlot&) = default;
+};
+
+// Retained physical pages or fixed checkpoint slots for one PhysicalStateGroup
+// inside a published snapshot.
+struct PhysicalGroupPages {
+  std::uint32_t physical_group_id = 0;
+  // Logical page index corresponding to `page_ids[0]` (0 for full history;
+  // `earliest_retained_token / logical_page_tokens` for sliding window).
+  std::uint64_t base_logical_page = 0;
+  std::span<const std::uint32_t> page_ids = {};
+  // Present for single-checkpoint kFixedCheckpointSlots snapshots when a GPU
+  // checkpoint slot was captured and retained at `checkpoint_position`.
+  std::optional<std::uint32_t> fixed_checkpoint_slot = std::nullopt;
+  std::uint64_t checkpoint_position = 0;
+  // Explicit `(position, slot_id)` pairs retained for `kFixedCheckpointSlots`
+  // groups (ordered by ascending `position`). Every referenced `slot_id` is
+  // retained in the pool until snapshot eviction.
+  std::span<const PhysicalCheckpointSlot> checkpoint_slots = {};
+};
+
 // Non-owning sequence state snapshot supplied to `SequenceCachePool` and
 // `TurnExecutionSink::on_state_update()`.
 struct SequenceCacheUpdate {
@@ -55,9 +84,11 @@ struct SequenceCacheUpdate {
   // Sequence state backing reservation identity transferred on commit (0 for
   // external or unbound updates).
   std::uint64_t backing_id = 0;
-  // Optional prefix block IDs (read-only immutable prefix blocks shared across
-  // continuations) retained with this snapshot until eviction.
+  // Optional prefix block IDs for single-group callers (physical group 0).
   std::span<const std::uint32_t> retained_block_ids = {};
+  // Per-physical-group retained pages and fixed checkpoint slots (supersedes
+  // flat `retained_block_ids` when non-empty).
+  std::span<const PhysicalGroupPages> retained_group_pages = {};
 };
 
 // Compatible execution identity binding retained sequence cache state to the
@@ -132,8 +163,11 @@ struct SequenceCacheHandle {
   // Sequence state backing reservation identity retained by this cache entry
   // until eviction or replacement (0 for external/unbound entries).
   std::uint64_t backing_id = 0;
-  // Immutable prefix block IDs owned/retained by this snapshot.
+  // Immutable prefix block IDs owned/retained by this snapshot (group 0).
   std::span<const std::uint32_t> retained_block_ids;
+  // Per-physical-group retained pages and fixed checkpoint slots owned by this
+  // snapshot until eviction.
+  std::span<const PhysicalGroupPages> retained_group_pages;
 };
 
 // Result of selecting a safe execution resume position for a prompt.
@@ -582,6 +616,11 @@ struct GenerationOptions {
   std::span<const std::string_view> stop_strings;
   std::span<const std::uint32_t> extra_stop_token_ids;
   bool skip_special_tokens = true;
+  // Optional semantic branch point inside the prompt (1 <= pos <= prompt_len)
+  // at which to capture a mutable fixed-state checkpoint when the producer
+  // reaches that exact processed position (within GPU checkpoint budget).
+  // Periodic page-boundary snapshots are never taken.
+  std::optional<std::uint64_t> known_branch_point = std::nullopt;
 };
 
 // Terminal result backed by an owning GenerationRequest lease.

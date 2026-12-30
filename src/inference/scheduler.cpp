@@ -190,8 +190,11 @@ std::uint64_t compute_scheduler_host_bytes(
   const std::uint64_t blocks_per_seq = std::max<std::uint64_t>(
       1ULL,
       (spec.max_context_tokens + kv_block_tokens - 1ULL) / kv_block_tokens);
-  const std::uint64_t total_pool_blocks =
-      std::max<std::uint64_t>(1ULL, backing_slots * blocks_per_seq);
+  const std::uint64_t phys_groups =
+      std::max<std::uint32_t>(1U, spec.physical_group_count);
+  const std::uint64_t gpu_ckpt_slots = spec.max_gpu_checkpoint_slots;
+  const std::uint64_t total_pool_blocks = std::max<std::uint64_t>(
+      1ULL, backing_slots * blocks_per_seq * phys_groups + gpu_ckpt_slots);
 
   const std::uint64_t waiting_bytes =
       in_flight_reqs *
@@ -201,12 +204,13 @@ std::uint64_t compute_scheduler_host_bytes(
       workers * (sizeof(TurnWorkerEvent) + sizeof(std::condition_variable) +
                  384ULL + sizeof(void*) + owners * 32ULL +
                  owners * cp_cap * sizeof(std::uint64_t) +
-                 blocks_per_seq * sizeof(std::uint32_t) * 2ULL +
-                 (owners + 1ULL) * sizeof(BatchStateCopy));
+                 phys_groups * (sizeof(BatchPhysicalGroupBinding) + 128ULL +
+                                blocks_per_seq * sizeof(std::uint32_t) * 2ULL) +
+                 (owners + phys_groups + 2ULL) * sizeof(BatchStateCopy));
   const std::uint64_t backing_table_bytes =
       backing_slots * (32ULL + owners * sizeof(BatchStateOwnerBinding)) +
       logits_slots * 24ULL + total_pool_blocks * 24ULL +
-      blocks_per_seq * sizeof(std::uint32_t) * 2ULL;
+      phys_groups * blocks_per_seq * sizeof(std::uint32_t) * 2ULL;
   const std::uint64_t rr_bytes = workers * sizeof(std::uint8_t);
   const std::uint64_t per_submission_bytes =
       workers *
@@ -215,7 +219,8 @@ std::uint64_t compute_scheduler_host_bytes(
            sizeof(std::uint32_t) + sizeof(std::optional<std::uint32_t>) +
            kSchedulerErrorDetailCap + sizeof(std::size_t) +
            owners * sizeof(BatchStateOwnerDelta) +
-           owners * cp_cap * sizeof(std::uint64_t)) +
+           owners * cp_cap * sizeof(std::uint64_t) +
+           phys_groups * sizeof(BatchPhysicalGroupBinding)) +
       placements * (sizeof(BatchScratchLease) + sizeof(std::uint32_t)) +
       kSchedulerErrorDetailCap + 128ULL;
   const std::uint64_t submissions_bytes = sub_slots * per_submission_bytes;
@@ -464,6 +469,168 @@ HostScheduler::HostScheduler(Config config)
   planned_kv_blocks_ = planned_full_kv_blocks > 0 ? planned_full_kv_blocks
                                                   : planned_any_kv_blocks;
 
+  // Build physical state group table from the immutable plan's cache geometry
+  // (or synthesize matching logical groups when unbound).
+  physical_groups_.clear();
+  primary_paged_group_idx_ = kMaxPhysicalGroups;
+  fixed_group_idx_ = kMaxPhysicalGroups;
+  if (load_plan_ != nullptr &&
+      !load_plan_->cache_geometry().physical_groups.empty()) {
+    const auto& src_groups = load_plan_->cache_geometry().physical_groups;
+    const std::size_t n_groups =
+        std::min(src_groups.size(), kMaxPhysicalGroups);
+    physical_groups_.reserve(n_groups);
+    for (std::size_t i = 0; i < n_groups; ++i) {
+      const runtime::PhysicalStateGroup& g = src_groups[i];
+      PhysicalGroupConfig cfg{};
+      cfg.group_id = g.group_id;
+      cfg.kind = g.kind;
+      cfg.access = g.access;
+      cfg.page_tokens =
+          g.logical_page_tokens > 0 ? g.logical_page_tokens : kv_block_tokens_;
+      cfg.window_tokens = g.window_tokens;
+      cfg.overlap_tokens = g.overlap_tokens;
+      cfg.capacity = static_cast<std::size_t>(g.capacity_count);
+      bool all_planes_direct = !g.plane_indices.empty();
+      const auto& all_planes = load_plan_->cache_geometry().planes;
+      for (const std::uint32_t pi : g.plane_indices) {
+        if (pi >= all_planes.size() || !all_planes[pi].direct_ane_compatible) {
+          all_planes_direct = false;
+          break;
+        }
+      }
+      cfg.direct_ane_compatible =
+          all_planes_direct &&
+          g.kind != runtime::CachePhysicalGroupKind::kFixedCheckpointSlots;
+      cfg.planned_strict_pages =
+          (g.kind != runtime::CachePhysicalGroupKind::kFixedCheckpointSlots &&
+           g.capacity_count > 0);
+      cfg.planned_strict_slots =
+          (g.kind == runtime::CachePhysicalGroupKind::kFixedCheckpointSlots &&
+           g.capacity_count > 0);
+      if (g.kind == runtime::CachePhysicalGroupKind::kFullHistoryPages) {
+        const std::size_t by_ctx = static_cast<std::size_t>(
+            (spec_.max_context_tokens + cfg.page_tokens - 1ULL) /
+            cfg.page_tokens);
+        cfg.max_pages_per_turn = std::max<std::size_t>(1U, by_ctx);
+        if (primary_paged_group_idx_ >= kMaxPhysicalGroups) {
+          primary_paged_group_idx_ = i;
+        }
+      } else if (g.kind ==
+                 runtime::CachePhysicalGroupKind::kSlidingWindowPages) {
+        const std::uint64_t overlap = std::min<std::uint64_t>(
+            spec_.max_context_tokens,
+            std::max<std::uint64_t>(cfg.overlap_tokens, max_batch_tokens_));
+        const auto peak = runtime::checked_peak_window_pages(
+            spec_.max_context_tokens, cfg.window_tokens, overlap,
+            cfg.page_tokens);
+        const std::size_t by_ctx = static_cast<std::size_t>(
+            (spec_.max_context_tokens + cfg.page_tokens - 1ULL) /
+            cfg.page_tokens);
+        const std::size_t peak_pages =
+            static_cast<std::size_t>(peak.value_or(by_ctx));
+        cfg.max_pages_per_turn = std::max<std::size_t>(
+            1U, std::min<std::size_t>(by_ctx, peak_pages));
+        if (primary_paged_group_idx_ >= kMaxPhysicalGroups) {
+          primary_paged_group_idx_ = i;
+        }
+      } else {
+        cfg.max_pages_per_turn =
+            std::max<std::size_t>(checkpoints_per_owner_cap_, 2U);
+        if (fixed_group_idx_ >= kMaxPhysicalGroups) {
+          fixed_group_idx_ = i;
+        }
+      }
+      physical_groups_.push_back(cfg);
+    }
+    // Keep `kv_block_tokens_` aligned with the primary paged group.
+    if (primary_paged_group_idx_ < physical_groups_.size()) {
+      kv_block_tokens_ = physical_groups_[primary_paged_group_idx_].page_tokens;
+      max_blocks_per_seq_ =
+          physical_groups_[primary_paged_group_idx_].max_pages_per_turn;
+    }
+  } else {
+    // Synthesize logical physical groups from `state_layout_` when unbound.
+    bool has_full = false;
+    bool has_fixed = false;
+    std::vector<std::uint64_t> sliding_windows;
+    for (const auto& o : state_layout_.owners) {
+      if (o.restore_rule == runtime::StateRestoreRule::kFullHistory) {
+        has_full = true;
+      } else if (o.restore_rule == runtime::StateRestoreRule::kSlidingWindow) {
+        if (std::find(sliding_windows.begin(), sliding_windows.end(),
+                      o.window_tokens) == sliding_windows.end()) {
+          sliding_windows.push_back(o.window_tokens);
+        }
+      } else if (o.restore_rule ==
+                 runtime::StateRestoreRule::kSparseCheckpoint) {
+        has_fixed = true;
+      }
+    }
+    std::uint32_t next_gid = 0;
+    if (has_full || (sliding_windows.empty() && !has_fixed)) {
+      primary_paged_group_idx_ = physical_groups_.size();
+      physical_groups_.push_back(PhysicalGroupConfig{
+          .group_id = next_gid++,
+          .kind = runtime::CachePhysicalGroupKind::kFullHistoryPages,
+          .page_tokens = kv_block_tokens_,
+          .window_tokens = 0,
+          .capacity = total_blocks,
+          .max_pages_per_turn = max_blocks_per_seq_,
+          .direct_ane_compatible = false,
+          .planned_strict_pages = (planned_kv_blocks_ > 0)});
+    }
+    for (const std::uint64_t win : sliding_windows) {
+      if (physical_groups_.size() >= kMaxPhysicalGroups) {
+        break;
+      }
+      if (primary_paged_group_idx_ >= kMaxPhysicalGroups) {
+        primary_paged_group_idx_ = physical_groups_.size();
+      }
+      const auto peak = runtime::checked_peak_window_pages(
+          spec_.max_context_tokens, win, 0ULL, kv_block_tokens_);
+      const std::size_t per_turn = std::max<std::size_t>(
+          1U, static_cast<std::size_t>(peak.value_or(max_blocks_per_seq_)));
+      physical_groups_.push_back(PhysicalGroupConfig{
+          .group_id = next_gid++,
+          .kind = runtime::CachePhysicalGroupKind::kSlidingWindowPages,
+          .page_tokens = kv_block_tokens_,
+          .window_tokens = win,
+          .capacity = std::max(total_blocks, backing_slots_.size() * per_turn),
+          .max_pages_per_turn = std::max(per_turn, max_blocks_per_seq_),
+          .direct_ane_compatible = false,
+          .planned_strict_pages = (planned_kv_blocks_ > 0)});
+    }
+    if (has_fixed && physical_groups_.size() < kMaxPhysicalGroups) {
+      fixed_group_idx_ = physical_groups_.size();
+      physical_groups_.push_back(PhysicalGroupConfig{
+          .group_id = next_gid++,
+          .kind = runtime::CachePhysicalGroupKind::kFixedCheckpointSlots,
+          .page_tokens = 1U,
+          .window_tokens = 0,
+          .capacity = backing_slots_.size() + workers,
+          .max_pages_per_turn =
+              std::max<std::size_t>(checkpoints_per_owner_cap_, 2U),
+          .direct_ane_compatible = false,
+          .planned_strict_pages = false});
+    }
+  }
+
+  std::array<SequenceCachePool::ResourcePoolAccess::GroupPoolGeometry,
+             kMaxPhysicalGroups>
+      pool_group_geoms{};
+  for (std::size_t g = 0; g < physical_groups_.size(); ++g) {
+    const PhysicalGroupConfig& gc = physical_groups_[g];
+    pool_group_geoms[g] =
+        SequenceCachePool::ResourcePoolAccess::GroupPoolGeometry{
+            .group_id = gc.group_id,
+            .kind = gc.kind,
+            .page_tokens = gc.page_tokens,
+            .window_tokens = gc.window_tokens,
+            .capacity = gc.capacity,
+            .direct_ane_compatible = gc.direct_ane_compatible};
+  }
+
   if (cache_pool_ != nullptr) {
     SequenceCachePool::ResourcePoolAccess::configure(
         *cache_pool_,
@@ -471,20 +638,66 @@ HostScheduler::HostScheduler(Config config)
             .backing_slice_count = backing_slots_.size(),
             .logits_slot_count = logits_cap,
             .total_kv_blocks = total_blocks,
+            .groups = std::span<
+                const SequenceCachePool::ResourcePoolAccess::GroupPoolGeometry>(
+                pool_group_geoms.data(), physical_groups_.size()),
             .strict_physical_logits_bounds = retained_logits_pool_backed_});
   }
 
-  scratch_read_blocks_.assign(max_blocks_per_seq_, 0U);
-  scratch_write_blocks_.assign(max_blocks_per_seq_, 0U);
+  scratch_group_read_.resize(physical_groups_.size());
+  scratch_group_write_.resize(physical_groups_.size());
+  const std::uint32_t ane_chunk_pad =
+      prefill_chunk_cap(runtime::ExecutionTarget::kAne);
+  std::size_t max_group_pages = max_blocks_per_seq_;
+  auto group_turn_storage_cap = [&](const PhysicalGroupConfig& gc) noexcept {
+    if (gc.kind == runtime::CachePhysicalGroupKind::kFixedCheckpointSlots) {
+      return std::max<std::size_t>(gc.max_pages_per_turn,
+                                   checkpoints_per_owner_cap_);
+    }
+    const std::uint32_t pt = std::max<std::uint32_t>(1U, gc.page_tokens);
+    const std::size_t by_ctx =
+        static_cast<std::size_t>((spec_.max_context_tokens + pt - 1ULL) / pt);
+    const std::size_t direct_pad =
+        gc.direct_ane_compatible
+            ? static_cast<std::size_t>(
+                  (spec_.max_context_tokens + ane_chunk_pad + pt - 1ULL) / pt)
+            : 0U;
+    return std::max<std::size_t>(
+        {gc.max_pages_per_turn, max_blocks_per_seq_, by_ctx, direct_pad});
+  };
+  for (std::size_t g = 0; g < physical_groups_.size(); ++g) {
+    const std::size_t cap = group_turn_storage_cap(physical_groups_[g]);
+    scratch_group_read_[g].assign(cap, 0U);
+    scratch_group_write_[g].assign(cap, 0U);
+    max_group_pages = std::max(max_group_pages, cap);
+  }
+  scratch_group_releases_.reserve(physical_groups_.size());
+  scratch_retire_read_.assign(max_group_pages, 0U);
+  scratch_retire_write_.assign(max_group_pages, 0U);
+  scratch_replenish_pages_.assign(max_group_pages, 0U);
 
   for (auto& t : turns_) {
     t->owner_overrides.resize(state_owner_count_);
     t->owner_override_checkpoints.resize(state_owner_count_ *
                                          checkpoints_per_owner_cap_);
-    t->read_prefix_blocks.allocate(max_blocks_per_seq_);
-    t->write_blocks.allocate(max_blocks_per_seq_);
-    t->pending_copies.allocate(1U +
-                               state_layout_.sparse_checkpoint_owner_count);
+    t->groups.resize(physical_groups_.size());
+    t->group_bindings.resize(physical_groups_.size());
+    for (std::size_t g = 0; g < physical_groups_.size(); ++g) {
+      const PhysicalGroupConfig& gc = physical_groups_[g];
+      GroupTurnState& gs = t->groups[g];
+      gs.group_id = gc.group_id;
+      gs.kind = gc.kind;
+      gs.access = gc.access;
+      gs.page_tokens = gc.page_tokens;
+      gs.window_tokens = gc.window_tokens;
+      const std::size_t cap = group_turn_storage_cap(gc);
+      gs.read_pages.allocate(cap);
+      gs.write_pages.allocate(cap);
+      gs.page_table.allocate(cap * 2U);
+    }
+    t->pending_copies.allocate(physical_groups_.size() +
+                               state_layout_.sparse_checkpoint_owner_count +
+                               2U);
   }
 
   // Initialize physical scratch & handoff lease table from the immutable
@@ -568,6 +781,7 @@ HostScheduler::HostScheduler(Config config)
     sub.row_owner_deltas.resize(workers * state_owner_count_);
     sub.row_owner_delta_checkpoints.resize(workers * state_owner_count_ *
                                            checkpoints_per_owner_cap_);
+    sub.row_group_bindings.resize(workers * physical_groups_.size());
     // Pre-bind every delta slot's checkpoint buffer ONCE at initialization so
     // per-token submission setup touches zero owner arrays.
     for (std::size_t i = 0; i < sub.row_owner_deltas.size(); ++i) {
@@ -837,28 +1051,150 @@ void HostScheduler::ack_token(std::uint32_t worker_idx, bool continue_decode,
 bool HostScheduler::copy_confirmed_state_owners(
     std::uint32_t worker_idx, std::vector<StateOwnerCheckpoint>& out_owners,
     std::vector<std::vector<std::uint64_t>>& out_checkpoints,
-    std::vector<std::uint32_t>* out_retained_blocks) const {
+    std::vector<std::uint32_t>* out_retained_blocks,
+    std::vector<PhysicalGroupPages>* out_retained_groups,
+    std::vector<std::vector<std::uint32_t>>* out_retained_group_storage,
+    std::vector<std::vector<PhysicalCheckpointSlot>>*
+        out_retained_group_checkpoints) const {
   const std::scoped_lock lock(mutex_);
   const ActiveTurn& turn = *turns_[worker_idx];
   out_owners.clear();
+
   if (out_retained_blocks != nullptr) {
     out_retained_blocks->clear();
-    const std::size_t total_blocks = static_cast<std::size_t>(
-        (turn.processed_position + kv_block_tokens_ - 1ULL) / kv_block_tokens_);
-    const std::size_t cap = out_retained_blocks->capacity();
-    for (const std::uint32_t b : turn.read_prefix_blocks) {
-      if (out_retained_blocks->size() >= total_blocks ||
-          out_retained_blocks->size() >= cap) {
-        break;
+    if (primary_paged_group_idx_ < turn.groups.size()) {
+      const GroupTurnState& grp = turn.groups[primary_paged_group_idx_];
+      const std::uint32_t pt = std::max<std::uint32_t>(1U, grp.page_tokens);
+      const std::size_t total_pages =
+          static_cast<std::size_t>((turn.processed_position + pt - 1ULL) / pt);
+      const std::size_t active_pages =
+          total_pages > grp.first_logical_page
+              ? (total_pages - static_cast<std::size_t>(grp.first_logical_page))
+              : 0U;
+      const std::size_t cap = out_retained_blocks->capacity();
+      for (const std::uint32_t b : grp.read_pages) {
+        if (out_retained_blocks->size() >= active_pages ||
+            out_retained_blocks->size() >= cap) {
+          break;
+        }
+        out_retained_blocks->push_back(b);
       }
-      out_retained_blocks->push_back(b);
+      for (const std::uint32_t b : grp.write_pages) {
+        if (out_retained_blocks->size() >= active_pages ||
+            out_retained_blocks->size() >= cap) {
+          break;
+        }
+        out_retained_blocks->push_back(b);
+      }
     }
-    for (const std::uint32_t b : turn.write_blocks) {
-      if (out_retained_blocks->size() >= total_blocks ||
-          out_retained_blocks->size() >= cap) {
-        break;
+  }
+
+  if (out_retained_groups != nullptr && out_retained_group_storage != nullptr &&
+      out_retained_group_storage->size() >= turn.groups.size() &&
+      out_retained_groups->capacity() >= turn.groups.size()) {
+    out_retained_groups->clear();
+    for (std::size_t g = 0; g < turn.groups.size(); ++g) {
+      const GroupTurnState& grp = turn.groups[g];
+      auto& dst = (*out_retained_group_storage)[g];
+      dst.clear();
+      std::span<const PhysicalCheckpointSlot> ckpt_span{};
+      if (out_retained_group_checkpoints != nullptr &&
+          g < out_retained_group_checkpoints->size()) {
+        (*out_retained_group_checkpoints)[g].clear();
       }
-      out_retained_blocks->push_back(b);
+      if (grp.kind == runtime::CachePhysicalGroupKind::kFixedCheckpointSlots) {
+        auto* dst_cps = (out_retained_group_checkpoints != nullptr &&
+                         g < out_retained_group_checkpoints->size())
+                            ? &(*out_retained_group_checkpoints)[g]
+                            : nullptr;
+        auto append_ckpt = [&](std::uint64_t pos, std::uint32_t slot_id) {
+          if (pos == 0 || pos > turn.processed_position) {
+            return;
+          }
+          if (dst_cps != nullptr) {
+            for (const PhysicalCheckpointSlot& existing : *dst_cps) {
+              if (existing.position == pos) {
+                return;
+              }
+            }
+            if (dst_cps->size() < dst_cps->capacity()) {
+              dst_cps->push_back(
+                  PhysicalCheckpointSlot{.position = pos, .slot_id = slot_id});
+            }
+          }
+          if (dst.size() < dst.capacity()) {
+            dst.push_back(slot_id);
+          }
+        };
+        if (grp.capture_confirmed && grp.capture_fixed_slot.has_value() &&
+            grp.capture_checkpoint_position.has_value()) {
+          append_ckpt(*grp.capture_checkpoint_position,
+                      *grp.capture_fixed_slot);
+        }
+        if (grp.write_fixed_slot.has_value()) {
+          append_ckpt(turn.processed_position, *grp.write_fixed_slot);
+          if (g < physical_groups_.size() &&
+              !physical_groups_[g].planned_strict_slots) {
+            // Unbound logical executor without a prepared GPU checkpoint pool:
+            // preserve backend-confirmed logical checkpoints from owner deltas.
+            for (std::size_t o = 0;
+                 o < state_owner_count_ && o < state_layout_.owners.size();
+                 ++o) {
+              if (state_layout_.owners[o].restore_rule !=
+                      runtime::StateRestoreRule::kSparseCheckpoint ||
+                  !turn.owner_overrides[o].has_checkpoints) {
+                continue;
+              }
+              const std::size_t base = o * checkpoints_per_owner_cap_;
+              for (std::uint32_t c = 0;
+                   c < turn.owner_overrides[o].checkpoint_count; ++c) {
+                append_ckpt(turn.owner_override_checkpoints[base + c],
+                            *grp.write_fixed_slot);
+              }
+              break;
+            }
+          }
+        }
+        if (dst_cps != nullptr) {
+          ckpt_span = *dst_cps;
+        }
+        out_retained_groups->push_back(
+            PhysicalGroupPages{.physical_group_id = grp.group_id,
+                               .base_logical_page = 0,
+                               .page_ids = dst,
+                               .fixed_checkpoint_slot = grp.write_fixed_slot,
+                               .checkpoint_position = turn.processed_position,
+                               .checkpoint_slots = ckpt_span});
+      } else {
+        const std::uint32_t pt = std::max<std::uint32_t>(1U, grp.page_tokens);
+        const std::size_t total_pages = static_cast<std::size_t>(
+            (turn.processed_position + pt - 1ULL) / pt);
+        const std::size_t active_pages =
+            total_pages > grp.first_logical_page
+                ? (total_pages -
+                   static_cast<std::size_t>(grp.first_logical_page))
+                : 0U;
+        const std::size_t cap = dst.capacity();
+        for (const std::uint32_t b : grp.read_pages) {
+          if (dst.size() >= active_pages || dst.size() >= cap) {
+            break;
+          }
+          dst.push_back(b);
+        }
+        for (const std::uint32_t b : grp.write_pages) {
+          if (dst.size() >= active_pages || dst.size() >= cap) {
+            break;
+          }
+          dst.push_back(b);
+        }
+        out_retained_groups->push_back(
+            PhysicalGroupPages{.physical_group_id = grp.group_id,
+                               .base_logical_page = grp.first_logical_page,
+                               .page_ids = dst,
+                               .fixed_checkpoint_slot = std::nullopt,
+                               .checkpoint_position = 0,
+                               .checkpoint_slots = {}});
+      }
     }
   }
   if (state_owner_count_ == 0) {
@@ -907,6 +1243,32 @@ bool HostScheduler::copy_confirmed_state_owners(
         }
       }
     }
+    const bool strict_fixed_pool =
+        (fixed_group_idx_ < physical_groups_.size() &&
+         physical_groups_[fixed_group_idx_].planned_strict_slots);
+    if (rule == runtime::StateRestoreRule::kSparseCheckpoint &&
+        fixed_group_idx_ < turn.groups.size() &&
+        (strict_fixed_pool || !ov.has_checkpoints)) {
+      const GroupTurnState& fg = turn.groups[fixed_group_idx_];
+      auto append_sorted_unique = [&](std::uint64_t cp) {
+        if (cp == 0 || cp > pos || dst_cps.size() >= dst_cps.capacity()) {
+          return;
+        }
+        if (std::find(dst_cps.begin(), dst_cps.end(), cp) != dst_cps.end()) {
+          return;
+        }
+        dst_cps.push_back(cp);
+        if (dst_cps.size() >= 2U && dst_cps[dst_cps.size() - 2U] > cp) {
+          std::sort(dst_cps.begin(), dst_cps.end());
+        }
+      };
+      if (fg.capture_confirmed && fg.capture_checkpoint_position.has_value()) {
+        append_sorted_unique(*fg.capture_checkpoint_position);
+      }
+      if (fg.write_fixed_slot.has_value()) {
+        append_sorted_unique(pos);
+      }
+    }
     out_owners.push_back(
         StateOwnerCheckpoint{.state_id = state_id,
                              .processed_position = pos,
@@ -925,19 +1287,50 @@ void HostScheduler::release_turn(std::uint32_t worker_idx,
     if (turn.active) {
       retire_turn_handoff_locked(turn);
       if (cache_pool_ != nullptr) {
+        std::array<SequenceCachePool::ResourcePoolAccess::GroupRelease, 16>
+            releases{};
+        std::size_t rel_n = 0;
+        for (const GroupTurnState& grp : turn.groups) {
+          if (rel_n >= releases.size()) {
+            break;
+          }
+          releases[rel_n++] =
+              SequenceCachePool::ResourcePoolAccess::GroupRelease{
+                  .group_id = grp.group_id,
+                  .read_pages = grp.read_pages.view(),
+                  .write_pages = grp.write_pages.view(),
+                  .cow_source_page = grp.cow_source_page,
+                  .write_fixed_slot = grp.write_fixed_slot,
+                  .read_fixed_slot = grp.read_fixed_slot,
+                  .capture_fixed_slot = grp.capture_fixed_slot};
+        }
         SequenceCachePool::ResourcePoolAccess::release_turn_resources(
             *cache_pool_,
             SequenceCachePool::ResourcePoolAccess::TurnResourceRelease{
                 .backing_slice_idx = turn.backing_slot_idx,
                 .backing_id = turn.backing_id,
-                .read_blocks = turn.read_prefix_blocks.view(),
-                .write_blocks = turn.write_blocks.view(),
-                .cow_source_block = turn.cow_source_block,
+                .groups = std::span(releases.data(), rel_n),
                 .private_logits_slot = turn.private_retained_logits_slot,
                 .base_logits_slot = turn.base_retained_logits_slot});
       }
-      turn.read_prefix_blocks.clear();
-      turn.write_blocks.clear();
+      for (GroupTurnState& grp : turn.groups) {
+        grp.first_logical_page = 0;
+        grp.page_table_version = 0;
+        grp.read_pages.clear();
+        grp.write_pages.clear();
+        grp.page_table.clear();
+        grp.cow_source_page.reset();
+        grp.exclusive_tail_in_place = false;
+        grp.direct_ane_contiguous = false;
+        grp.direct_ane_start_page = 0;
+        grp.direct_ane_page_count = 0;
+        grp.direct_ane_padded_tokens = 0;
+        grp.read_fixed_slot.reset();
+        grp.write_fixed_slot.reset();
+        grp.capture_fixed_slot.reset();
+        grp.capture_checkpoint_position.reset();
+        grp.capture_confirmed = false;
+      }
       turn.pending_copies.clear();
       if (reserved_seq_tokens_ >= turn.reserved_seq_tokens) {
         reserved_seq_tokens_ -= turn.reserved_seq_tokens;
@@ -951,8 +1344,9 @@ void HostScheduler::release_turn(std::uint32_t worker_idx,
       turn.stage = TurnStage::kIdle;
       turn.slot_cookie = nullptr;
       turn.base_cache = nullptr;
+      turn.known_branch_point.reset();
+      turn.prefill_route = PrefillHandoffRoute::kMetal;
       turn.backing_slot_idx.reset();
-      turn.cow_source_block.reset();
       turn.private_retained_logits_slot.reset();
       turn.confirmed_retained_logits_slot.reset();
       turn.base_retained_logits_slot.reset();
@@ -960,6 +1354,7 @@ void HostScheduler::release_turn(std::uint32_t worker_idx,
       turn.assigned_storage_generation = 0;
       turn.confirmed_storage_generation = 0;
       turn.has_confirmed_owners = false;
+      turn.state_poisoned = false;
       turn.any_owner_override = false;
       turn.has_in_flight = false;
       turn.cancelled = false;
@@ -1003,26 +1398,311 @@ void HostScheduler::release_prepared_admission_locked(
     prep.resources_acquired = false;
     return;
   }
+  std::array<SequenceCachePool::ResourcePoolAccess::GroupRelease, 16>
+      releases{};
+  std::size_t rel_n = 0;
+  for (std::size_t g = 0; g < prep.group_count; ++g) {
+    const PreparedGroupState& pg = prep.groups[g];
+    if (!pg.acquired || rel_n >= releases.size()) {
+      continue;
+    }
+    releases[rel_n++] = SequenceCachePool::ResourcePoolAccess::GroupRelease{
+        .group_id = pg.group_id,
+        .read_pages = std::span<const std::uint32_t>(
+            scratch_group_read_[g].data(), pg.read_count),
+        .write_pages = std::span<const std::uint32_t>(
+            scratch_group_write_[g].data(), pg.write_count),
+        .cow_source_page = pg.cow_source_page,
+        .write_fixed_slot = pg.write_fixed_slot,
+        .read_fixed_slot = pg.read_fixed_slot,
+        .capture_fixed_slot = std::nullopt};
+  }
   SequenceCachePool::ResourcePoolAccess::release_turn_resources(
-      *cache_pool_,
-      SequenceCachePool::ResourcePoolAccess::TurnResourceRelease{
-          .backing_slice_idx = prep.backing_slot_idx,
-          .backing_id = prep.backing_id,
-          .read_blocks = std::span<const std::uint32_t>(
-              scratch_read_blocks_.data(), prep.read_block_count),
-          .write_blocks = std::span<const std::uint32_t>(
-              scratch_write_blocks_.data(), prep.write_block_count),
-          .cow_source_block = prep.cow_source_block,
-          .private_logits_slot = prep.private_logits_slot,
-          .base_logits_slot = prep.base_logits_slot});
+      *cache_pool_, SequenceCachePool::ResourcePoolAccess::TurnResourceRelease{
+                        .backing_slice_idx = prep.backing_slot_idx,
+                        .backing_id = prep.backing_id,
+                        .groups = std::span(releases.data(), rel_n),
+                        .private_logits_slot = prep.private_logits_slot,
+                        .base_logits_slot = prep.base_logits_slot});
   prep.backing_slot_idx.reset();
   prep.backing_id = 0;
-  prep.read_block_count = 0;
-  prep.write_block_count = 0;
-  prep.cow_source_block.reset();
+  prep.group_count = 0;
   prep.private_logits_slot.reset();
   prep.base_logits_slot.reset();
+  prep.prefill_route = PrefillHandoffRoute::kMetal;
+  prep.force_metal_fallback = false;
   prep.resources_acquired = false;
+}
+
+std::uint32_t HostScheduler::count_active_gpu_decode_turns_locked()
+    const noexcept {
+  std::uint32_t count = 0;
+  for (const auto& t : turns_) {
+    if (t->active && !t->cancelled && t->stage != TurnStage::kTerminal &&
+        (t->prefill_notified || t->uses_retained_logits)) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+std::uint32_t HostScheduler::count_active_ane_prefill_turns_locked()
+    const noexcept {
+  std::uint32_t count = 0;
+  for (const auto& t : turns_) {
+    if (t->active && !t->cancelled && t->stage != TurnStage::kTerminal &&
+        !t->prefill_notified &&
+        (t->prefill_route == PrefillHandoffRoute::kAneDirect ||
+         t->prefill_route == PrefillHandoffRoute::kAneStaged)) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+void HostScheduler::rebuild_group_binding_locked(ActiveTurn& turn,
+                                                 std::size_t g) noexcept {
+  GroupTurnState& gs = turn.groups[g];
+  gs.page_table.clear();
+  for (const std::uint32_t p : gs.read_pages) {
+    gs.page_table.push_back(p);
+  }
+  for (const std::uint32_t p : gs.write_pages) {
+    gs.page_table.push_back(p);
+  }
+  ++gs.page_table_version;
+  const std::uint64_t earliest =
+      (gs.kind == runtime::CachePhysicalGroupKind::kSlidingWindowPages &&
+       gs.window_tokens > 0 && turn.processed_position > gs.window_tokens)
+          ? (turn.processed_position - gs.window_tokens)
+          : 0ULL;
+  turn.group_bindings[g] = BatchPhysicalGroupBinding{
+      .physical_group_id = gs.group_id,
+      .kind = gs.kind,
+      .access = gs.access,
+      .logical_page_tokens = gs.page_tokens,
+      .window_tokens = gs.window_tokens,
+      .earliest_retained_token = earliest,
+      .page_table_base_logical_page = gs.first_logical_page,
+      .page_table_version = gs.page_table_version,
+      .read_prefix_pages = gs.read_pages.view(),
+      .write_pages = gs.write_pages.view(),
+      .page_table = gs.page_table.view(),
+      .exclusive_tail_in_place = gs.exclusive_tail_in_place,
+      .uses_direct_ane_run = gs.direct_ane_contiguous,
+      .direct_run_start_page = gs.direct_ane_start_page,
+      .direct_run_page_count = gs.direct_ane_page_count,
+      .direct_run_padded_tokens = gs.direct_ane_padded_tokens,
+      .source_checkpoint_slot = gs.read_fixed_slot,
+      .private_working_slot = gs.write_fixed_slot};
+}
+
+void HostScheduler::refresh_turn_group_bindings_locked(
+    ActiveTurn& turn) noexcept {
+  for (std::size_t g = 0; g < turn.groups.size(); ++g) {
+    rebuild_group_binding_locked(turn, g);
+  }
+}
+
+std::span<const BatchPhysicalGroupBinding>
+HostScheduler::bind_row_physical_groups_locked(SubmissionRecord& sub,
+                                               const ActiveTurn& turn,
+                                               RowBindingQuery query) noexcept {
+  const std::size_t g_count = turn.group_bindings.size();
+  if (g_count == 0) {
+    return {};
+  }
+  const std::size_t base = query.row_idx * g_count;
+  if (base + g_count > sub.row_group_bindings.size()) {
+    return turn.group_bindings;
+  }
+  for (std::size_t g = 0; g < g_count; ++g) {
+    BatchPhysicalGroupBinding b = turn.group_bindings[g];
+    const GroupTurnState& gs = turn.groups[g];
+    if (query.phase == BatchRowPhase::kPrefillChunk &&
+        turn.prefill_route == PrefillHandoffRoute::kAneDirect &&
+        gs.direct_ane_contiguous && query.padded_tokens > 0 &&
+        gs.kind != runtime::CachePhysicalGroupKind::kFixedCheckpointSlots) {
+      const std::uint32_t pt = std::max<std::uint32_t>(1U, gs.page_tokens);
+      const std::uint64_t start_lp = query.start_position / pt;
+      const std::uint32_t chunk_pages = (query.padded_tokens + pt - 1U) / pt;
+      bool valid_chunk_run = (query.start_position % pt == 0) &&
+                             (start_lp >= gs.first_logical_page);
+      std::uint32_t run_start = 0;
+      std::size_t write_offset = 0;
+      if (valid_chunk_run) {
+        const std::size_t pt_idx =
+            static_cast<std::size_t>(start_lp - gs.first_logical_page);
+        const std::size_t read_n = gs.read_pages.size();
+        const auto pt_view = gs.page_table.view();
+        const auto w_view = gs.write_pages.view();
+        if (pt_idx >= read_n && pt_idx + chunk_pages <= pt_view.size() &&
+            (pt_idx - read_n) + chunk_pages <= w_view.size() &&
+            chunk_pages > 0) {
+          write_offset = pt_idx - read_n;
+          run_start = pt_view[pt_idx];
+          if (w_view[write_offset] != run_start) {
+            valid_chunk_run = false;
+          }
+          for (std::uint32_t k = 1; valid_chunk_run && k < chunk_pages; ++k) {
+            if (pt_view[pt_idx + k] != run_start + k ||
+                w_view[write_offset + k] != run_start + k) {
+              valid_chunk_run = false;
+              break;
+            }
+          }
+        } else {
+          valid_chunk_run = false;
+        }
+      }
+      if (valid_chunk_run) {
+        b.uses_direct_ane_run = true;
+        b.direct_run_start_page = run_start;
+        b.direct_run_page_count = chunk_pages;
+        b.direct_run_padded_tokens = query.padded_tokens;
+        b.write_pages = gs.write_pages.view().subspan(write_offset);
+      } else {
+        b.uses_direct_ane_run = false;
+        b.direct_run_start_page = 0;
+        b.direct_run_page_count = 0;
+        b.direct_run_padded_tokens = 0;
+      }
+    } else {
+      b.uses_direct_ane_run = false;
+      b.direct_run_start_page = 0;
+      b.direct_run_page_count = 0;
+      b.direct_run_padded_tokens = 0;
+    }
+    sub.row_group_bindings[base + g] = b;
+  }
+  return std::span<const BatchPhysicalGroupBinding>(
+      sub.row_group_bindings.data() + base, g_count);
+}
+
+void HostScheduler::retire_passed_sliding_pages_locked(
+    ActiveTurn& turn) noexcept {
+  if (cache_pool_ == nullptr || turn.processed_position == 0) {
+    return;
+  }
+  for (std::size_t g = 0; g < turn.groups.size(); ++g) {
+    GroupTurnState& grp = turn.groups[g];
+    if (grp.kind != runtime::CachePhysicalGroupKind::kSlidingWindowPages ||
+        grp.window_tokens == 0) {
+      continue;
+    }
+    const std::uint32_t pt = std::max<std::uint32_t>(1U, grp.page_tokens);
+    const std::uint64_t win_start =
+        turn.processed_position > grp.window_tokens
+            ? (turn.processed_position - grp.window_tokens)
+            : 0ULL;
+    // Always keep `earliest_retained_token` current in O(1) without touching
+    // the page table or bumping `page_table_version` when no page retires.
+    turn.group_bindings[g].earliest_retained_token = win_start;
+    const std::uint64_t new_first_page = win_start / pt;
+    if (new_first_page <= grp.first_logical_page) {
+      continue;
+    }
+    std::size_t retire_n =
+        static_cast<std::size_t>(new_first_page - grp.first_logical_page);
+    std::size_t rr_n = 0;
+    std::size_t rw_n = 0;
+
+    const std::size_t from_read = std::min(
+        {retire_n, grp.read_pages.size(), scratch_retire_read_.size()});
+    for (std::size_t i = 0; i < from_read; ++i) {
+      scratch_retire_read_[rr_n++] = grp.read_pages.view()[i];
+    }
+    grp.read_pages.erase_front(from_read);
+    retire_n -= from_read;
+
+    const std::size_t from_write = std::min(
+        {retire_n, grp.write_pages.size(), scratch_retire_write_.size()});
+    for (std::size_t i = 0; i < from_write; ++i) {
+      scratch_retire_write_[rw_n++] = grp.write_pages.view()[i];
+    }
+    grp.write_pages.erase_front(from_write);
+    const std::size_t retired_total = from_read + from_write;
+    if (retired_total == 0) {
+      continue;
+    }
+    grp.first_logical_page += retired_total;
+    grp.page_table.erase_front(retired_total);
+    ++grp.page_table_version;
+
+    SequenceCachePool::ResourcePoolAccess::retire_turn_pages(
+        *cache_pool_, grp.group_id,
+        std::span<const std::uint32_t>(scratch_retire_read_.data(), rr_n),
+        std::span<const std::uint32_t>(scratch_retire_write_.data(), rw_n));
+
+    BatchPhysicalGroupBinding& b = turn.group_bindings[g];
+    b.page_table_base_logical_page = grp.first_logical_page;
+    b.page_table_version = grp.page_table_version;
+    b.read_prefix_pages = grp.read_pages.view();
+    b.write_pages = grp.write_pages.view();
+    b.page_table = grp.page_table.view();
+  }
+}
+
+std::uint32_t HostScheduler::fit_sliding_group_chunk_locked(
+    ActiveTurn& turn, SlidingChunkQuery query) noexcept {
+  if (cache_pool_ == nullptr || query.desired_valid == 0) {
+    return query.desired_valid;
+  }
+  std::uint32_t allowed_valid = query.desired_valid;
+  for (std::size_t g = 0; g < turn.groups.size(); ++g) {
+    GroupTurnState& grp = turn.groups[g];
+    if (grp.kind != runtime::CachePhysicalGroupKind::kSlidingWindowPages) {
+      continue;
+    }
+    const std::uint32_t pt = std::max<std::uint32_t>(1U, grp.page_tokens);
+    const std::uint64_t target_end_pos = query.start_position + allowed_valid;
+    const std::uint64_t needed_end_page = (target_end_pos + pt - 1ULL) / pt;
+    const std::uint64_t have_end_page =
+        grp.first_logical_page + grp.read_pages.size() + grp.write_pages.size();
+    if (needed_end_page > have_end_page) {
+      const std::size_t extra_wanted =
+          static_cast<std::size_t>(needed_end_page - have_end_page);
+      const std::size_t write_room =
+          grp.write_pages.capacity() > grp.write_pages.size()
+              ? (grp.write_pages.capacity() - grp.write_pages.size())
+              : 0U;
+      const std::size_t pt_room =
+          grp.page_table.capacity() > grp.page_table.size()
+              ? (grp.page_table.capacity() - grp.page_table.size())
+              : 0U;
+      const std::size_t max_add = std::min(
+          {extra_wanted, write_room, pt_room, scratch_replenish_pages_.size()});
+      if (max_add > 0) {
+        const std::size_t got =
+            SequenceCachePool::ResourcePoolAccess::acquire_up_to_write_pages(
+                *cache_pool_, grp.group_id, max_add, scratch_replenish_pages_);
+        if (got > 0) {
+          for (std::size_t k = 0; k < got; ++k) {
+            const std::uint32_t p = scratch_replenish_pages_[k];
+            grp.write_pages.push_back(p);
+            grp.page_table.push_back(p);
+          }
+          ++grp.page_table_version;
+          BatchPhysicalGroupBinding& b = turn.group_bindings[g];
+          b.page_table_version = grp.page_table_version;
+          b.write_pages = grp.write_pages.view();
+          b.page_table = grp.page_table.view();
+        }
+      }
+    }
+    const std::uint64_t avail_end_page =
+        grp.first_logical_page + grp.read_pages.size() + grp.write_pages.size();
+    const std::uint64_t avail_end_token = avail_end_page * pt;
+    if (avail_end_token <= query.start_position) {
+      return 0;
+    }
+    const std::uint64_t group_cap_valid =
+        avail_end_token - query.start_position;
+    if (group_cap_valid < allowed_valid) {
+      allowed_valid = static_cast<std::uint32_t>(group_cap_valid);
+    }
+  }
+  return allowed_valid;
 }
 
 bool HostScheduler::try_prepare_admission_locked(
@@ -1033,10 +1713,6 @@ bool HostScheduler::try_prepare_admission_locked(
   const std::uint64_t cold_needed =
       static_cast<std::uint64_t>(prompt_tokens.size()) +
       static_cast<std::uint64_t>(in.max_output_tokens);
-  const std::size_t total_needed_blocks =
-      std::min(max_blocks_per_seq_,
-               static_cast<std::size_t>(
-                   (cold_needed + kv_block_tokens_ - 1ULL) / kv_block_tokens_));
 
   std::uint64_t best_feasible_needed = cold_needed;
   bool found_feasible_needed = false;
@@ -1061,36 +1737,220 @@ bool HostScheduler::try_prepare_admission_locked(
     return plan;
   };
 
+  struct RouteIntent {
+    bool want_ane = false;
+    bool allow_direct = false;
+    bool allow_staged = false;
+    bool fallback_to_metal = false;
+    std::uint32_t direct_tokens = 0;
+  };
+
+  const auto compute_route_intent =
+      [&](std::uint64_t resume_pos) noexcept -> RouteIntent {
+    RouteIntent intent{};
+    if (load_plan_ == nullptr || prompt_tokens.empty()) {
+      return intent;
+    }
+    const auto policy = load_plan_->settings().ane_prefill;
+    if (policy == runtime::AnePrefillPolicy::kDisabled) {
+      return intent;
+    }
+    const auto& geom = load_plan_->cache_geometry();
+    const auto& ane_cap = load_plan_->ane_capability();
+    const std::uint32_t chunk_cap =
+        prefill_chunk_cap(runtime::ExecutionTarget::kAne);
+    const std::uint32_t max_ane_conc = std::min<std::uint32_t>(
+        ane_cap.has_value()
+            ? std::max<std::uint32_t>(1U, ane_cap->max_concurrent_predictions)
+            : 1U,
+        std::max<std::uint32_t>(1U,
+                                load_plan_->scratch_layout().prediction_slots));
+
+    if (policy == runtime::AnePrefillPolicy::kAuto) {
+      // Auto retains existing GPU prefixes on Metal and only selects ANE for
+      // fresh prompts when another turn is actively in GPU decode, prompt
+      // length sits in the measured overlap range, and ANE is not saturated.
+      if (resume_pos > 0) {
+        return intent;
+      }
+      const auto& pl = load_plan_->prefill_preview();
+      if (pl.selected_fresh_target != runtime::ExecutionTarget::kAne) {
+        return intent;
+      }
+      if (count_active_gpu_decode_turns_locked() == 0) {
+        intent.fallback_to_metal = true;
+        return intent;
+      }
+      if (pl.measured_evidence.has_value()) {
+        if (pl.measured_evidence->min_overlap_prompt_tokens > 0 &&
+            prompt_tokens.size() <
+                pl.measured_evidence->min_overlap_prompt_tokens) {
+          intent.fallback_to_metal = true;
+          return intent;
+        }
+        if (pl.measured_evidence->max_overlap_prompt_tokens > 0 &&
+            prompt_tokens.size() >
+                pl.measured_evidence->max_overlap_prompt_tokens) {
+          intent.fallback_to_metal = true;
+          return intent;
+        }
+      }
+      if (count_active_ane_prefill_turns_locked() >= max_ane_conc) {
+        intent.fallback_to_metal = true;
+        return intent;
+      }
+      const bool bp_breaks_direct =
+          in.known_branch_point.has_value() &&
+          *in.known_branch_point < prompt_tokens.size() &&
+          (*in.known_branch_point % chunk_cap) != 0;
+      const std::uint64_t num_chunks =
+          (prompt_tokens.size() + chunk_cap - 1U) / chunk_cap;
+      intent.want_ane = true;
+      intent.allow_direct = geom.supports_direct_ane_kv && !bp_breaks_direct;
+      intent.allow_staged =
+          geom.supports_staged_ane_kv ||
+          (ane_cap.has_value() && ane_cap->supports_staged_transfer);
+      intent.fallback_to_metal = true;
+      intent.direct_tokens = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+          num_chunks * chunk_cap, std::numeric_limits<std::uint32_t>::max()));
+      return intent;
+    }
+
+    // kEnabled: honor the plan's ANE schedule selection.
+    const runtime::PhaseSchedule& sched =
+        load_plan_->select_prefill_schedule(resume_pos, false);
+    if (sched.default_target == runtime::ExecutionTarget::kAne) {
+      const bool bp_breaks_direct =
+          in.known_branch_point.has_value() &&
+          *in.known_branch_point < prompt_tokens.size() &&
+          (*in.known_branch_point % chunk_cap) != 0;
+      const std::uint64_t num_chunks =
+          (prompt_tokens.size() + chunk_cap - 1U) / chunk_cap;
+      intent.want_ane = true;
+      intent.allow_direct =
+          (resume_pos == 0 && geom.supports_direct_ane_kv && !bp_breaks_direct);
+      intent.allow_staged =
+          geom.supports_staged_ane_kv ||
+          (ane_cap.has_value() && ane_cap->supports_staged_transfer);
+      intent.fallback_to_metal =
+          (load_plan_->fallback_prefill_schedule() != nullptr);
+      intent.direct_tokens = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+          num_chunks * chunk_cap, std::numeric_limits<std::uint32_t>::max()));
+    }
+    return intent;
+  };
+
   // Evaluates one admission plan (either a pinned prefix candidate or cold
-  // full replay). Atomically acquires backing slice, complete block table, and
-  // optional retained-logits slot; rolls back all provisional resources via
-  // RAII on any failure without leaking pins or dispatching partial tables.
+  // full replay). Atomically acquires backing slice, all physical groups' page
+  // tables / fixed checkpoint slots, and optional retained-logits slot; rolls
+  // back all provisional resources via RAII on any failure without leaking pins
+  // or dispatching partial tables.
   const auto try_plan = [&](SequenceCachePool::Lease lease,
                             const ResumePlan& plan) noexcept -> bool {
     const bool has_pinned_base =
         plan.resume_position > 0 && static_cast<bool>(lease);
-    const std::span<const std::uint32_t> base_blocks =
-        has_pinned_base ? lease.handle().retained_block_ids
-                        : std::span<const std::uint32_t>{};
-    const std::size_t full_prefix_blocks =
-        has_pinned_base
-            ? static_cast<std::size_t>(plan.resume_position / kv_block_tokens_)
-            : 0U;
-    const std::uint32_t tail_rows =
-        has_pinned_base ? static_cast<std::uint32_t>(plan.resume_position %
-                                                     kv_block_tokens_)
-                        : 0U;
-    // Reject an incomplete paged prefix before acquiring a destination. A
-    // new writable block cannot supply history for tokens we would skip.
-    if (has_pinned_base && planned_kv_blocks_ != 0) {
-      const std::size_t required_source_blocks =
-          full_prefix_blocks + (tail_rows > 0 ? 1U : 0U);
-      if (base_blocks.size() < required_source_blocks) {
-        return false;
+
+    const auto find_base_group =
+        [&](std::uint32_t gid) noexcept -> const PhysicalGroupPages* {
+      if (!has_pinned_base) {
+        return nullptr;
       }
-      for (std::size_t b = 0; b < required_source_blocks; ++b) {
-        if (base_blocks[b] >= planned_kv_blocks_) {
+      for (const PhysicalGroupPages& gp : lease.handle().retained_group_pages) {
+        if (gp.physical_group_id == gid) {
+          return &gp;
+        }
+      }
+      return nullptr;
+    };
+
+    const auto resolve_base_fixed_slot =
+        [&](const PhysicalGroupConfig& gcfg) noexcept
+        -> std::pair<bool, std::optional<std::uint32_t>> {
+      if (!has_pinned_base) {
+        return {true, std::nullopt};
+      }
+      const PhysicalGroupPages* bg = find_base_group(gcfg.group_id);
+      if (bg == nullptr) {
+        // Legacy snapshot without `retained_group_pages`: valid only when
+        // backed by an explicit external `backing_id`.
+        return {lease.handle().backing_id != 0, std::nullopt};
+      }
+      // Require an exact position-to-slot match; never substitute a slot from
+      // another position when backing for `plan.resume_position` is absent.
+      if (!bg->checkpoint_slots.empty()) {
+        for (const PhysicalCheckpointSlot cs : bg->checkpoint_slots) {
+          if (cs.position == plan.resume_position) {
+            if (cs.slot_id < gcfg.capacity) {
+              return {true, cs.slot_id};
+            }
+            return {false, std::nullopt};
+          }
+        }
+        return {false, std::nullopt};
+      }
+      if (bg->fixed_checkpoint_slot.has_value() &&
+          bg->checkpoint_position == plan.resume_position &&
+          *bg->fixed_checkpoint_slot < gcfg.capacity) {
+        return {true, bg->fixed_checkpoint_slot};
+      }
+      return {false, std::nullopt};
+    };
+
+    // Validate strict source page/slot backing across all physical groups
+    // before acquiring any writable destination.
+    if (has_pinned_base) {
+      for (std::size_t g = 0; g < physical_groups_.size(); ++g) {
+        const PhysicalGroupConfig& gcfg = physical_groups_[g];
+        if (gcfg.kind ==
+            runtime::CachePhysicalGroupKind::kFixedCheckpointSlots) {
+          const auto [ok_fixed, _slot] = resolve_base_fixed_slot(gcfg);
+          if (!ok_fixed) {
+            return false;
+          }
+          continue;
+        }
+        if (!gcfg.planned_strict_pages) {
+          continue;
+        }
+        const std::uint32_t pt = std::max<std::uint32_t>(1U, gcfg.page_tokens);
+        const std::uint64_t first_page =
+            (gcfg.kind ==
+                 runtime::CachePhysicalGroupKind::kSlidingWindowPages &&
+             gcfg.window_tokens > 0 &&
+             plan.resume_position > gcfg.window_tokens)
+                ? ((plan.resume_position - gcfg.window_tokens) / pt)
+                : 0ULL;
+        const std::uint64_t end_full_page = plan.resume_position / pt;
+        const std::uint32_t tail_rows =
+            static_cast<std::uint32_t>(plan.resume_position % pt);
+        const std::size_t required_pages = static_cast<std::size_t>(
+            (end_full_page > first_page ? (end_full_page - first_page) : 0ULL) +
+            (tail_rows > 0 ? 1ULL : 0ULL));
+
+        const PhysicalGroupPages* bg = find_base_group(gcfg.group_id);
+        std::span<const std::uint32_t> src_pages{};
+        std::uint64_t src_first_page = 0;
+        if (bg != nullptr) {
+          src_pages = bg->page_ids;
+          src_first_page = bg->base_logical_page;
+        } else if (g == primary_paged_group_idx_ &&
+                   lease.handle().retained_group_pages.empty()) {
+          src_pages = lease.handle().retained_block_ids;
+          src_first_page = 0;
+        }
+        if (first_page < src_first_page) {
           return false;
+        }
+        const std::size_t shift =
+            static_cast<std::size_t>(first_page - src_first_page);
+        if (shift > src_pages.size() ||
+            (src_pages.size() - shift) < required_pages) {
+          return false;
+        }
+        for (std::size_t b = 0; b < required_pages; ++b) {
+          if (src_pages[shift + b] >= gcfg.capacity) {
+            return false;
+          }
         }
       }
     }
@@ -1122,8 +1982,12 @@ bool HostScheduler::try_prepare_admission_locked(
       return false;
     }
 
+    const RouteIntent intent =
+        compute_route_intent(has_pinned_base ? plan.resume_position : 0ULL);
+
     AdmissionPrepared prov{};
     prov.needed_tokens = needed;
+    prov.group_count = physical_groups_.size();
     struct ProvisionalRollback {
       HostScheduler* self = nullptr;
       AdmissionPrepared* prep = nullptr;
@@ -1134,6 +1998,9 @@ bool HostScheduler::try_prepare_admission_locked(
       }
       void commit() noexcept { self = nullptr; }
     } rollback_guard{this, &prov};
+
+    bool all_direct_groups_contiguous = intent.want_ane && intent.allow_direct;
+    bool any_direct_group = false;
 
     if (batch_executor_ != nullptr && cache_pool_ != nullptr) {
       const std::uint64_t base_bid =
@@ -1148,22 +2015,228 @@ bool HostScheduler::try_prepare_admission_locked(
       prov.backing_id = acq_backing->backing_id;
       prov.resources_acquired = true;
 
-      const auto acq_blocks =
-          SequenceCachePool::ResourcePoolAccess::acquire_turn_blocks(
+      auto release_prov_groups = [&]() noexcept {
+        std::array<SequenceCachePool::ResourcePoolAccess::GroupRelease, 16>
+            releases{};
+        std::size_t rel_n = 0;
+        for (std::size_t g = 0; g < prov.group_count; ++g) {
+          PreparedGroupState& pg = prov.groups[g];
+          if (!pg.acquired || rel_n >= releases.size()) {
+            continue;
+          }
+          releases[rel_n++] =
+              SequenceCachePool::ResourcePoolAccess::GroupRelease{
+                  .group_id = pg.group_id,
+                  .read_pages = std::span<const std::uint32_t>(
+                      scratch_group_read_[g].data(), pg.read_count),
+                  .write_pages = std::span<const std::uint32_t>(
+                      scratch_group_write_[g].data(), pg.write_count),
+                  .cow_source_page = pg.cow_source_page,
+                  .write_fixed_slot = pg.write_fixed_slot,
+                  .read_fixed_slot = pg.read_fixed_slot,
+                  .capture_fixed_slot = std::nullopt};
+          pg = PreparedGroupState{};
+        }
+        if (rel_n > 0) {
+          SequenceCachePool::ResourcePoolAccess::release_turn_resources(
               *cache_pool_,
-              SequenceCachePool::ResourcePoolAccess::BlockAcquireRequest{
-                  .base_blocks = base_blocks,
-                  .full_prefix_blocks = full_prefix_blocks,
-                  .tail_rows = tail_rows,
-                  .total_needed_blocks = total_needed_blocks,
-                  .out_read_blocks = scratch_read_blocks_,
-                  .out_write_blocks = scratch_write_blocks_});
-      if (!acq_blocks.has_value()) {
-        return false;
+              SequenceCachePool::ResourcePoolAccess::TurnResourceRelease{
+                  .backing_slice_idx = std::nullopt,
+                  .backing_id = 0,
+                  .groups = std::span(releases.data(), rel_n),
+                  .private_logits_slot = std::nullopt,
+                  .base_logits_slot = std::nullopt});
+        }
+      };
+
+      auto try_acquire_all_groups = [&](bool attempt_direct) noexcept -> bool {
+        all_direct_groups_contiguous = attempt_direct;
+        any_direct_group = false;
+        for (std::size_t g = 0; g < physical_groups_.size(); ++g) {
+          const PhysicalGroupConfig& gcfg = physical_groups_[g];
+          PreparedGroupState& pg = prov.groups[g];
+          pg = PreparedGroupState{};
+          pg.group_id = gcfg.group_id;
+
+          if (gcfg.kind ==
+              runtime::CachePhysicalGroupKind::kFixedCheckpointSlots) {
+            const auto [ok_fixed, base_slot] = resolve_base_fixed_slot(gcfg);
+            if (!ok_fixed) {
+              return false;
+            }
+            const auto acq_fixed =
+                SequenceCachePool::ResourcePoolAccess::acquire_fixed_slot(
+                    *cache_pool_, SequenceCachePool::ResourcePoolAccess::
+                                      FixedSlotAcquireRequest{
+                                          .group_id = gcfg.group_id,
+                                          .base_checkpoint_slot = base_slot});
+            if (!acq_fixed.has_value()) {
+              return false;
+            }
+            pg.read_fixed_slot = acq_fixed->read_slot;
+            pg.write_fixed_slot = acq_fixed->write_slot;
+            pg.acquired = true;
+            continue;
+          }
+
+          const std::uint32_t pt =
+              std::max<std::uint32_t>(1U, gcfg.page_tokens);
+          const std::uint64_t first_page =
+              (has_pinned_base &&
+               gcfg.kind ==
+                   runtime::CachePhysicalGroupKind::kSlidingWindowPages &&
+               gcfg.window_tokens > 0 &&
+               plan.resume_position > gcfg.window_tokens)
+                  ? ((plan.resume_position - gcfg.window_tokens) / pt)
+                  : 0ULL;
+          const std::uint64_t end_full_page =
+              has_pinned_base ? (plan.resume_position / pt) : 0ULL;
+          const std::size_t full_prefix_pages =
+              (has_pinned_base && end_full_page > first_page)
+                  ? static_cast<std::size_t>(end_full_page - first_page)
+                  : 0U;
+          const std::uint32_t tail_rows =
+              has_pinned_base
+                  ? static_cast<std::uint32_t>(plan.resume_position % pt)
+                  : 0U;
+
+          const std::uint64_t logical_end_page = (cold_needed + pt - 1ULL) / pt;
+          const std::size_t logical_span =
+              logical_end_page > first_page
+                  ? static_cast<std::size_t>(logical_end_page - first_page)
+                  : 0U;
+          std::size_t group_needed =
+              std::min(gcfg.max_pages_per_turn, logical_span);
+          std::size_t fallback_group_needed = group_needed;
+          if (gcfg.kind ==
+                  runtime::CachePhysicalGroupKind::kSlidingWindowPages &&
+              gcfg.window_tokens > 0) {
+            const auto peak_ov = runtime::checked_peak_window_pages(
+                cold_needed, gcfg.window_tokens, gcfg.overlap_tokens, pt);
+            const auto peak_min = runtime::checked_peak_window_pages(
+                cold_needed, gcfg.window_tokens, 0ULL, pt);
+            const std::size_t peak_ov_sz =
+                peak_ov.has_value() ? static_cast<std::size_t>(*peak_ov)
+                                    : gcfg.max_pages_per_turn;
+            const std::size_t peak_min_sz =
+                peak_min.has_value() ? static_cast<std::size_t>(*peak_min)
+                                     : gcfg.max_pages_per_turn;
+            const std::size_t min_start =
+                full_prefix_pages +
+                ((tail_rows > 0 ||
+                  (has_pinned_base ? plan.resume_position : 0ULL) < cold_needed)
+                     ? 1U
+                     : 0U);
+            group_needed = std::min(
+                gcfg.max_pages_per_turn,
+                std::max(min_start, std::min(logical_span, peak_ov_sz)));
+            fallback_group_needed = std::min(
+                gcfg.max_pages_per_turn,
+                std::max(min_start, std::min(logical_span, peak_min_sz)));
+          }
+
+          const PhysicalGroupPages* bg = find_base_group(gcfg.group_id);
+          std::span<const std::uint32_t> base_pages{};
+          std::uint64_t base_first = 0;
+          if (bg != nullptr) {
+            base_pages = bg->page_ids;
+            base_first = bg->base_logical_page;
+          } else if (has_pinned_base && g == primary_paged_group_idx_ &&
+                     lease.handle().retained_group_pages.empty()) {
+            base_pages = lease.handle().retained_block_ids;
+            base_first = 0;
+          }
+
+          const bool try_direct = attempt_direct &&
+                                  gcfg.direct_ane_compatible &&
+                                  !has_pinned_base && intent.direct_tokens > 0;
+          const std::size_t direct_run_pages =
+              try_direct ? static_cast<std::size_t>(
+                               (intent.direct_tokens + pt - 1U) / pt)
+                         : 0U;
+          if (try_direct) {
+            any_direct_group = true;
+            if (direct_run_pages == 0 ||
+                direct_run_pages > scratch_group_write_[g].size() ||
+                direct_run_pages > gcfg.capacity) {
+              all_direct_groups_contiguous = false;
+              return false;
+            }
+          }
+
+          const std::size_t req_total_pages =
+              try_direct ? std::max(group_needed, direct_run_pages)
+                         : group_needed;
+
+          auto run_acq = [&](std::size_t total_pages, bool prefer_contig,
+                             std::size_t contig_pages) noexcept {
+            return SequenceCachePool::ResourcePoolAccess::acquire_group_pages(
+                *cache_pool_,
+                SequenceCachePool::ResourcePoolAccess::GroupAcquireRequest{
+                    .group_id = gcfg.group_id,
+                    .base_pages = base_pages,
+                    .base_first_logical_page = base_first,
+                    .base_handle_id =
+                        has_pinned_base ? lease.handle().handle_id : 0ULL,
+                    .first_logical_page = first_page,
+                    .full_prefix_pages = full_prefix_pages,
+                    .tail_rows = tail_rows,
+                    .total_needed_pages = total_pages,
+                    .prefer_contiguous_write_run = prefer_contig,
+                    .contiguous_run_pages = contig_pages,
+                    .allow_exclusive_tail_in_place =
+                        has_pinned_base && !lease.handle().immutable_shared,
+                    .out_read_pages = scratch_group_read_[g],
+                    .out_write_pages = scratch_group_write_[g]});
+          };
+
+          auto acq_pages =
+              run_acq(req_total_pages, try_direct, direct_run_pages);
+          if (!acq_pages.has_value() && !try_direct &&
+              fallback_group_needed < group_needed) {
+            acq_pages = run_acq(fallback_group_needed, false, 0U);
+          }
+          if (!acq_pages.has_value()) {
+            return false;
+          }
+          pg.first_logical_page = first_page;
+          pg.read_count = acq_pages->read_count;
+          pg.write_count = acq_pages->write_count;
+          pg.cow_source_page = acq_pages->cow_source_page;
+          pg.exclusive_tail_in_place = acq_pages->exclusive_tail_in_place;
+          pg.direct_ane_contiguous = acq_pages->contiguous_write_run;
+          pg.direct_ane_start_page = acq_pages->contiguous_run_start_page;
+          pg.direct_ane_page_count =
+              acq_pages->contiguous_write_run
+                  ? static_cast<std::uint32_t>(direct_run_pages)
+                  : 0U;
+          pg.direct_ane_padded_tokens =
+              acq_pages->contiguous_write_run ? intent.direct_tokens : 0U;
+          pg.acquired = true;
+          if (try_direct && !acq_pages->contiguous_write_run) {
+            all_direct_groups_contiguous = false;
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const bool want_direct_attempt = intent.want_ane && intent.allow_direct;
+      if (!try_acquire_all_groups(want_direct_attempt)) {
+        release_prov_groups();
+        if (!want_direct_attempt) {
+          return false;
+        }
+        // Direct ANE contiguous run could not fit: degrade cleanly before
+        // submission to an eligible budgeted alternative (staged ANE or Metal).
+        if (!intent.allow_staged && !intent.fallback_to_metal) {
+          return false;
+        }
+        if (!try_acquire_all_groups(/*attempt_direct=*/false)) {
+          release_prov_groups();
+          return false;
+        }
       }
-      prov.read_block_count = acq_blocks->read_count;
-      prov.write_block_count = acq_blocks->write_count;
-      prov.cow_source_block = acq_blocks->cow_source_block;
 
       const std::optional<std::uint32_t> base_logits =
           (has_pinned_base && plan.uses_retained_logits)
@@ -1178,6 +2251,23 @@ bool HostScheduler::try_prepare_admission_locked(
         SequenceCachePool::ResourcePoolAccess::retain_base_logits_read(
             *cache_pool_, *base_logits);
       }
+    }
+
+    // Finalize prefill handoff route based on policy and acquired backing.
+    if (intent.want_ane) {
+      if (any_direct_group && all_direct_groups_contiguous) {
+        prov.prefill_route = PrefillHandoffRoute::kAneDirect;
+        prov.force_metal_fallback = false;
+      } else if (intent.allow_staged) {
+        prov.prefill_route = PrefillHandoffRoute::kAneStaged;
+        prov.force_metal_fallback = false;
+      } else {
+        prov.prefill_route = PrefillHandoffRoute::kMetal;
+        prov.force_metal_fallback = true;
+      }
+    } else {
+      prov.prefill_route = PrefillHandoffRoute::kMetal;
+      prov.force_metal_fallback = intent.fallback_to_metal;
     }
 
     if (track_idle_cache_tokens_ && cache_pool_ != nullptr) {
@@ -1434,7 +2524,9 @@ std::uint32_t HostScheduler::admit_waiting_locked(
             ? picked.input.resume_plan_out->uses_retained_logits
             : false;
     turn.base_retained_logits_slot = chosen_prep.base_logits_slot;
-    turn.using_metal_fallback = false;
+    turn.known_branch_point = picked.input.known_branch_point;
+    turn.prefill_route = chosen_prep.prefill_route;
+    turn.using_metal_fallback = chosen_prep.force_metal_fallback;
     turn.has_in_flight = false;
     turn.cancelled = false;
     turn.prefill_notified = false;
@@ -1442,16 +2534,22 @@ std::uint32_t HostScheduler::admit_waiting_locked(
     turn.confirmed_storage_generation = 0;
     turn.confirmed_retained_logits_slot.reset();
     turn.has_confirmed_owners = false;
+    turn.state_poisoned = false;
     if (turn.any_owner_override) {
       for (OwnerOverrideState& ov : turn.owner_overrides) {
         ov = OwnerOverrideState{};
       }
       turn.any_owner_override = false;
     }
-    // If resuming on a non-uniform layout (sparse checkpoints), seed inherited
-    // checkpoints <= resume_position once at admission.
+    // If resuming on an unbound logical non-uniform layout (no prepared fixed
+    // GPU checkpoint pool), seed inherited checkpoints <= resume_position once
+    // at admission. Planned GPU pools pair live checkpoints directly from
+    // `capture_confirmed` and `write_fixed_slot` at commit time.
+    const bool strict_fixed_pool =
+        (fixed_group_idx_ < physical_groups_.size() &&
+         physical_groups_[fixed_group_idx_].planned_strict_slots);
     if (turn.base_cache != nullptr && turn.resume_position > 0 &&
-        !state_layout_.all_uniform_full_history) {
+        !state_layout_.all_uniform_full_history && !strict_fixed_pool) {
       for (const StateOwnerCheckpoint& src : turn.base_cache->state_owners) {
         const auto it = std::lower_bound(
             state_id_to_owner_idx_.begin(), state_id_to_owner_idx_.end(),
@@ -1491,15 +2589,30 @@ std::uint32_t HostScheduler::admit_waiting_locked(
     turn.terminal_failed = false;
     turn.error_detail_len = 0;
 
-    // Bind pre-acquired exclusive writable sequence backing slice, complete
-    // block table, copy-on-write descriptors, and optional retained-logits
-    // slot.
+    // Bind pre-acquired exclusive writable sequence backing slice, per-group
+    // page tables / fixed checkpoint slots, copy-on-write descriptors, and
+    // optional retained-logits slot.
     turn.backing_slot_idx = chosen_prep.backing_slot_idx;
-    turn.cow_source_block = chosen_prep.cow_source_block;
     turn.private_retained_logits_slot = chosen_prep.private_logits_slot;
-    turn.read_prefix_blocks.clear();
-    turn.write_blocks.clear();
     turn.pending_copies.clear();
+    for (GroupTurnState& grp : turn.groups) {
+      grp.first_logical_page = 0;
+      grp.page_table_version = 0;
+      grp.read_pages.clear();
+      grp.write_pages.clear();
+      grp.page_table.clear();
+      grp.cow_source_page.reset();
+      grp.exclusive_tail_in_place = false;
+      grp.direct_ane_contiguous = false;
+      grp.direct_ane_start_page = 0;
+      grp.direct_ane_page_count = 0;
+      grp.direct_ane_padded_tokens = 0;
+      grp.read_fixed_slot.reset();
+      grp.write_fixed_slot.reset();
+      grp.capture_fixed_slot.reset();
+      grp.capture_checkpoint_position.reset();
+      grp.capture_confirmed = false;
+    }
     if (turn.backing_slot_idx.has_value()) {
       std::uint64_t gen = next_storage_generation_++;
       if (turn.base_cache != nullptr &&
@@ -1508,41 +2621,87 @@ std::uint32_t HostScheduler::admit_waiting_locked(
       }
       turn.backing_id = chosen_prep.backing_id;
       turn.assigned_storage_generation = gen;
-      for (std::size_t b = 0; b < chosen_prep.read_block_count; ++b) {
-        turn.read_prefix_blocks.push_back(scratch_read_blocks_[b]);
+      bool emitted_group_fixed_copy = false;
+      for (std::size_t g = 0;
+           g < turn.groups.size() && g < chosen_prep.group_count; ++g) {
+        const PreparedGroupState& pg = chosen_prep.groups[g];
+        GroupTurnState& grp = turn.groups[g];
+        grp.first_logical_page = pg.first_logical_page;
+        grp.cow_source_page = pg.cow_source_page;
+        grp.exclusive_tail_in_place = pg.exclusive_tail_in_place;
+        grp.direct_ane_contiguous = pg.direct_ane_contiguous;
+        grp.direct_ane_start_page = pg.direct_ane_start_page;
+        grp.direct_ane_page_count = pg.direct_ane_page_count;
+        grp.direct_ane_padded_tokens = pg.direct_ane_padded_tokens;
+        grp.read_fixed_slot = pg.read_fixed_slot;
+        grp.write_fixed_slot = pg.write_fixed_slot;
+        for (std::size_t b = 0; b < pg.read_count; ++b) {
+          grp.read_pages.push_back(scratch_group_read_[g][b]);
+        }
+        for (std::size_t b = 0; b < pg.write_count; ++b) {
+          grp.write_pages.push_back(scratch_group_write_[g][b]);
+        }
+        if (grp.kind !=
+            runtime::CachePhysicalGroupKind::kFixedCheckpointSlots) {
+          if (grp.cow_source_page.has_value() && !grp.write_pages.empty() &&
+              turn.base_cache != nullptr &&
+              turn.pending_copies.size() < turn.pending_copies.capacity()) {
+            const std::uint32_t pt =
+                std::max<std::uint32_t>(1U, grp.page_tokens);
+            const std::uint32_t tail_rows =
+                static_cast<std::uint32_t>(turn.resume_position % pt);
+            turn.pending_copies.push_back(
+                BatchStateCopy{.kind = BatchStateCopy::Kind::kPartialKvBlock,
+                               .physical_group_id = grp.group_id,
+                               .owner_id = 0,
+                               .src_block_or_slot = *grp.cow_source_page,
+                               .dst_block_or_slot = grp.write_pages.view()[0],
+                               .valid_rows = tail_rows,
+                               .valid_tokens = tail_rows,
+                               .token_to_row_divisor = 1U,
+                               .src_backing_id = turn.base_cache->backing_id,
+                               .dst_backing_id = turn.backing_id});
+          }
+        } else if (turn.base_cache != nullptr && turn.resume_position > 0 &&
+                   grp.read_fixed_slot.has_value() &&
+                   grp.write_fixed_slot.has_value() &&
+                   turn.pending_copies.size() <
+                       turn.pending_copies.capacity()) {
+          turn.pending_copies.push_back(
+              BatchStateCopy{.kind = BatchStateCopy::Kind::kFixedCheckpoint,
+                             .physical_group_id = grp.group_id,
+                             .owner_id = 0,
+                             .src_block_or_slot = *grp.read_fixed_slot,
+                             .dst_block_or_slot = *grp.write_fixed_slot,
+                             .valid_rows = 1U,
+                             .valid_tokens = 1U,
+                             .token_to_row_divisor = 1U,
+                             .src_backing_id = turn.base_cache->backing_id,
+                             .dst_backing_id = turn.backing_id});
+          emitted_group_fixed_copy = true;
+        }
       }
-      for (std::size_t b = 0; b < chosen_prep.write_block_count; ++b) {
-        turn.write_blocks.push_back(scratch_write_blocks_[b]);
-      }
-      if (turn.cow_source_block.has_value() && !turn.write_blocks.empty() &&
-          turn.base_cache != nullptr) {
-        const std::uint32_t tail_rows =
-            static_cast<std::uint32_t>(turn.resume_position % kv_block_tokens_);
-        turn.pending_copies.push_back(
-            BatchStateCopy{.kind = BatchStateCopy::Kind::kPartialKvBlock,
-                           .owner_id = 0,
-                           .src_block_or_slot = *turn.cow_source_block,
-                           .dst_block_or_slot = turn.write_blocks.view()[0],
-                           .valid_rows = tail_rows,
-                           .src_backing_id = turn.base_cache->backing_id,
-                           .dst_backing_id = turn.backing_id});
-      }
-      if (turn.base_cache != nullptr && turn.resume_position > 0) {
+      if (!emitted_group_fixed_copy && turn.base_cache != nullptr &&
+          turn.resume_position > 0) {
         for (const auto& owner : state_layout_.owners) {
           if (owner.restore_rule ==
                   runtime::StateRestoreRule::kSparseCheckpoint &&
               turn.pending_copies.size() < turn.pending_copies.capacity()) {
             turn.pending_copies.push_back(
                 BatchStateCopy{.kind = BatchStateCopy::Kind::kFixedCheckpoint,
+                               .physical_group_id = owner.physical_group_id,
                                .owner_id = owner.owner_id,
                                .src_block_or_slot = owner.owner_index,
                                .dst_block_or_slot = owner.owner_index,
                                .valid_rows = 1U,
+                               .valid_tokens = 1U,
+                               .token_to_row_divisor = 1U,
                                .src_backing_id = turn.base_cache->backing_id,
                                .dst_backing_id = turn.backing_id});
           }
         }
       }
+      refresh_turn_group_bindings_locked(turn);
     } else {
       turn.backing_id = 0;
       turn.assigned_storage_generation = 0;
@@ -1925,6 +3084,36 @@ void HostScheduler::apply_owner_deltas_locked(
       }
       dst.checkpoint_count = kept;
       dst.has_checkpoints = true;
+      // Preserve an earlier confirmed semantic capture checkpoint on sparse
+      // checkpoint owners across subsequent projection or decode owner deltas.
+      if (o < state_layout_.owners.size() &&
+          state_layout_.owners[o].restore_rule ==
+              runtime::StateRestoreRule::kSparseCheckpoint &&
+          fixed_group_idx_ < turn.groups.size() &&
+          turn.groups[fixed_group_idx_].capture_confirmed &&
+          turn.groups[fixed_group_idx_]
+              .capture_checkpoint_position.has_value()) {
+        const std::uint64_t cap_pos =
+            *turn.groups[fixed_group_idx_].capture_checkpoint_position;
+        if (cap_pos > 0 && cap_pos <= pos_cap) {
+          bool present = false;
+          for (std::uint32_t c = 0; c < dst.checkpoint_count; ++c) {
+            if (turn.owner_override_checkpoints[base + c] == cap_pos) {
+              present = true;
+              break;
+            }
+          }
+          if (!present && dst.checkpoint_count < checkpoints_per_owner_cap_) {
+            turn.owner_override_checkpoints[base + dst.checkpoint_count++] =
+                cap_pos;
+            std::sort(
+                turn.owner_override_checkpoints.begin() +
+                    static_cast<std::ptrdiff_t>(base),
+                turn.owner_override_checkpoints.begin() +
+                    static_cast<std::ptrdiff_t>(base + dst.checkpoint_count));
+          }
+        }
+      }
     }
     turn.any_owner_override = true;
   }
@@ -2136,6 +3325,13 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
                                     runtime::ExecutionTarget::kMetal)) {
         continue;
       }
+      if (cand.stage == TurnStage::kReadyForDecode &&
+          fit_sliding_group_chunk_locked(
+              *turns_[idx],
+              SlidingChunkQuery{.start_position = cand.processed_position,
+                                .desired_valid = 1U}) < 1U) {
+        continue;
+      }
 
       const std::uint64_t lease_tag = next_lease_tag_++;
       scratch_lease_indices_.clear();
@@ -2184,13 +3380,20 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
   const ActiveTurn& lead = *turns_[*lead_idx];
   const TurnStage lead_stage = lead.stage;
 
-  // Pack compatible rows up to `max_batch_tokens_`.
+  // Pack compatible rows up to `max_batch_tokens_` and the backend's actual
+  // per-batch row limit.
+  const std::uint32_t max_rows =
+      capabilities_.max_rows_per_batch > 0
+          ? std::min(max_batch_tokens_, capabilities_.max_rows_per_batch)
+          : max_batch_tokens_;
   scratch_turn_indices_.clear();
   scratch_turn_indices_.push_back(*lead_idx);
   std::uint32_t last_idx = *lead_idx;
   std::uint32_t batch_tokens = 1;
 
-  for (std::uint32_t offset = 1; offset < n && batch_tokens < max_batch_tokens_;
+  for (std::uint32_t offset = 1;
+       offset < n && batch_tokens < max_batch_tokens_ &&
+       scratch_turn_indices_.size() < max_rows;
        ++offset) {
     const std::uint32_t idx = (*lead_idx + offset) % n;
     const bool in_round = (round_remaining_[idx] != 0);
@@ -2223,6 +3426,13 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
       if (conflict) {
         continue;
       }
+    }
+    if (lead_stage == TurnStage::kReadyForDecode &&
+        fit_sliding_group_chunk_locked(
+            *turns_[idx],
+            SlidingChunkQuery{.start_position = cand.processed_position,
+                              .desired_valid = 1U}) < 1U) {
+      continue;
     }
     scratch_turn_indices_.push_back(idx);
     last_idx = idx;
@@ -2260,6 +3470,7 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
     row.start_position = t.processed_position;
     row.sample_next_token = true;
     row.uses_metal_fallback = t.using_metal_fallback;
+    row.prefill_route = t.prefill_route;
     row.base_cache = t.base_cache;
     row.base_retained_logits_slot = t.base_retained_logits_slot;
     row.base_retained_logits_binding =
@@ -2268,11 +3479,31 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
     row.private_state.storage_generation = t.assigned_storage_generation;
     row.private_state.reserved_tokens = t.reserved_seq_tokens;
     row.private_state.kv_block_tokens = kv_block_tokens_;
+    row.private_state.prefill_route = t.prefill_route;
     if (t.backing_slot_idx.has_value()) {
       row.private_state.owners = backing_slots_[*t.backing_slot_idx].owners;
     }
-    row.private_state.read_prefix_blocks = t.read_prefix_blocks.view();
-    row.private_state.write_blocks = t.write_blocks.view();
+    if (primary_paged_group_idx_ < t.groups.size()) {
+      row.private_state.read_prefix_blocks =
+          t.groups[primary_paged_group_idx_].read_pages.view();
+      row.private_state.write_blocks =
+          t.groups[primary_paged_group_idx_].write_pages.view();
+    }
+    const std::size_t row_idx = sub.rows.size();
+    const BatchRowPhase row_phase = (lead_stage == TurnStage::kReadyForDecode)
+                                        ? BatchRowPhase::kDecodeStep
+                                        : BatchRowPhase::kProjectAndSample;
+    const std::uint32_t row_padded =
+        (lead_stage == TurnStage::kReadyForDecode) ? 1U : 0U;
+    row.private_state.physical_groups = bind_row_physical_groups_locked(
+        sub, t,
+        RowBindingQuery{.row_idx = row_idx,
+                        .phase = row_phase,
+                        .start_position = t.processed_position,
+                        .padded_tokens = row_padded});
+    if (prepared_model_ != nullptr) {
+      row.private_state.cache_planes = prepared_model_->cache_planes();
+    }
     row.private_state.pending_copies = t.pending_copies.view();
     row.private_state.retained_logits_slot = t.private_retained_logits_slot;
     row.private_state.retained_logits_binding =
@@ -2311,7 +3542,6 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
         }
       }
     }
-    const std::size_t row_idx = sub.rows.size();
     sub.rows.push_back(row);
     sub.row_turn_indices.push_back(idx);
     sub.row_reserved_handoffs.push_back(ReservedRowHandoffs{});
@@ -2334,7 +3564,7 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
   if (lead_stage == TurnStage::kReadyForDecode &&
       capabilities_.supports_mixed_prefill_decode_batch && plan_permits_mixed &&
       sub.total_valid_tokens < max_batch_tokens_ &&
-      has_ready_prefill_locked()) {
+      sub.rows.size() < max_rows && has_ready_prefill_locked()) {
     const std::uint32_t spare = max_batch_tokens_ - sub.total_valid_tokens;
     for (std::uint32_t offset = 0; offset < n; ++offset) {
       const std::uint32_t idx = (prefill_rr_cursor_ + offset) % n;
@@ -2350,8 +3580,21 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
       }
       const std::uint64_t remaining =
           pt.prompt_tokens.size() - pt.processed_position;
-      const std::uint32_t take =
+      std::uint32_t take =
           static_cast<std::uint32_t>(std::min<std::uint64_t>(remaining, spare));
+      if (pt.known_branch_point.has_value() &&
+          *pt.known_branch_point > pt.processed_position &&
+          *pt.known_branch_point < pt.prompt_tokens.size()) {
+        const std::uint64_t to_bp =
+            *pt.known_branch_point - pt.processed_position;
+        take = static_cast<std::uint32_t>(std::min<std::uint64_t>(take, to_bp));
+      }
+      take = fit_sliding_group_chunk_locked(
+          pt, SlidingChunkQuery{.start_position = pt.processed_position,
+                                .desired_valid = take});
+      if (take == 0) {
+        continue;
+      }
       const bool is_final =
           (pt.processed_position + take == pt.prompt_tokens.size());
 
@@ -2419,6 +3662,23 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
       prow.is_final_chunk = is_final;
       prow.sample_next_token = false;
       prow.uses_metal_fallback = pt.using_metal_fallback;
+      prow.prefill_route = pt.prefill_route;
+      if (pt.known_branch_point.has_value() &&
+          pt.processed_position + take == *pt.known_branch_point &&
+          fixed_group_idx_ < pt.groups.size() &&
+          !pt.groups[fixed_group_idx_].capture_fixed_slot.has_value() &&
+          cache_pool_ != nullptr) {
+        if (auto cap_slot = SequenceCachePool::ResourcePoolAccess::
+                try_acquire_checkpoint_capture_slot(
+                    *cache_pool_, pt.groups[fixed_group_idx_].group_id);
+            cap_slot.has_value()) {
+          pt.groups[fixed_group_idx_].capture_fixed_slot = cap_slot;
+          pt.groups[fixed_group_idx_].capture_checkpoint_position =
+              pt.known_branch_point;
+          prow.checkpoint_capture_slot = cap_slot;
+          prow.checkpoint_capture_position = *pt.known_branch_point;
+        }
+      }
       prow.base_cache = pt.base_cache;
       prow.base_retained_logits_slot = pt.base_retained_logits_slot;
       prow.base_retained_logits_binding =
@@ -2427,18 +3687,32 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
       prow.private_state.storage_generation = pt.assigned_storage_generation;
       prow.private_state.reserved_tokens = pt.reserved_seq_tokens;
       prow.private_state.kv_block_tokens = kv_block_tokens_;
+      prow.private_state.prefill_route = pt.prefill_route;
       if (pt.backing_slot_idx.has_value()) {
         prow.private_state.owners = backing_slots_[*pt.backing_slot_idx].owners;
       }
-      prow.private_state.read_prefix_blocks = pt.read_prefix_blocks.view();
-      prow.private_state.write_blocks = pt.write_blocks.view();
+      if (primary_paged_group_idx_ < pt.groups.size()) {
+        prow.private_state.read_prefix_blocks =
+            pt.groups[primary_paged_group_idx_].read_pages.view();
+        prow.private_state.write_blocks =
+            pt.groups[primary_paged_group_idx_].write_pages.view();
+      }
+      const std::size_t prow_idx = sub.rows.size();
+      prow.private_state.physical_groups = bind_row_physical_groups_locked(
+          sub, pt,
+          RowBindingQuery{.row_idx = prow_idx,
+                          .phase = BatchRowPhase::kPrefillChunk,
+                          .start_position = pt.processed_position,
+                          .padded_tokens = take});
+      if (prepared_model_ != nullptr) {
+        prow.private_state.cache_planes = prepared_model_->cache_planes();
+      }
       prow.private_state.pending_copies = pt.pending_copies.view();
       prow.private_state.retained_logits_slot = pt.private_retained_logits_slot;
       prow.private_state.retained_logits_binding =
           make_logits_binding(pt.private_retained_logits_slot);
       prow.handoff_lease = handoff_lease;
 
-      const std::size_t prow_idx = sub.rows.size();
       sub.rows.push_back(prow);
       sub.row_turn_indices.push_back(idx);
       sub.row_reserved_handoffs.push_back(reserved_handoffs);
@@ -2483,8 +3757,21 @@ bool HostScheduler::try_build_prefill_locked(std::uint32_t sub_slot) {
     const std::uint32_t chunk_cap = prefill_chunk_cap(ptgt);
     const std::uint64_t remaining =
         pt.prompt_tokens.size() - pt.processed_position;
-    const std::uint32_t valid = static_cast<std::uint32_t>(
+    std::uint32_t valid = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(remaining, chunk_cap));
+    if (pt.known_branch_point.has_value() &&
+        *pt.known_branch_point > pt.processed_position &&
+        *pt.known_branch_point < pt.prompt_tokens.size()) {
+      const std::uint64_t to_bp =
+          *pt.known_branch_point - pt.processed_position;
+      valid = static_cast<std::uint32_t>(std::min<std::uint64_t>(valid, to_bp));
+    }
+    valid = fit_sliding_group_chunk_locked(
+        pt, SlidingChunkQuery{.start_position = pt.processed_position,
+                              .desired_valid = valid});
+    if (valid == 0) {
+      continue;
+    }
     const bool is_final =
         (pt.processed_position + valid == pt.prompt_tokens.size());
     const std::uint32_t padded =
@@ -2567,6 +3854,23 @@ bool HostScheduler::try_build_prefill_locked(std::uint32_t sub_slot) {
     prow.is_final_chunk = is_final;
     prow.sample_next_token = false;
     prow.uses_metal_fallback = pt.using_metal_fallback;
+    prow.prefill_route = pt.prefill_route;
+    if (pt.known_branch_point.has_value() &&
+        pt.processed_position + valid == *pt.known_branch_point &&
+        fixed_group_idx_ < pt.groups.size() &&
+        !pt.groups[fixed_group_idx_].capture_fixed_slot.has_value() &&
+        cache_pool_ != nullptr) {
+      if (auto cap_slot = SequenceCachePool::ResourcePoolAccess::
+              try_acquire_checkpoint_capture_slot(
+                  *cache_pool_, pt.groups[fixed_group_idx_].group_id);
+          cap_slot.has_value()) {
+        pt.groups[fixed_group_idx_].capture_fixed_slot = cap_slot;
+        pt.groups[fixed_group_idx_].capture_checkpoint_position =
+            pt.known_branch_point;
+        prow.checkpoint_capture_slot = cap_slot;
+        prow.checkpoint_capture_position = *pt.known_branch_point;
+      }
+    }
     prow.base_cache = pt.base_cache;
     prow.base_retained_logits_slot = pt.base_retained_logits_slot;
     prow.base_retained_logits_binding =
@@ -2575,11 +3879,25 @@ bool HostScheduler::try_build_prefill_locked(std::uint32_t sub_slot) {
     prow.private_state.storage_generation = pt.assigned_storage_generation;
     prow.private_state.reserved_tokens = pt.reserved_seq_tokens;
     prow.private_state.kv_block_tokens = kv_block_tokens_;
+    prow.private_state.prefill_route = pt.prefill_route;
     if (pt.backing_slot_idx.has_value()) {
       prow.private_state.owners = backing_slots_[*pt.backing_slot_idx].owners;
     }
-    prow.private_state.read_prefix_blocks = pt.read_prefix_blocks.view();
-    prow.private_state.write_blocks = pt.write_blocks.view();
+    if (primary_paged_group_idx_ < pt.groups.size()) {
+      prow.private_state.read_prefix_blocks =
+          pt.groups[primary_paged_group_idx_].read_pages.view();
+      prow.private_state.write_blocks =
+          pt.groups[primary_paged_group_idx_].write_pages.view();
+    }
+    prow.private_state.physical_groups = bind_row_physical_groups_locked(
+        sub, pt,
+        RowBindingQuery{.row_idx = 0,
+                        .phase = BatchRowPhase::kPrefillChunk,
+                        .start_position = pt.processed_position,
+                        .padded_tokens = padded});
+    if (prepared_model_ != nullptr) {
+      prow.private_state.cache_planes = prepared_model_->cache_planes();
+    }
     prow.private_state.pending_copies = pt.pending_copies.view();
     prow.private_state.retained_logits_slot = pt.private_retained_logits_slot;
     prow.private_state.retained_logits_binding =
@@ -2811,6 +4129,7 @@ void HostScheduler::drain_completions_locked() noexcept {
           retire_turn_handoff_locked(turn);
           turn.processed_position = out.intact_checkpoint_position;
           turn.using_metal_fallback = true;
+          turn.prefill_route = PrefillHandoffRoute::kMetal;
           turn.stage = TurnStage::kReadyForPrefill;
           continue;
         }
@@ -2835,14 +4154,27 @@ void HostScheduler::drain_completions_locked() noexcept {
         }
         turn.processed_position = row.start_position + out.consumed_tokens;
         turn.pending_copies.clear();
-        if (out.storage_generation != 0) {
-          turn.confirmed_storage_generation = out.storage_generation;
-        }
-        if (out.state_confirmed) {
+        retire_passed_sliding_pages_locked(turn);
+        if (out.state_confirmed && !turn.state_poisoned) {
+          if (out.storage_generation != 0) {
+            turn.confirmed_storage_generation = out.storage_generation;
+          }
           turn.has_confirmed_owners = true;
-          apply_owner_deltas_locked(turn, out);
+          if (row.checkpoint_capture_slot.has_value() &&
+              row.checkpoint_capture_position > 0 &&
+              fixed_group_idx_ < turn.groups.size()) {
+            turn.groups[fixed_group_idx_].capture_confirmed = true;
+          }
+          if (out.owner_delta_count > 0) {
+            apply_owner_deltas_locked(turn, out);
+          }
         } else {
+          turn.state_poisoned = true;
           turn.has_confirmed_owners = false;
+          turn.confirmed_storage_generation = 0;
+          if (fixed_group_idx_ < turn.groups.size()) {
+            turn.groups[fixed_group_idx_].capture_confirmed = false;
+          }
         }
         turn.last_has_next_token_logits = false;
         turn.confirmed_retained_logits_slot.reset();
@@ -2912,17 +4244,32 @@ void HostScheduler::drain_completions_locked() noexcept {
 #endif
         if (out.sampled_token_processed) {
           turn.processed_position = row.start_position + 1ULL;
+          if (!out.state_confirmed) {
+            turn.state_poisoned = true;
+          }
         }
-        if (out.storage_generation != 0) {
-          turn.confirmed_storage_generation = out.storage_generation;
+        if (turn.state_poisoned) {
+          turn.has_confirmed_owners = false;
+          turn.confirmed_storage_generation = 0;
+          turn.confirmed_retained_logits_slot.reset();
+          turn.last_has_next_token_logits = false;
+          if (fixed_group_idx_ < turn.groups.size()) {
+            turn.groups[fixed_group_idx_].capture_confirmed = false;
+          }
+        } else {
+          if (out.storage_generation != 0) {
+            turn.confirmed_storage_generation = out.storage_generation;
+          }
+          if (out.state_confirmed) {
+            turn.has_confirmed_owners = true;
+            if (out.owner_delta_count > 0) {
+              apply_owner_deltas_locked(turn, out);
+            }
+          }
+          turn.confirmed_retained_logits_slot = confirmed_prediction(row, out);
+          turn.last_has_next_token_logits =
+              turn.confirmed_retained_logits_slot.has_value();
         }
-        if (out.state_confirmed) {
-          turn.has_confirmed_owners = true;
-          apply_owner_deltas_locked(turn, out);
-        }
-        turn.confirmed_retained_logits_slot = confirmed_prediction(row, out);
-        turn.last_has_next_token_logits =
-            turn.confirmed_retained_logits_slot.has_value();
         turn.pending_token_id = out.sampled_token_id;
         turn.pending_token_processed = out.sampled_token_processed;
         turn.token_ready_pending = true;
@@ -2948,16 +4295,25 @@ void HostScheduler::drain_completions_locked() noexcept {
         turn.processed_position = row.start_position + 1ULL +
                                   (out.sampled_token_processed ? 1ULL : 0ULL);
         turn.pending_copies.clear();
-        if (out.storage_generation != 0) {
-          turn.confirmed_storage_generation = out.storage_generation;
-        }
-        if (out.state_confirmed) {
+        retire_passed_sliding_pages_locked(turn);
+        if (out.state_confirmed && !turn.state_poisoned) {
+          if (out.storage_generation != 0) {
+            turn.confirmed_storage_generation = out.storage_generation;
+          }
           turn.has_confirmed_owners = true;
-          apply_owner_deltas_locked(turn, out);
+          if (out.owner_delta_count > 0) {
+            apply_owner_deltas_locked(turn, out);
+          }
         } else {
+          turn.state_poisoned = true;
           turn.has_confirmed_owners = false;
+          turn.confirmed_storage_generation = 0;
+          if (fixed_group_idx_ < turn.groups.size()) {
+            turn.groups[fixed_group_idx_].capture_confirmed = false;
+          }
         }
-        turn.confirmed_retained_logits_slot = confirmed_prediction(row, out);
+        turn.confirmed_retained_logits_slot =
+            turn.state_poisoned ? std::nullopt : confirmed_prediction(row, out);
         turn.last_has_next_token_logits =
             turn.confirmed_retained_logits_slot.has_value();
         turn.pending_token_id = out.sampled_token_id;

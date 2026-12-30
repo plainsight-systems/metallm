@@ -368,6 +368,10 @@ JsonValue serialize_settings(const WorkloadSettings& s) {
        JsonValue::make_unsigned(s.session_retained_tool_text_bytes)},
       {"session_shared_prefix_scope_bytes",
        JsonValue::make_unsigned(s.session_shared_prefix_scope_bytes)},
+      {"gpu_retained_checkpoint_slots",
+       JsonValue::make_unsigned(s.gpu_retained_checkpoint_slots)},
+      {"extra_paged_cache_pages",
+       JsonValue::make_unsigned(s.extra_paged_cache_pages)},
       {"diagnostic_mode", JsonValue::make_bool(s.diagnostic_mode)},
   });
 }
@@ -398,11 +402,14 @@ Result<WorkloadSettings> parse_settings(const JsonValue& obj,
   auto sess_tools = req_u64(obj, "session_tool_count", file);
   auto sess_tool_b = req_u64(obj, "session_retained_tool_text_bytes", file);
   auto sess_scope = req_u64(obj, "session_shared_prefix_scope_bytes", file);
+  auto gpu_ckpts = req_u64(obj, "gpu_retained_checkpoint_slots", file);
+  auto extra_pgs = req_u64(obj, "extra_paged_cache_pages", file);
   auto diag = req_bool(obj, "diagnostic_mode", file);
   if (!cache || !workers || !ctx || !batch || !ane || !max_out ||
       !max_out_txt || !max_q || !max_inf || !scratch_pool || !cache_ent ||
       !stop_str || !stop_str_b || !stop_tok || !res_sess || !sess_msg ||
-      !sess_txt || !sess_tools || !sess_tool_b || !sess_scope || !diag) {
+      !sess_txt || !sess_tools || !sess_tool_b || !sess_scope || !gpu_ckpts ||
+      !extra_pgs || !diag) {
     return fail(kStage, ErrorCode::kMalformed, "corrupt WorkloadSettings",
                 std::string(file));
   }
@@ -428,6 +435,8 @@ Result<WorkloadSettings> parse_settings(const JsonValue& obj,
       .session_retained_tool_text_bytes =
           static_cast<std::uint32_t>(*sess_tool_b),
       .session_shared_prefix_scope_bytes = *sess_scope,
+      .gpu_retained_checkpoint_slots = static_cast<std::uint32_t>(*gpu_ckpts),
+      .extra_paged_cache_pages = static_cast<std::uint32_t>(*extra_pgs),
       .diagnostic_mode = *diag,
   };
 }
@@ -436,6 +445,10 @@ JsonValue serialize_evidence(const MeasuredPlacementEvidence& ev) {
   std::vector<JsonValue::Member> m = {
       {"prefers_ane_fresh", JsonValue::make_bool(ev.prefers_ane_fresh)},
       {"prefers_ane_resumed", JsonValue::make_bool(ev.prefers_ane_resumed)},
+      {"min_overlap_prompt_tokens",
+       JsonValue::make_unsigned(ev.min_overlap_prompt_tokens)},
+      {"max_overlap_prompt_tokens",
+       JsonValue::make_unsigned(ev.max_overlap_prompt_tokens)},
       {"rationale", JsonValue::make_string(ev.rationale)},
   };
   if (ev.ane_ttft_ms) {
@@ -470,6 +483,18 @@ Result<MeasuredPlacementEvidence> parse_evidence(const JsonValue& obj,
   MeasuredPlacementEvidence ev;
   ev.prefers_ane_fresh = *pf;
   ev.prefers_ane_resumed = *pr;
+  if (const JsonValue* v = obj.find("min_overlap_prompt_tokens");
+      v != nullptr) {
+    if (const auto u = v->as_uint64()) {
+      ev.min_overlap_prompt_tokens = static_cast<std::uint32_t>(*u);
+    }
+  }
+  if (const JsonValue* v = obj.find("max_overlap_prompt_tokens");
+      v != nullptr) {
+    if (const auto u = v->as_uint64()) {
+      ev.max_overlap_prompt_tokens = static_cast<std::uint32_t>(*u);
+    }
+  }
   ev.rationale = std::move(*rat);
   if (const JsonValue* v = obj.find("ane_ttft_ms"); v != nullptr) {
     ev.ane_ttft_ms = v->as_double();
@@ -607,6 +632,12 @@ JsonValue serialize_ane_capability(const AnePrefillCapability& c) {
       {"imports_prefix_from_metal",
        JsonValue::make_bool(c.imports_prefix_from_metal)},
       {"direct_shared_backing", JsonValue::make_bool(c.direct_shared_backing)},
+      {"supports_staged_transfer",
+       JsonValue::make_bool(c.supports_staged_transfer)},
+      {"kv_output_encoding",
+       JsonValue::make_unsigned(
+           static_cast<std::uint64_t>(c.kv_output_encoding))},
+      {"kv_output_alignment", JsonValue::make_unsigned(c.kv_output_alignment)},
       {"max_chunk_tokens", JsonValue::make_unsigned(c.max_chunk_tokens)},
       {"ane_weight_bytes", JsonValue::make_unsigned(c.ane_weight_bytes)},
       {"shares_resident_weights_with_metal",
@@ -648,6 +679,9 @@ Result<AnePrefillCapability> parse_ane_capability(const JsonValue& obj,
   auto mlp = req_bool(obj, "masks_last_chunk_padding", file);
   auto ipm = req_bool(obj, "imports_prefix_from_metal", file);
   auto dsb = req_bool(obj, "direct_shared_backing", file);
+  auto sst = req_bool(obj, "supports_staged_transfer", file);
+  auto koe = req_u64(obj, "kv_output_encoding", file);
+  auto koa = req_u64(obj, "kv_output_alignment", file);
   auto mct = req_u64(obj, "max_chunk_tokens", file);
   auto awb = req_u64(obj, "ane_weight_bytes", file);
   auto srw = req_bool(obj, "shares_resident_weights_with_metal", file);
@@ -661,9 +695,9 @@ Result<AnePrefillCapability> parse_ane_capability(const JsonValue& obj,
   auto ss = req_u64(obj, "staging_slots", file);
   auto sod = req_bool(obj, "supports_overlap_with_decode", file);
   auto ir = req_str(obj, "ineligibility_reason", file);
-  if (!fgc || !eas || !efn || !mlp || !ipm || !dsb || !mct || !awb || !srw ||
-      !asb || !hsb || !rfb || !app || !mcp || !ohs || !sts || !ss || !sod ||
-      !ir) {
+  if (!fgc || !eas || !efn || !mlp || !ipm || !dsb || !sst || !koe || !koa ||
+      !mct || !awb || !srw || !asb || !hsb || !rfb || !app || !mcp || !ohs ||
+      !sts || !ss || !sod || !ir) {
     return fail(kStage, ErrorCode::kMalformed, "corrupt AnePrefillCapability",
                 std::string(file));
   }
@@ -674,6 +708,9 @@ Result<AnePrefillCapability> parse_ane_capability(const JsonValue& obj,
   c.masks_last_chunk_padding = *mlp;
   c.imports_prefix_from_metal = *ipm;
   c.direct_shared_backing = *dsb;
+  c.supports_staged_transfer = *sst;
+  c.kv_output_encoding = static_cast<Encoding>(*koe);
+  c.kv_output_alignment = *koa;
   c.max_chunk_tokens = static_cast<std::uint32_t>(*mct);
   c.ane_weight_bytes = *awb;
   c.shares_resident_weights_with_metal = *srw;
@@ -750,6 +787,10 @@ JsonValue serialize_requirements(const ExecutionRequirements& req) {
         {"alignment", JsonValue::make_unsigned(s.alignment)},
         {"fixed_metadata_bytes",
          JsonValue::make_unsigned(s.fixed_metadata_bytes)},
+        {"storage_access", JsonValue::make_unsigned(
+                               static_cast<std::uint64_t>(s.storage_access))},
+        {"attention_tile_tokens",
+         JsonValue::make_unsigned(s.attention_tile_tokens)},
     };
     if (s.alias_of_state_id) {
       m.emplace_back("alias_of_state_id",
@@ -922,6 +963,17 @@ Result<ExecutionRequirements> parse_requirements(const JsonValue& obj,
     sr.encoding = static_cast<Encoding>(*enc);
     sr.alignment = *al;
     sr.fixed_metadata_bytes = *meta;
+    if (const JsonValue* sa = item.find("storage_access"); sa != nullptr) {
+      if (const auto sav = sa->as_uint64()) {
+        sr.storage_access = static_cast<CacheStorageAccess>(*sav);
+      }
+    }
+    if (const JsonValue* at = item.find("attention_tile_tokens");
+        at != nullptr) {
+      if (const auto atv = at->as_uint64()) {
+        sr.attention_tile_tokens = static_cast<std::uint32_t>(*atv);
+      }
+    }
     if (const JsonValue* a = item.find("alias_of_state_id"); a != nullptr) {
       if (const auto a_val = a->as_uint64()) {
         sr.alias_of_state_id = static_cast<std::uint32_t>(*a_val);
@@ -1239,6 +1291,317 @@ Result<ScratchLayoutPlan> parse_scratch_layout(const JsonValue& obj,
   return sl;
 }
 
+JsonValue serialize_cache_geometry(const CachePoolGeometry& cg) {
+  std::vector<JsonValue> pgroups_arr;
+  pgroups_arr.reserve(cg.physical_groups.size());
+  for (const PhysicalStateGroup& pg : cg.physical_groups) {
+    std::vector<JsonValue> oidxs;
+    oidxs.reserve(pg.owner_indices.size());
+    for (const std::uint32_t oi : pg.owner_indices) {
+      oidxs.push_back(JsonValue::make_unsigned(oi));
+    }
+    std::vector<JsonValue> pidxs;
+    pidxs.reserve(pg.plane_indices.size());
+    for (const std::uint32_t pi : pg.plane_indices) {
+      pidxs.push_back(JsonValue::make_unsigned(pi));
+    }
+    pgroups_arr.push_back(JsonValue::make_object({
+        {"group_id", JsonValue::make_unsigned(pg.group_id)},
+        {"kind", JsonValue::make_unsigned(static_cast<std::uint64_t>(pg.kind))},
+        {"access",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(pg.access))},
+        {"logical_page_tokens",
+         JsonValue::make_unsigned(pg.logical_page_tokens)},
+        {"window_tokens", JsonValue::make_unsigned(pg.window_tokens)},
+        {"overlap_tokens", JsonValue::make_unsigned(pg.overlap_tokens)},
+        {"min_live_per_sequence",
+         JsonValue::make_unsigned(pg.min_live_per_sequence)},
+        {"capacity_count", JsonValue::make_unsigned(pg.capacity_count)},
+        {"working_slot_count", JsonValue::make_unsigned(pg.working_slot_count)},
+        {"retained_checkpoint_slot_count",
+         JsonValue::make_unsigned(pg.retained_checkpoint_slot_count)},
+        {"bytes_per_page_or_slot",
+         JsonValue::make_unsigned(pg.bytes_per_page_or_slot)},
+        {"total_group_bytes", JsonValue::make_unsigned(pg.total_group_bytes)},
+        {"owner_indices", JsonValue::make_array(std::move(oidxs))},
+        {"plane_indices", JsonValue::make_array(std::move(pidxs))},
+    }));
+  }
+  std::vector<JsonValue> planes_arr;
+  planes_arr.reserve(cg.planes.size());
+  for (const CachePlaneSpec& p : cg.planes) {
+    planes_arr.push_back(JsonValue::make_object({
+        {"plane_index", JsonValue::make_unsigned(p.plane_index)},
+        {"owner_index", JsonValue::make_unsigned(p.owner_index)},
+        {"owner_id", JsonValue::make_unsigned(p.owner_id)},
+        {"primary_state_id", JsonValue::make_unsigned(p.primary_state_id)},
+        {"physical_group_id", JsonValue::make_unsigned(p.physical_group_id)},
+        {"kind", JsonValue::make_unsigned(static_cast<std::uint64_t>(p.kind))},
+        {"order",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(p.order))},
+        {"access",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(p.access))},
+        {"encoding",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(p.encoding))},
+        {"buffer_index", JsonValue::make_unsigned(p.buffer_index)},
+        {"base_offset", JsonValue::make_unsigned(p.base_offset)},
+        {"total_bytes", JsonValue::make_unsigned(p.total_bytes)},
+        {"alignment", JsonValue::make_unsigned(p.alignment)},
+        {"logical_page_tokens",
+         JsonValue::make_unsigned(p.logical_page_tokens)},
+        {"token_to_row_divisor",
+         JsonValue::make_unsigned(p.token_to_row_divisor)},
+        {"rows_per_page", JsonValue::make_unsigned(p.rows_per_page)},
+        {"heads", JsonValue::make_unsigned(p.heads)},
+        {"head_dim", JsonValue::make_unsigned(p.head_dim)},
+        {"row_stride_bytes", JsonValue::make_unsigned(p.row_stride_bytes)},
+        {"page_or_slot_stride_bytes",
+         JsonValue::make_unsigned(p.page_or_slot_stride_bytes)},
+        {"page_or_slot_count", JsonValue::make_unsigned(p.page_or_slot_count)},
+        {"window_tokens", JsonValue::make_unsigned(p.window_tokens)},
+        {"direct_ane_compatible",
+         JsonValue::make_bool(p.direct_ane_compatible)},
+    }));
+  }
+  const CacheTransferResourceSpec& tr = cg.transfer_resources;
+  JsonValue transfer_obj = JsonValue::make_object({
+      {"command_slot_count", JsonValue::make_unsigned(tr.command_slot_count)},
+      {"staging_slot_count", JsonValue::make_unsigned(tr.staging_slot_count)},
+      {"staging_bytes_per_slot",
+       JsonValue::make_unsigned(tr.staging_bytes_per_slot)},
+      {"total_staging_bytes", JsonValue::make_unsigned(tr.total_staging_bytes)},
+      {"max_dispatches_per_slot",
+       JsonValue::make_unsigned(tr.max_dispatches_per_slot)},
+      {"plane_descs_per_slot",
+       JsonValue::make_unsigned(tr.plane_descs_per_slot)},
+      {"page_table_entries_per_slot",
+       JsonValue::make_unsigned(tr.page_table_entries_per_slot)},
+      {"command_metadata_bytes_per_slot",
+       JsonValue::make_unsigned(tr.command_metadata_bytes_per_slot)},
+      {"total_command_metadata_bytes",
+       JsonValue::make_unsigned(tr.total_command_metadata_bytes)},
+      {"uses_planned_scratch_staging",
+       JsonValue::make_bool(tr.uses_planned_scratch_staging)},
+      {"dedicated_buffer_bytes",
+       JsonValue::make_unsigned(tr.dedicated_buffer_bytes)},
+  });
+  return JsonValue::make_object({
+      {"logical_page_tokens", JsonValue::make_unsigned(cg.logical_page_tokens)},
+      {"attention_tile_tokens",
+       JsonValue::make_unsigned(cg.attention_tile_tokens)},
+      {"vm_page_size", JsonValue::make_unsigned(cg.vm_page_size)},
+      {"physical_groups", JsonValue::make_array(std::move(pgroups_arr))},
+      {"planes", JsonValue::make_array(std::move(planes_arr))},
+      {"transfer_resources", std::move(transfer_obj)},
+      {"total_page_pool_bytes",
+       JsonValue::make_unsigned(cg.total_page_pool_bytes)},
+      {"total_fixed_working_bytes",
+       JsonValue::make_unsigned(cg.total_fixed_working_bytes)},
+      {"total_retained_checkpoint_bytes",
+       JsonValue::make_unsigned(cg.total_retained_checkpoint_bytes)},
+      {"total_metadata_bytes",
+       JsonValue::make_unsigned(cg.total_metadata_bytes)},
+      {"total_pool_bytes", JsonValue::make_unsigned(cg.total_pool_bytes)},
+      {"supports_direct_ane_kv",
+       JsonValue::make_bool(cg.supports_direct_ane_kv)},
+      {"supports_staged_ane_kv",
+       JsonValue::make_bool(cg.supports_staged_ane_kv)},
+      {"geometry_digest", JsonValue::make_unsigned(cg.geometry_digest)},
+  });
+}
+
+Result<CachePoolGeometry> parse_cache_geometry(const JsonValue& cg_v,
+                                               std::string_view file) {
+  if (!cg_v.is_object()) {
+    return fail(kStage, ErrorCode::kMalformed, "cache_geometry is not object",
+                std::string(file));
+  }
+  auto lpt = req_u64(cg_v, "logical_page_tokens", file);
+  auto att = req_u64(cg_v, "attention_tile_tokens", file);
+  auto vmp = req_u64(cg_v, "vm_page_size", file);
+  auto tpp = req_u64(cg_v, "total_page_pool_bytes", file);
+  auto tfw = req_u64(cg_v, "total_fixed_working_bytes", file);
+  auto trc = req_u64(cg_v, "total_retained_checkpoint_bytes", file);
+  auto tmb = req_u64(cg_v, "total_metadata_bytes", file);
+  auto tpb = req_u64(cg_v, "total_pool_bytes", file);
+  auto sda = req_bool(cg_v, "supports_direct_ane_kv", file);
+  auto ssa = req_bool(cg_v, "supports_staged_ane_kv", file);
+  auto gdig = req_u64(cg_v, "geometry_digest", file);
+  const JsonValue* pgs_v = cg_v.find("physical_groups");
+  const JsonValue* pls_v = cg_v.find("planes");
+  if (!lpt || !att || !vmp || !tpp || !tfw || !trc || !tmb || !tpb || !sda ||
+      !ssa || !gdig || !pgs_v || !pgs_v->is_array() || !pls_v ||
+      !pls_v->is_array()) {
+    return fail(kStage, ErrorCode::kMalformed, "corrupt cache_geometry",
+                std::string(file));
+  }
+  CachePoolGeometry cg;
+  cg.logical_page_tokens = static_cast<std::uint32_t>(*lpt);
+  cg.attention_tile_tokens = static_cast<std::uint32_t>(*att);
+  cg.vm_page_size = *vmp;
+  cg.total_page_pool_bytes = *tpp;
+  cg.total_fixed_working_bytes = *tfw;
+  cg.total_retained_checkpoint_bytes = *trc;
+  cg.total_metadata_bytes = *tmb;
+  cg.total_pool_bytes = *tpb;
+  cg.supports_direct_ane_kv = *sda;
+  cg.supports_staged_ane_kv = *ssa;
+  cg.geometry_digest = *gdig;
+
+  if (const JsonValue* tr_v = cg_v.find("transfer_resources");
+      tr_v != nullptr && tr_v->is_object()) {
+    auto csc = req_u64(*tr_v, "command_slot_count", file);
+    auto ssc = req_u64(*tr_v, "staging_slot_count", file);
+    auto sbs = req_u64(*tr_v, "staging_bytes_per_slot", file);
+    auto tsb = req_u64(*tr_v, "total_staging_bytes", file);
+    auto mds = req_u64(*tr_v, "max_dispatches_per_slot", file);
+    auto pds = req_u64(*tr_v, "plane_descs_per_slot", file);
+    auto pts = req_u64(*tr_v, "page_table_entries_per_slot", file);
+    auto cms = req_u64(*tr_v, "command_metadata_bytes_per_slot", file);
+    auto tcm = req_u64(*tr_v, "total_command_metadata_bytes", file);
+    auto ups = req_bool(*tr_v, "uses_planned_scratch_staging", file);
+    auto dbb = req_u64(*tr_v, "dedicated_buffer_bytes", file);
+    if (!csc || !ssc || !sbs || !tsb || !mds || !pds || !pts || !cms || !tcm ||
+        !ups || !dbb) {
+      return fail(kStage, ErrorCode::kMalformed, "corrupt transfer_resources",
+                  std::string(file));
+    }
+    cg.transfer_resources = CacheTransferResourceSpec{
+        .command_slot_count = static_cast<std::uint32_t>(*csc),
+        .staging_slot_count = static_cast<std::uint32_t>(*ssc),
+        .staging_bytes_per_slot = *sbs,
+        .total_staging_bytes = *tsb,
+        .max_dispatches_per_slot = static_cast<std::uint32_t>(*mds),
+        .plane_descs_per_slot = static_cast<std::uint32_t>(*pds),
+        .page_table_entries_per_slot = static_cast<std::uint32_t>(*pts),
+        .command_metadata_bytes_per_slot = *cms,
+        .total_command_metadata_bytes = *tcm,
+        .uses_planned_scratch_staging = *ups,
+        .dedicated_buffer_bytes = *dbb,
+    };
+  }
+  cg.physical_groups.reserve(pgs_v->items.size());
+  for (const JsonValue& item : pgs_v->items) {
+    if (!item.is_object()) {
+      return fail(kStage, ErrorCode::kMalformed, "corrupt physical_group",
+                  std::string(file));
+    }
+    auto gid = req_u64(item, "group_id", file);
+    auto kind = req_u64(item, "kind", file);
+    auto acc = req_u64(item, "access", file);
+    auto pt = req_u64(item, "logical_page_tokens", file);
+    auto wt = req_u64(item, "window_tokens", file);
+    auto ot = req_u64(item, "overlap_tokens", file);
+    auto ml = req_u64(item, "min_live_per_sequence", file);
+    auto cap = req_u64(item, "capacity_count", file);
+    auto ws = req_u64(item, "working_slot_count", file);
+    auto rs = req_u64(item, "retained_checkpoint_slot_count", file);
+    auto bpg = req_u64(item, "bytes_per_page_or_slot", file);
+    auto tgb = req_u64(item, "total_group_bytes", file);
+    const JsonValue* oi_v = item.find("owner_indices");
+    const JsonValue* pi_v = item.find("plane_indices");
+    if (!gid || !kind || !acc || !pt || !wt || !ot || !ml || !cap || !ws ||
+        !rs || !bpg || !tgb || !oi_v || !oi_v->is_array() || !pi_v ||
+        !pi_v->is_array()) {
+      return fail(kStage, ErrorCode::kMalformed, "corrupt physical_group field",
+                  std::string(file));
+    }
+    PhysicalStateGroup pg;
+    pg.group_id = static_cast<std::uint32_t>(*gid);
+    pg.kind = static_cast<CachePhysicalGroupKind>(*kind);
+    pg.access = static_cast<CacheStorageAccess>(*acc);
+    pg.logical_page_tokens = static_cast<std::uint32_t>(*pt);
+    pg.window_tokens = *wt;
+    pg.overlap_tokens = *ot;
+    pg.min_live_per_sequence = static_cast<std::uint32_t>(*ml);
+    pg.capacity_count = static_cast<std::uint32_t>(*cap);
+    pg.working_slot_count = static_cast<std::uint32_t>(*ws);
+    pg.retained_checkpoint_slot_count = static_cast<std::uint32_t>(*rs);
+    pg.bytes_per_page_or_slot = *bpg;
+    pg.total_group_bytes = *tgb;
+    for (const JsonValue& el : oi_v->items) {
+      auto val = el.as_uint64();
+      if (!val) {
+        return fail(kStage, ErrorCode::kMalformed, "corrupt owner_indices",
+                    std::string(file));
+      }
+      pg.owner_indices.push_back(static_cast<std::uint32_t>(*val));
+    }
+    for (const JsonValue& el : pi_v->items) {
+      auto val = el.as_uint64();
+      if (!val) {
+        return fail(kStage, ErrorCode::kMalformed, "corrupt plane_indices",
+                    std::string(file));
+      }
+      pg.plane_indices.push_back(static_cast<std::uint32_t>(*val));
+    }
+    cg.physical_groups.push_back(std::move(pg));
+  }
+
+  cg.planes.reserve(pls_v->items.size());
+  for (const JsonValue& item : pls_v->items) {
+    if (!item.is_object()) {
+      return fail(kStage, ErrorCode::kMalformed, "corrupt cache_plane",
+                  std::string(file));
+    }
+    auto pi = req_u64(item, "plane_index", file);
+    auto oi = req_u64(item, "owner_index", file);
+    auto oid = req_u64(item, "owner_id", file);
+    auto pid = req_u64(item, "primary_state_id", file);
+    auto pgid = req_u64(item, "physical_group_id", file);
+    auto kind = req_u64(item, "kind", file);
+    auto ord = req_u64(item, "order", file);
+    auto acc = req_u64(item, "access", file);
+    auto enc = req_u64(item, "encoding", file);
+    auto buf = req_u64(item, "buffer_index", file);
+    auto off = req_u64(item, "base_offset", file);
+    auto tot = req_u64(item, "total_bytes", file);
+    auto al = req_u64(item, "alignment", file);
+    auto pt = req_u64(item, "logical_page_tokens", file);
+    auto div = req_u64(item, "token_to_row_divisor", file);
+    auto rpp = req_u64(item, "rows_per_page", file);
+    auto hd = req_u64(item, "heads", file);
+    auto dim = req_u64(item, "head_dim", file);
+    auto rstr = req_u64(item, "row_stride_bytes", file);
+    auto pstr = req_u64(item, "page_or_slot_stride_bytes", file);
+    auto cnt = req_u64(item, "page_or_slot_count", file);
+    auto win = req_u64(item, "window_tokens", file);
+    auto dane = req_bool(item, "direct_ane_compatible", file);
+    if (!pi || !oi || !oid || !pid || !pgid || !kind || !ord || !acc || !enc ||
+        !buf || !off || !tot || !al || !pt || !div || !rpp || !hd || !dim ||
+        !rstr || !pstr || !cnt || !win || !dane) {
+      return fail(kStage, ErrorCode::kMalformed, "corrupt cache_plane field",
+                  std::string(file));
+    }
+    cg.planes.push_back(CachePlaneSpec{
+        .plane_index = static_cast<std::uint32_t>(*pi),
+        .owner_index = static_cast<std::uint32_t>(*oi),
+        .owner_id = static_cast<std::uint32_t>(*oid),
+        .primary_state_id = static_cast<std::uint32_t>(*pid),
+        .physical_group_id = static_cast<std::uint32_t>(*pgid),
+        .kind = static_cast<CachePlaneKind>(*kind),
+        .order = static_cast<CachePlaneOrder>(*ord),
+        .access = static_cast<CacheStorageAccess>(*acc),
+        .encoding = static_cast<Encoding>(*enc),
+        .buffer_index = static_cast<std::uint32_t>(*buf),
+        .base_offset = *off,
+        .total_bytes = *tot,
+        .alignment = *al,
+        .logical_page_tokens = static_cast<std::uint32_t>(*pt),
+        .token_to_row_divisor = static_cast<std::uint32_t>(*div),
+        .rows_per_page = static_cast<std::uint32_t>(*rpp),
+        .heads = static_cast<std::uint32_t>(*hd),
+        .head_dim = static_cast<std::uint32_t>(*dim),
+        .row_stride_bytes = *rstr,
+        .page_or_slot_stride_bytes = *pstr,
+        .page_or_slot_count = static_cast<std::uint32_t>(*cnt),
+        .window_tokens = *win,
+        .direct_ane_compatible = *dane,
+    });
+  }
+  return cg;
+}
+
 JsonValue serialize_prepared_state_layout(const PreparedStateLayout& layout) {
   std::vector<JsonValue> owners_arr;
   owners_arr.reserve(layout.owners.size());
@@ -1258,6 +1621,9 @@ JsonValue serialize_prepared_state_layout(const PreparedStateLayout& layout) {
          JsonValue::make_unsigned(static_cast<std::uint64_t>(o.restore_rule))},
         {"window_tokens", JsonValue::make_unsigned(o.window_tokens)},
         {"progress_group", JsonValue::make_unsigned(o.progress_group)},
+        {"physical_group_id", JsonValue::make_unsigned(o.physical_group_id)},
+        {"first_plane_index", JsonValue::make_unsigned(o.first_plane_index)},
+        {"plane_count", JsonValue::make_unsigned(o.plane_count)},
         {"advances_uniformly", JsonValue::make_bool(o.advances_uniformly)},
     }));
   }
@@ -1280,6 +1646,10 @@ JsonValue serialize_prepared_state_layout(const PreparedStateLayout& layout) {
   return JsonValue::make_object({
       {"owners", JsonValue::make_array(std::move(owners_arr))},
       {"groups", JsonValue::make_array(std::move(groups_arr))},
+      {"logical_page_tokens",
+       JsonValue::make_unsigned(layout.logical_page_tokens)},
+      {"attention_tile_tokens",
+       JsonValue::make_unsigned(layout.attention_tile_tokens)},
       {"full_history_owner_count",
        JsonValue::make_unsigned(layout.full_history_owner_count)},
       {"sliding_window_owner_count",
@@ -1300,18 +1670,22 @@ Result<PreparedStateLayout> parse_prepared_state_layout(const JsonValue& v,
   }
   const JsonValue* owners_v = v.find("owners");
   const JsonValue* groups_v = v.find("groups");
+  auto lpt = req_u64(v, "logical_page_tokens", file);
+  auto att = req_u64(v, "attention_tile_tokens", file);
   auto fh_cnt = req_u64(v, "full_history_owner_count", file);
   auto sw_cnt = req_u64(v, "sliding_window_owner_count", file);
   auto sp_cnt = req_u64(v, "sparse_checkpoint_owner_count", file);
   auto all_fh = req_bool(v, "all_uniform_full_history", file);
   auto digest = req_u64(v, "layout_digest", file);
   if (!owners_v || !owners_v->is_array() || !groups_v ||
-      !groups_v->is_array() || !fh_cnt || !sw_cnt || !sp_cnt || !all_fh ||
-      !digest) {
+      !groups_v->is_array() || !lpt || !att || !fh_cnt || !sw_cnt || !sp_cnt ||
+      !all_fh || !digest) {
     return fail(kStage, ErrorCode::kMalformed,
                 "corrupt prepared_state_layout header", std::string(file));
   }
   PreparedStateLayout layout;
+  layout.logical_page_tokens = static_cast<std::uint32_t>(*lpt);
+  layout.attention_tile_tokens = static_cast<std::uint32_t>(*att);
   layout.full_history_owner_count = static_cast<std::uint32_t>(*fh_cnt);
   layout.sliding_window_owner_count = static_cast<std::uint32_t>(*sw_cnt);
   layout.sparse_checkpoint_owner_count = static_cast<std::uint32_t>(*sp_cnt);
@@ -1331,10 +1705,13 @@ Result<PreparedStateLayout> parse_prepared_state_layout(const JsonValue& v,
     auto rule = req_u64(item, "restore_rule", file);
     auto win = req_u64(item, "window_tokens", file);
     auto grp = req_u64(item, "progress_group", file);
+    auto pgrp = req_u64(item, "physical_group_id", file);
+    auto p0 = req_u64(item, "first_plane_index", file);
+    auto pc = req_u64(item, "plane_count", file);
     auto unif = req_bool(item, "advances_uniformly", file);
     const JsonValue* aliases_v = item.find("alias_state_ids");
-    if (!oi || !oid || !pid || !role || !rule || !win || !grp || !unif ||
-        !aliases_v || !aliases_v->is_array()) {
+    if (!oi || !oid || !pid || !role || !rule || !win || !grp || !pgrp || !p0 ||
+        !pc || !unif || !aliases_v || !aliases_v->is_array()) {
       return fail(kStage, ErrorCode::kMalformed,
                   "corrupt prepared_state_owner field", std::string(file));
     }
@@ -1346,6 +1723,9 @@ Result<PreparedStateLayout> parse_prepared_state_layout(const JsonValue& v,
     o.restore_rule = static_cast<StateRestoreRule>(*rule);
     o.window_tokens = *win;
     o.progress_group = static_cast<std::uint32_t>(*grp);
+    o.physical_group_id = static_cast<std::uint32_t>(*pgrp);
+    o.first_plane_index = static_cast<std::uint32_t>(*p0);
+    o.plane_count = static_cast<std::uint32_t>(*pc);
     o.advances_uniformly = *unif;
     for (const JsonValue& av : aliases_v->items) {
       auto aid = av.as_uint64();
@@ -1405,6 +1785,9 @@ JsonValue serialize_state_owner_ranges(
         {"owner_id", JsonValue::make_unsigned(r.owner_id)},
         {"primary_state_id", JsonValue::make_unsigned(r.primary_state_id)},
         {"alias_state_ids", JsonValue::make_array(std::move(aliases))},
+        {"physical_group_id", JsonValue::make_unsigned(r.physical_group_id)},
+        {"storage_access", JsonValue::make_unsigned(
+                               static_cast<std::uint64_t>(r.storage_access))},
         {"buffer_index", JsonValue::make_unsigned(r.buffer_index)},
         {"offset", JsonValue::make_unsigned(r.offset)},
         {"per_sequence_bytes", JsonValue::make_unsigned(r.per_sequence_bytes)},
@@ -1413,8 +1796,12 @@ JsonValue serialize_state_owner_ranges(
         {"encoding",
          JsonValue::make_unsigned(static_cast<std::uint64_t>(r.encoding))},
         {"block_tokens", JsonValue::make_unsigned(r.block_tokens)},
+        {"token_to_row_divisor",
+         JsonValue::make_unsigned(r.token_to_row_divisor)},
         {"block_stride_bytes", JsonValue::make_unsigned(r.block_stride_bytes)},
         {"block_count", JsonValue::make_unsigned(r.block_count)},
+        {"first_plane_index", JsonValue::make_unsigned(r.first_plane_index)},
+        {"plane_count", JsonValue::make_unsigned(r.plane_count)},
     }));
   }
   return JsonValue::make_array(std::move(arr));
@@ -1479,6 +1866,8 @@ Result<std::vector<StateOwnerRange>> parse_state_owner_ranges(
     }
     auto oid = req_u64(item, "owner_id", file);
     auto pid = req_u64(item, "primary_state_id", file);
+    auto pgid = req_u64(item, "physical_group_id", file);
+    auto sacc = req_u64(item, "storage_access", file);
     auto bi = req_u64(item, "buffer_index", file);
     auto off = req_u64(item, "offset", file);
     auto ps = req_u64(item, "per_sequence_bytes", file);
@@ -1486,17 +1875,23 @@ Result<std::vector<StateOwnerRange>> parse_state_owner_ranges(
     auto al = req_u64(item, "alignment", file);
     auto enc = req_u64(item, "encoding", file);
     auto bt = req_u64(item, "block_tokens", file);
+    auto div = req_u64(item, "token_to_row_divisor", file);
     auto bs = req_u64(item, "block_stride_bytes", file);
     auto bc = req_u64(item, "block_count", file);
+    auto p0 = req_u64(item, "first_plane_index", file);
+    auto pc = req_u64(item, "plane_count", file);
     const JsonValue* a_arr = item.find("alias_state_ids");
-    if (!oid || !pid || !bi || !off || !ps || !tb || !al || !enc || !bt ||
-        !bs || !bc || a_arr == nullptr || !a_arr->is_array()) {
+    if (!oid || !pid || !pgid || !sacc || !bi || !off || !ps || !tb || !al ||
+        !enc || !bt || !div || !bs || !bc || !p0 || !pc || a_arr == nullptr ||
+        !a_arr->is_array()) {
       return fail(kStage, ErrorCode::kMalformed,
                   "corrupt state_owner_range field", std::string(file));
     }
     StateOwnerRange r;
     r.owner_id = static_cast<std::uint32_t>(*oid);
     r.primary_state_id = static_cast<std::uint32_t>(*pid);
+    r.physical_group_id = static_cast<std::uint32_t>(*pgid);
+    r.storage_access = static_cast<CacheStorageAccess>(*sacc);
     r.buffer_index = static_cast<std::uint32_t>(*bi);
     r.offset = *off;
     r.per_sequence_bytes = *ps;
@@ -1504,8 +1899,11 @@ Result<std::vector<StateOwnerRange>> parse_state_owner_ranges(
     r.alignment = *al;
     r.encoding = static_cast<Encoding>(*enc);
     r.block_tokens = static_cast<std::uint32_t>(*bt);
+    r.token_to_row_divisor = static_cast<std::uint32_t>(*div);
     r.block_stride_bytes = *bs;
     r.block_count = static_cast<std::uint32_t>(*bc);
+    r.first_plane_index = static_cast<std::uint32_t>(*p0);
+    r.plane_count = static_cast<std::uint32_t>(*pc);
     r.alias_state_ids.reserve(a_arr->items.size());
     for (const JsonValue& el : a_arr->items) {
       const auto v = el.as_uint64();
@@ -1654,6 +2052,8 @@ JsonValue serialize_estimate(const MemoryEstimate& e) {
        JsonValue::make_unsigned(e.derived_weight_bytes)},
       {"state_bytes", JsonValue::make_unsigned(e.state_bytes)},
       {"scratch_bytes", JsonValue::make_unsigned(e.scratch_bytes)},
+      {"cache_transfer_bytes",
+       JsonValue::make_unsigned(e.cache_transfer_bytes)},
       {"ane_weight_bytes", JsonValue::make_unsigned(e.ane_weight_bytes)},
       {"ane_scratch_bytes", JsonValue::make_unsigned(e.ane_scratch_bytes)},
       {"host_overhead_bytes", JsonValue::make_unsigned(e.host_overhead_bytes)},
@@ -1674,13 +2074,15 @@ Result<MemoryEstimate> parse_estimate(const JsonValue& obj,
   auto dw = req_u64(obj, "derived_weight_bytes", file);
   auto st = req_u64(obj, "state_bytes", file);
   auto sc = req_u64(obj, "scratch_bytes", file);
+  auto ct = req_u64(obj, "cache_transfer_bytes", file);
   auto aw = req_u64(obj, "ane_weight_bytes", file);
   auto as = req_u64(obj, "ane_scratch_bytes", file);
   auto ho = req_u64(obj, "host_overhead_bytes", file);
   auto pp = req_u64(obj, "preparation_peak_bytes", file);
   auto ms = req_u64(obj, "metal_steady_bytes", file);
   auto mp = req_u64(obj, "metal_peak_bytes", file);
-  if (!sw || !dw || !st || !sc || !aw || !as || !ho || !pp || !ms || !mp) {
+  if (!sw || !dw || !st || !sc || !ct || !aw || !as || !ho || !pp || !ms ||
+      !mp) {
     return fail(kStage, ErrorCode::kMalformed, "corrupt MemoryEstimate",
                 std::string(file));
   }
@@ -1689,6 +2091,7 @@ Result<MemoryEstimate> parse_estimate(const JsonValue& obj,
       .derived_weight_bytes = *dw,
       .state_bytes = *st,
       .scratch_bytes = *sc,
+      .cache_transfer_bytes = *ct,
       .ane_weight_bytes = *aw,
       .ane_scratch_bytes = *as,
       .host_overhead_bytes = *ho,
@@ -2049,6 +2452,7 @@ std::string serialize_execution_plan(const ExecutionPlan& plan) {
       {"requirements", serialize_requirements(d.requirements)},
       {"state_owner_ranges",
        serialize_state_owner_ranges(d.state_owner_ranges)},
+      {"cache_geometry", serialize_cache_geometry(d.cache_geometry)},
       {"retained_logits_pool",
        serialize_retained_logits_pool(d.retained_logits_pool)},
       {"prepared_state_layout",
@@ -2116,6 +2520,11 @@ std::string serialize_execution_plan(const ExecutionPlan& plan) {
           {"max_retained_logits_slots",
            JsonValue::make_unsigned(
                d.host_storage_spec.max_retained_logits_slots)},
+          {"physical_group_count",
+           JsonValue::make_unsigned(d.host_storage_spec.physical_group_count)},
+          {"max_gpu_checkpoint_slots",
+           JsonValue::make_unsigned(
+               d.host_storage_spec.max_gpu_checkpoint_slots)},
       }));
   return internal::write_json(JsonValue::make_object(std::move(m)));
 }
@@ -2193,6 +2602,7 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   const JsonValue* mw_val = parsed->find("mapped_source_weights");
   const JsonValue* rq_val = parsed->find("requirements");
   const JsonValue* sr_val = parsed->find("state_owner_ranges");
+  const JsonValue* cg_val = parsed->find("cache_geometry");
   const JsonValue* rlp_val = parsed->find("retained_logits_pool");
   const JsonValue* psl_val = parsed->find("prepared_state_layout");
   const JsonValue* ps_val = parsed->find("prefill_schedule");
@@ -2201,9 +2611,9 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   const JsonValue* es_val = parsed->find("estimate");
   const JsonValue* tx_arr = parsed->find("transform_assets");
   const JsonValue* pr_arr = parsed->find("program_assets");
-  if (!s_val || !pv_val || !mw_val || !rq_val || !sr_val || !rlp_val ||
-      !psl_val || !ps_val || !ds_val || !sl_val || !es_val || !tx_arr ||
-      !tx_arr->is_array() || !pr_arr || !pr_arr->is_array()) {
+  if (!s_val || !pv_val || !mw_val || !rq_val || !sr_val || !cg_val ||
+      !rlp_val || !psl_val || !ps_val || !ds_val || !sl_val || !es_val ||
+      !tx_arr || !tx_arr->is_array() || !pr_arr || !pr_arr->is_array()) {
     return fail(kStage, ErrorCode::kMalformed, "ExecutionPlan missing sections",
                 std::string(kFile));
   }
@@ -2213,6 +2623,7 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   auto mapped = parse_mapped_weights(*mw_val, kFile);
   auto req = parse_requirements(*rq_val, kFile);
   auto state_ranges = parse_state_owner_ranges(*sr_val, kFile);
+  auto cache_geom = parse_cache_geometry(*cg_val, kFile);
   auto logits_pool = parse_retained_logits_pool(*rlp_val, kFile);
   auto state_layout = parse_prepared_state_layout(*psl_val, kFile);
   auto prefill_sched = parse_phase_schedule(*ps_val, kFile);
@@ -2222,8 +2633,8 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   auto scratch = parse_scratch_layout(*sl_val, kFile);
   auto est = parse_estimate(*es_val, kFile);
   if (!settings || !preview || !mapped || !req || !state_ranges ||
-      !logits_pool || !state_layout || !prefill_sched || !resumed_same ||
-      !fallback_src || !decode_sched || !scratch || !est) {
+      !cache_geom || !logits_pool || !state_layout || !prefill_sched ||
+      !resumed_same || !fallback_src || !decode_sched || !scratch || !est) {
     return fail(kStage, ErrorCode::kMalformed, "corrupt ExecutionPlan section",
                 std::string(kFile));
   }
@@ -2233,6 +2644,7 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   plan.mapped_source_weights = std::move(*mapped);
   plan.requirements = std::move(*req);
   plan.state_owner_ranges = std::move(*state_ranges);
+  plan.cache_geometry = std::move(*cache_geom);
   plan.retained_logits_pool = *logits_pool;
   plan.state_layout = std::move(*state_layout);
   plan.prefill_schedule =
@@ -2345,6 +2757,8 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   std::optional<std::size_t> max_scratch_slots;
   std::optional<std::uint32_t> saved_kv_block_tokens;
   std::optional<std::size_t> saved_retained_logits_slots;
+  std::optional<std::uint32_t> saved_physical_group_count;
+  std::optional<std::uint32_t> saved_gpu_ckpt_slots;
   if (const JsonValue* hsm = parsed->find("host_storage_spec_meta");
       hsm != nullptr && hsm->is_object()) {
     if (auto so = req_u64(*hsm, "max_state_owners", kFile)) {
@@ -2368,6 +2782,12 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
     if (auto rl = req_u64(*hsm, "max_retained_logits_slots", kFile)) {
       saved_retained_logits_slots = static_cast<std::size_t>(*rl);
     }
+    if (auto pgc = req_u64(*hsm, "physical_group_count", kFile)) {
+      saved_physical_group_count = static_cast<std::uint32_t>(*pgc);
+    }
+    if (auto gcs = req_u64(*hsm, "max_gpu_checkpoint_slots", kFile)) {
+      saved_gpu_ckpt_slots = static_cast<std::uint32_t>(*gcs);
+    }
   }
   models::ResolvedModel stub_model;
   stub_model.state.resize(state_owners);
@@ -2378,6 +2798,12 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   plan.host_storage_spec.max_stop_tokens = max_stop_toks;
   if (max_sub_slots.has_value()) {
     plan.host_storage_spec.max_in_flight_submissions = *max_sub_slots;
+  }
+  if (saved_physical_group_count.has_value()) {
+    plan.host_storage_spec.physical_group_count = *saved_physical_group_count;
+  }
+  if (saved_gpu_ckpt_slots.has_value()) {
+    plan.host_storage_spec.max_gpu_checkpoint_slots = *saved_gpu_ckpt_slots;
   }
   if (max_scratch_slots.has_value()) {
     plan.host_storage_spec.max_scratch_placements = *max_scratch_slots;
@@ -2862,12 +3288,25 @@ Result<ExecutionPlan> load_active_configuration(
   const bool backend_ok = matching_impl != nullptr;
   const bool device_ok = plan_matches_device(plan, device);
   const PreparedStateLayout expected_state_layout =
-      compile_prepared_state_layout(model, plan.state_owner_ranges());
+      compile_prepared_state_layout(model, plan.state_owner_ranges(),
+                                    &plan.cache_geometry());
   const bool state_layout_ok = (plan.state_layout() == expected_state_layout);
+  const bool plan_uses_ane =
+      plan.prefill_preview().selected_fresh_target == ExecutionTarget::kAne ||
+      plan.prefill_preview().selected_resumed_target == ExecutionTarget::kAne;
+  auto transfer_feasible =
+      planning_internal::validate_cache_transfer_feasibility(
+          plan.cache_geometry(), plan.scratch_layout(), plan.settings(),
+          plan.effective_max_sequences(),
+          plan_uses_ane ? plan.ane_capability() : std::nullopt);
+  const bool transfer_ok = transfer_feasible.has_value();
   DependencyStatus deps = verify_plan_dependencies(store, plan);
   if (!state_layout_ok && deps.detail.empty()) {
     deps.detail =
         "persisted prepared state layout is incompatible with current model";
+  }
+  if (!transfer_ok && deps.detail.empty()) {
+    deps.detail = transfer_feasible.error().detail.str();
   }
   if (backend_ok && device_ok && deps.programs_ok) {
     const ShapeEnvelope shape{
@@ -2891,8 +3330,8 @@ Result<ExecutionPlan> load_active_configuration(
     }
   }
 
-  if (backend_ok && device_ok && state_layout_ok && deps.graph_ok &&
-      deps.transforms_ok && deps.programs_ok) {
+  if (backend_ok && device_ok && state_layout_ok && transfer_ok &&
+      deps.graph_ok && deps.transforms_ok && deps.programs_ok) {
     // Healthy matching load: zero graph compilation, zero model-wide rehash,
     // zero weight transforms, zero program rebuilds.
     return plan;

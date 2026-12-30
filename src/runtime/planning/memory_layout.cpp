@@ -207,22 +207,60 @@ inference::HostStorageSpec derive_host_storage_spec(
   spec.max_batch_tokens = std::max<std::uint32_t>(1, settings.max_batch_tokens);
   spec.max_in_flight_submissions = std::max<std::uint32_t>(4U, workers * 2U);
   spec.max_scratch_placements = 64U;
-  spec.kv_block_tokens = 16U;
+  spec.kv_block_tokens = kDefaultCachePageTokens;
   spec.max_retained_logits_slots =
       std::max<std::size_t>(1U, spec.max_cache_entries) +
       static_cast<std::size_t>(workers);
+  spec.physical_group_count = 1U;
+  spec.max_gpu_checkpoint_slots = 0U;
   return spec;
 }
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+std::optional<std::uint64_t> checked_peak_window_pages(
+    std::uint64_t max_context_tokens, std::uint64_t window_tokens,
+    std::uint64_t overlap_tokens, std::uint32_t page_tokens) noexcept {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  if (page_tokens == 0) {
+    return std::nullopt;
+  }
+  if (max_context_tokens == 0) {
+    return 0ULL;
+  }
+  const auto span_cap = internal::checked_add(window_tokens, overlap_tokens);
+  if (!span_cap) {
+    return std::nullopt;
+  }
+  const std::uint64_t live_span = std::min(max_context_tokens, *span_cap);
+  if (live_span == 0) {
+    return 0ULL;
+  }
+  // Worst-case misaligned start offset `r = start % page_tokens` across all
+  // reachable windows `[start, start + live_span)` with `start + live_span <=
+  // max_context_tokens`: `r_max = min(page_tokens - 1, max_context_tokens -
+  // live_span)`. At W=1024, B=16:
+  //  - T=1024, overlap=0 -> r_max=0 -> ceil(1024/16) = 64 pages
+  //  - T=1025, overlap=0 -> r_max=1 -> ceil(1025/16) = 65 pages
+  //  - T=1281, overlap=256 -> r_max=1 -> ceil(1281/16) = 81 pages
+  const std::uint64_t max_shift =
+      std::min<std::uint64_t>(static_cast<std::uint64_t>(page_tokens - 1U),
+                              max_context_tokens - live_span);
+  const auto worst_end = internal::checked_add(live_span, max_shift);
+  if (!worst_end) {
+    return std::nullopt;
+  }
+  return (*worst_end - 1ULL) / page_tokens + 1ULL;
+}
+
 PreparedStateLayout compile_prepared_state_layout(
-    const models::ResolvedModel& model,
-    std::span<const StateOwnerRange> ranges) {
+    const models::ResolvedModel& model, std::span<const StateOwnerRange> ranges,
+    const CachePoolGeometry* cache_geometry) {
   PreparedStateLayout layout;
 
-  // Map primary state_id -> optional planned physical owner_id.
-  std::map<std::uint32_t, std::uint32_t> range_owner_by_state;
+  // Map primary state_id -> optional planned range metadata.
+  std::map<std::uint32_t, const StateOwnerRange*> range_by_state;
   for (const StateOwnerRange& r : ranges) {
-    range_owner_by_state[r.primary_state_id] = r.owner_id;
+    range_by_state[r.primary_state_id] = &r;
   }
 
   // Map primary state_id -> dense owner_index.
@@ -256,7 +294,8 @@ PreparedStateLayout compile_prepared_state_layout(
   }
 
   // Collect distinct non-alias owners and group by (restore_rule,
-  // window_tokens).
+  // window_tokens) for progress updates, keeping physical lifetime groups
+  // independent.
   std::map<std::pair<StateRestoreRule, std::uint64_t>, std::uint32_t> group_map;
   for (const models::StateSpec& st : model.state) {
     if (st.alias_of_state.has_value()) {
@@ -265,9 +304,12 @@ PreparedStateLayout compile_prepared_state_layout(
     const auto owner_index = static_cast<std::uint32_t>(layout.owners.size());
     PreparedStateOwner owner;
     owner.owner_index = owner_index;
-    if (const auto it = range_owner_by_state.find(st.id);
-        it != range_owner_by_state.end()) {
-      owner.owner_id = it->second;
+    if (const auto it = range_by_state.find(st.id);
+        it != range_by_state.end()) {
+      owner.owner_id = it->second->owner_id;
+      owner.physical_group_id = it->second->physical_group_id;
+      owner.first_plane_index = it->second->first_plane_index;
+      owner.plane_count = it->second->plane_count;
     } else {
       owner.owner_id = owner_index;
     }
@@ -316,7 +358,98 @@ PreparedStateLayout compile_prepared_state_layout(
   layout.all_uniform_full_history = (layout.sliding_window_owner_count == 0 &&
                                      layout.sparse_checkpoint_owner_count == 0);
 
-  // Compute deterministic 64-bit digest over canonical prepared state layout.
+  // Hash structural cache geometry (independent of pool capacity/offsets so
+  // resizing worker_limit preserves structural PreparedStateLayout equality
+  // while changing encoding, page size, plane order, row divisor, access,
+  // window limits, or aliases changes layout_digest).
+  std::uint64_t struct_geom_digest = 0;
+  if (cache_geometry != nullptr) {
+    layout.logical_page_tokens = cache_geometry->logical_page_tokens;
+    layout.attention_tile_tokens = cache_geometry->attention_tile_tokens;
+    std::vector<JsonValue> pg_json;
+    pg_json.reserve(cache_geometry->physical_groups.size());
+    for (const PhysicalStateGroup& g : cache_geometry->physical_groups) {
+      pg_json.push_back(JsonValue::make_object({
+          {"gid", JsonValue::make_unsigned(g.group_id)},
+          {"kind",
+           JsonValue::make_unsigned(static_cast<std::uint64_t>(g.kind))},
+          {"acc",
+           JsonValue::make_unsigned(static_cast<std::uint64_t>(g.access))},
+          {"ptok", JsonValue::make_unsigned(g.logical_page_tokens)},
+          {"win", JsonValue::make_unsigned(g.window_tokens)},
+          {"ovl", JsonValue::make_unsigned(g.overlap_tokens)},
+          {"bpg", JsonValue::make_unsigned(g.bytes_per_page_or_slot)},
+      }));
+    }
+    std::vector<JsonValue> pl_json;
+    pl_json.reserve(cache_geometry->planes.size());
+    for (const CachePlaneSpec& p : cache_geometry->planes) {
+      pl_json.push_back(JsonValue::make_object({
+          {"pi", JsonValue::make_unsigned(p.plane_index)},
+          {"oi", JsonValue::make_unsigned(p.owner_index)},
+          {"pg", JsonValue::make_unsigned(p.physical_group_id)},
+          {"kind",
+           JsonValue::make_unsigned(static_cast<std::uint64_t>(p.kind))},
+          {"ord",
+           JsonValue::make_unsigned(static_cast<std::uint64_t>(p.order))},
+          {"acc",
+           JsonValue::make_unsigned(static_cast<std::uint64_t>(p.access))},
+          {"enc",
+           JsonValue::make_unsigned(static_cast<std::uint64_t>(p.encoding))},
+          {"al", JsonValue::make_unsigned(p.alignment)},
+          {"ptok", JsonValue::make_unsigned(p.logical_page_tokens)},
+          {"div", JsonValue::make_unsigned(p.token_to_row_divisor)},
+          {"rpp", JsonValue::make_unsigned(p.rows_per_page)},
+          {"hd", JsonValue::make_unsigned(p.heads)},
+          {"dim", JsonValue::make_unsigned(p.head_dim)},
+          {"rstr", JsonValue::make_unsigned(p.row_stride_bytes)},
+          {"pstr", JsonValue::make_unsigned(p.page_or_slot_stride_bytes)},
+          {"win", JsonValue::make_unsigned(p.window_tokens)},
+          {"dane", JsonValue::make_bool(p.direct_ane_compatible)},
+      }));
+    }
+    const std::string gcanon = internal::write_json(JsonValue::make_object({
+        {"v", JsonValue::make_unsigned(2)},
+        {"ptok", JsonValue::make_unsigned(cache_geometry->logical_page_tokens)},
+        {"tile",
+         JsonValue::make_unsigned(cache_geometry->attention_tile_tokens)},
+        {"dane", JsonValue::make_bool(cache_geometry->supports_direct_ane_kv)},
+        {"sane", JsonValue::make_bool(cache_geometry->supports_staged_ane_kv)},
+        {"pgs", JsonValue::make_array(std::move(pg_json))},
+        {"pls", JsonValue::make_array(std::move(pl_json))},
+    }));
+    const auto ghash = internal::sha256(internal::as_bytes(gcanon));
+    for (std::size_t i = 0; i < 8; ++i) {
+      struct_geom_digest =
+          (struct_geom_digest << 8U) | static_cast<std::uint64_t>(ghash[i]);
+    }
+    if (struct_geom_digest == 0) {
+      struct_geom_digest = 1ULL;
+    }
+  } else {
+    // Assign deterministic physical group IDs when compiled without a planned
+    // CachePoolGeometry (host-only SequenceCachePool).
+    std::map<std::tuple<CachePhysicalGroupKind, std::uint64_t>, std::uint32_t>
+        pg_map;
+    std::uint32_t next_gid = 0;
+    for (PreparedStateOwner& o : layout.owners) {
+      const CachePhysicalGroupKind kind =
+          (o.restore_rule == StateRestoreRule::kSlidingWindow)
+              ? CachePhysicalGroupKind::kSlidingWindowPages
+              : ((o.restore_rule == StateRestoreRule::kSparseCheckpoint)
+                     ? CachePhysicalGroupKind::kFixedCheckpointSlots
+                     : CachePhysicalGroupKind::kFullHistoryPages);
+      const auto key = std::make_tuple(kind, o.window_tokens);
+      auto [pit, ins] = pg_map.emplace(key, next_gid);
+      if (ins) {
+        ++next_gid;
+      }
+      o.physical_group_id = pit->second;
+    }
+  }
+
+  // Compute deterministic 64-bit digest over canonical prepared state layout
+  // including structural physical cache geometry.
   std::vector<JsonValue> owners_json;
   owners_json.reserve(layout.owners.size());
   for (const PreparedStateOwner& o : layout.owners) {
@@ -335,11 +468,15 @@ PreparedStateLayout compile_prepared_state_layout(
          JsonValue::make_unsigned(static_cast<std::uint64_t>(o.restore_rule))},
         {"win", JsonValue::make_unsigned(o.window_tokens)},
         {"grp", JsonValue::make_unsigned(o.progress_group)},
+        {"pgrp", JsonValue::make_unsigned(o.physical_group_id)},
+        {"p0", JsonValue::make_unsigned(o.first_plane_index)},
+        {"pc", JsonValue::make_unsigned(o.plane_count)},
         {"unif", JsonValue::make_bool(o.advances_uniformly)},
     }));
   }
   const std::string canonical = internal::write_json(JsonValue::make_object({
-      {"v", JsonValue::make_unsigned(1)},
+      {"v", JsonValue::make_unsigned(2)},
+      {"geom", JsonValue::make_unsigned(struct_geom_digest)},
       {"owners", JsonValue::make_array(std::move(owners_json))},
   }));
   const auto hash = internal::sha256(internal::as_bytes(canonical));

@@ -3,7 +3,7 @@ include_guard(GLOBAL)
 find_program(METALLM_XCRUN xcrun)
 set(_metallm_has_metal FALSE)
 if(METALLM_XCRUN)
-    execute_process(COMMAND "${METALLM_XCRUN}" --sdk macosx --find metal
+    execute_process(COMMAND "${METALLM_XCRUN}" --no-cache --sdk macosx --find metal
         RESULT_VARIABLE metal_status OUTPUT_QUIET ERROR_QUIET)
     if(metal_status EQUAL 0)
         set(_metallm_has_metal TRUE)
@@ -46,7 +46,7 @@ function(metallm_add_metal_library target)
         get_filename_component(stem "${source}" NAME_WE)
         set(air "${CMAKE_CURRENT_BINARY_DIR}/${target}_${idx}_${stem}.air")
         add_custom_command(OUTPUT "${air}"
-            COMMAND "${METALLM_XCRUN}" --sdk macosx metal
+            COMMAND "${METALLM_XCRUN}" --no-cache --sdk macosx metal
                 "-std=${ARG_STD}"
                 "-mmacosx-version-min=${ARG_MIN_OS}"
                 ${ARG_FLAGS}
@@ -58,7 +58,7 @@ function(metallm_add_metal_library target)
 
     set(library "${CMAKE_CURRENT_BINARY_DIR}/${target}.metallib")
     add_custom_command(OUTPUT "${library}"
-        COMMAND "${METALLM_XCRUN}" --sdk macosx metallib ${airs} -o "${library}"
+        COMMAND "${METALLM_XCRUN}" --no-cache --sdk macosx metallib ${airs} -o "${library}"
         DEPENDS ${airs} VERBATIM)
     add_custom_target(${target} ALL DEPENDS "${library}")
     set(${target}_PATH "${library}" PARENT_SCOPE)

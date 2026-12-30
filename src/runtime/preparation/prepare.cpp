@@ -501,9 +501,16 @@ Result<void> allocate_state_pool(PreparedModel::State& state,
     return allocate_retained_logits();
   }
 
-  // Determine the exact required byte size of each state pool buffer from the
-  // persisted StateOwnerRanges.
-  std::map<std::uint32_t, std::uint64_t> buffer_sizes;
+  // Determine the exact required byte size and storage access mode of each
+  // state pool buffer from the persisted CachePoolGeometry planes (or
+  // StateOwnerRanges when planes are absent).
+  struct PoolBufSpec {
+    std::uint64_t size = 0;
+    CacheStorageAccess access = CacheStorageAccess::kPrivateGpu;
+    bool has_access = false;
+  };
+  std::map<std::uint32_t, PoolBufSpec> buffer_specs;
+  const CachePoolGeometry& cache_geom = state.plan.cache_geometry();
   for (const StateOwnerRange& range : planned_ranges) {
     if (range.total_bytes == 0) {
       continue;
@@ -513,26 +520,55 @@ Result<void> allocate_state_pool(PreparedModel::State& state,
       return fail(kStage, ErrorCode::kIntegrity,
                   "planned state owner range overflows");
     }
-    std::uint64_t& sz = buffer_sizes[range.buffer_index];
-    sz = std::max(sz, *end);
+    PoolBufSpec& bs = buffer_specs[range.buffer_index];
+    bs.size = std::max(bs.size, *end);
+    if (!bs.has_access) {
+      bs.access = range.storage_access;
+      bs.has_access = true;
+    } else if (range.storage_access == CacheStorageAccess::kSharedCpuGpu) {
+      bs.access = CacheStorageAccess::kSharedCpuGpu;
+    }
+  }
+  for (const CachePlaneSpec& plane : cache_geom.planes) {
+    if (plane.total_bytes == 0) {
+      continue;
+    }
+    const auto end =
+        internal::checked_add(plane.base_offset, plane.total_bytes);
+    if (!end) {
+      return fail(kStage, ErrorCode::kIntegrity,
+                  "planned cache plane range overflows");
+    }
+    PoolBufSpec& bs = buffer_specs[plane.buffer_index];
+    bs.size = std::max(bs.size, *end);
+    if (!bs.has_access) {
+      bs.access = plane.access;
+      bs.has_access = true;
+    } else if (plane.access == CacheStorageAccess::kSharedCpuGpu) {
+      bs.access = CacheStorageAccess::kSharedCpuGpu;
+    }
   }
 
-  if (max_buf == 0 && !buffer_sizes.empty()) {
+  if (max_buf == 0 && !buffer_specs.empty()) {
     return fail(kStage, ErrorCode::kResourceExhausted,
                 "Metal device maxBufferLength is zero");
   }
 
   std::map<std::uint32_t, std::uint32_t> device_buffer_by_pool_index;
-  for (const auto& [pool_idx, sz] : buffer_sizes) {
+  for (const auto& [pool_idx, bs] : buffer_specs) {
     if (stop.stop_requested()) {
       return cancelled();
     }
-    if (sz > max_buf) {
+    if (bs.size > max_buf) {
       return fail(kStage, ErrorCode::kResourceExhausted,
                   "planned state pool buffer exceeds device maxBufferLength");
     }
-    METALLM_DIAG_DEVICE_ALLOC(sz);
-    MTL::Buffer* buffer = device.newBuffer(sz, MTL::ResourceStorageModePrivate);
+    const MTL::ResourceOptions opts =
+        (bs.access == CacheStorageAccess::kSharedCpuGpu)
+            ? MTL::ResourceStorageModeShared
+            : MTL::ResourceStorageModePrivate;
+    METALLM_DIAG_DEVICE_ALLOC(bs.size);
+    MTL::Buffer* buffer = device.newBuffer(bs.size, opts);
     if (buffer == nullptr) {
       return fail(kStage, ErrorCode::kResourceExhausted,
                   "Metal could not allocate persistent state pool buffer");
@@ -541,7 +577,7 @@ Result<void> allocate_state_pool(PreparedModel::State& state,
     state.buffers.push_back(buffer);
     device_buffer_by_pool_index[pool_idx] = dev_idx;
     ++state.state_pool_buffer_count;
-    state.state_pool_bytes += sz;
+    state.state_pool_bytes += bs.size;
   }
 
   state.state_owner_ranges.reserve(planned_ranges.size());
@@ -554,6 +590,8 @@ Result<void> allocate_state_pool(PreparedModel::State& state,
         .owner_id = range.owner_id,
         .primary_state_id = range.primary_state_id,
         .alias_state_ids = range.alias_state_ids,
+        .physical_group_id = range.physical_group_id,
+        .storage_access = range.storage_access,
         .buffer = dev_buf,
         .offset = range.offset,
         .per_sequence_bytes = range.per_sequence_bytes,
@@ -561,8 +599,51 @@ Result<void> allocate_state_pool(PreparedModel::State& state,
         .alignment = range.alignment,
         .encoding = range.encoding,
         .block_tokens = range.block_tokens,
+        .token_to_row_divisor = range.token_to_row_divisor,
         .block_stride_bytes = range.block_stride_bytes,
         .block_count = range.block_count,
+        .first_plane_index = range.first_plane_index,
+        .plane_count = range.plane_count,
+    });
+  }
+
+  state.cache_planes.reserve(cache_geom.planes.size());
+  for (const CachePlaneSpec& plane : cache_geom.planes) {
+    std::uint32_t dev_buf = 0;
+    std::uint64_t gpu_addr = 0;
+    bool cpu_vis = false;
+    if (plane.total_bytes > 0) {
+      dev_buf = device_buffer_by_pool_index.at(plane.buffer_index);
+      MTL::Buffer* mbuf = state.buffers[dev_buf];
+      gpu_addr = mbuf->gpuAddress() + plane.base_offset;
+      cpu_vis = (mbuf->contents() != nullptr);
+    }
+    state.cache_planes.push_back(PreparedCachePlane{
+        .plane_index = plane.plane_index,
+        .owner_index = plane.owner_index,
+        .owner_id = plane.owner_id,
+        .primary_state_id = plane.primary_state_id,
+        .physical_group_id = plane.physical_group_id,
+        .kind = plane.kind,
+        .order = plane.order,
+        .access = plane.access,
+        .encoding = plane.encoding,
+        .buffer = dev_buf,
+        .base_offset = plane.base_offset,
+        .gpu_address = gpu_addr,
+        .total_bytes = plane.total_bytes,
+        .alignment = plane.alignment,
+        .logical_page_tokens = plane.logical_page_tokens,
+        .token_to_row_divisor = plane.token_to_row_divisor,
+        .rows_per_page = plane.rows_per_page,
+        .heads = plane.heads,
+        .head_dim = plane.head_dim,
+        .row_stride_bytes = plane.row_stride_bytes,
+        .page_or_slot_stride_bytes = plane.page_or_slot_stride_bytes,
+        .page_or_slot_count = plane.page_or_slot_count,
+        .window_tokens = plane.window_tokens,
+        .cpu_visible = cpu_vis,
+        .direct_ane_compatible = plane.direct_ane_compatible && cpu_vis,
     });
   }
   return allocate_retained_logits();
@@ -654,6 +735,125 @@ Result<void> allocate_scratch_arenas(PreparedModel::State& state,
   return {};
 }
 
+// Allocates the planned shared cache transfer buffer once during preparation
+// and binds staging slices either into planned `ScratchBufferRole::kStaging`
+// scratch arenas or into the budgeted dedicated transfer buffer.
+Result<void> allocate_cache_transfer_resources(PreparedModel::State& state,
+                                               MTL::Device& device,
+                                               const std::stop_token& stop) {
+  if (stop.stop_requested()) {
+    return cancelled();
+  }
+  const CacheTransferResourceSpec& spec =
+      state.plan.cache_geometry().transfer_resources;
+  state.cache_transfer_resources.spec = spec;
+  if (spec.command_slot_count == 0 || spec.dedicated_buffer_bytes == 0) {
+    return {};
+  }
+  const bool plan_uses_ane =
+      state.plan.prefill_preview().selected_fresh_target ==
+          ExecutionTarget::kAne ||
+      state.plan.prefill_preview().selected_resumed_target ==
+          ExecutionTarget::kAne;
+  if (auto feasible = planning_internal::validate_cache_transfer_feasibility(
+          state.plan.cache_geometry(), state.plan.scratch_layout(),
+          state.plan.settings(), state.plan.max_sequences(),
+          plan_uses_ane ? state.plan.ane_capability() : std::nullopt);
+      !feasible) {
+    return std::unexpected(internal::restage(feasible.error(), kStage));
+  }
+  if (spec.dedicated_buffer_bytes > device.maxBufferLength()) {
+    return fail(
+        kStage, ErrorCode::kResourceExhausted,
+        "planned cache transfer buffer exceeds device buffer length limit");
+  }
+  METALLM_DIAG_DEVICE_ALLOC(spec.dedicated_buffer_bytes);
+  MTL::Buffer* xfer_buf = device.newBuffer(spec.dedicated_buffer_bytes,
+                                           MTL::ResourceStorageModeShared);
+  if (xfer_buf == nullptr || xfer_buf->contents() == nullptr) {
+    if (xfer_buf != nullptr) {
+      xfer_buf->release();
+    }
+    return fail(kStage, ErrorCode::kResourceExhausted,
+                "Metal could not allocate planned cache transfer buffer");
+  }
+  const auto xfer_buf_idx = static_cast<std::uint32_t>(state.buffers.size());
+  state.buffers.push_back(xfer_buf);
+
+  constexpr std::uint64_t kAlign = 256ULL;
+  const auto align_up = [](std::uint64_t v) noexcept -> std::uint64_t {
+    return (v + kAlign - 1ULL) & ~(kAlign - 1ULL);
+  };
+  const std::uint64_t params_b = align_up(
+      static_cast<std::uint64_t>(spec.max_dispatches_per_slot) * 64ULL);
+  const std::uint64_t descs_b =
+      align_up(static_cast<std::uint64_t>(spec.plane_descs_per_slot) * 48ULL);
+  const std::uint64_t pt_b = align_up(
+      static_cast<std::uint64_t>(spec.page_table_entries_per_slot) * 4ULL);
+
+  std::uint64_t cursor = 0;
+  state.cache_transfer_resources.command_metadata_slices.reserve(
+      spec.command_slot_count);
+  for (std::uint32_t i = 0; i < spec.command_slot_count; ++i) {
+    PreparedCacheCommandMetadataSlice slice{};
+    slice.buffer = xfer_buf_idx;
+    slice.params_offset = cursor;
+    slice.params_bytes = params_b;
+    cursor += params_b;
+    slice.plane_descs_offset = cursor;
+    slice.plane_descs_bytes = descs_b;
+    cursor += descs_b;
+    slice.page_table_offset = cursor;
+    slice.page_table_bytes = pt_b;
+    cursor += pt_b;
+    state.cache_transfer_resources.command_metadata_slices.push_back(slice);
+  }
+
+  if (spec.uses_planned_scratch_staging) {
+    const ScratchLayoutPlan& scratch = state.plan.scratch_layout();
+    for (const ScratchPlacement& pl : scratch.placements) {
+      if (pl.role != ScratchBufferRole::kStaging || !pl.cpu_visible ||
+          !pl.metal_resident || pl.size_bytes == 0) {
+        continue;
+      }
+      const PreparedScratchArena* matched_arena = nullptr;
+      for (const PreparedScratchArena& arena : state.scratch_arenas) {
+        if (arena.arena_id == pl.arena_id && arena.metal_resident &&
+            arena.cpu_visible) {
+          matched_arena = &arena;
+          break;
+        }
+      }
+      if (matched_arena == nullptr ||
+          !internal::range_within(pl.offset, pl.size_bytes,
+                                  matched_arena->size_bytes)) {
+        return fail(kStage, ErrorCode::kIntegrity,
+                    "planned cache staging slice lacks matching shared scratch "
+                    "arena");
+      }
+      state.cache_transfer_resources.staging_slices.push_back(
+          PreparedCacheStagingSlice{.buffer = matched_arena->buffer,
+                                    .offset = pl.offset,
+                                    .size_bytes = pl.size_bytes});
+    }
+  } else {
+    state.cache_transfer_resources.staging_slices.reserve(
+        spec.staging_slot_count);
+    for (std::uint32_t s = 0; s < spec.staging_slot_count; ++s) {
+      state.cache_transfer_resources.staging_slices.push_back(
+          PreparedCacheStagingSlice{.buffer = xfer_buf_idx,
+                                    .offset = cursor,
+                                    .size_bytes = spec.staging_bytes_per_slot});
+      cursor += spec.staging_bytes_per_slot;
+    }
+  }
+  if (cursor > spec.dedicated_buffer_bytes) {
+    return fail(kStage, ErrorCode::kIntegrity,
+                "planned cache transfer slices exceed dedicated buffer size");
+  }
+  return {};
+}
+
 }  // namespace
 
 // --- PreparedModel::ActiveUse ----------------------------------------------
@@ -711,6 +911,19 @@ const std::vector<PreparedScratchArena>& PreparedModel::scratch_arenas() const {
 const std::vector<PreparedStateOwnerRange>& PreparedModel::state_owner_ranges()
     const {
   return state_->state_owner_ranges;
+}
+
+const std::vector<PreparedCachePlane>& PreparedModel::cache_planes() const {
+  return state_->cache_planes;
+}
+
+const CachePoolGeometry& PreparedModel::cache_geometry() const {
+  return state_->plan.cache_geometry();
+}
+
+const PreparedCacheTransferResources& PreparedModel::cache_transfer_resources()
+    const {
+  return state_->cache_transfer_resources;
 }
 
 const PreparedRetainedLogitsPool& PreparedModel::retained_logits_pool() const {
@@ -833,6 +1046,9 @@ Result<std::shared_ptr<const PreparedModel>> prepare(
     return std::unexpected(ok.error());
   }
   if (auto ok = allocate_scratch_arenas(*state, *device, stop); !ok) {
+    return std::unexpected(ok.error());
+  }
+  if (auto ok = allocate_cache_transfer_resources(*state, *device, stop); !ok) {
     return std::unexpected(ok.error());
   }
   if (auto ok = bind_program_assets(*state, implementation, store, stop); !ok) {
