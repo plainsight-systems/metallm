@@ -64,6 +64,11 @@ slice, order, encoding and layout.
 For example, Qwen3-0.6B repeats the same projection dimensions across 28
 layers. One set of pipeline variants can serve those layers with different
 weight bindings. A wider Qwen3 checkpoint gets its own shape decisions.
+The [general Metal path](metal-execution-runtime.md#default-kernel-coverage)
+covers compatible untuned widths and partial tiles. Standalone projections
+and activations preserve the required intermediate precision when a fused
+variant cannot cover a range.
+
 [Qwen4 and Gemma 4](model-semantics-and-resources.md#architecture-coverage)
 also have routed experts. Each expert sees the rows routed to its weights.
 Grouped execution preserves those assignments and the model's combination
@@ -80,9 +85,9 @@ and vocabulary matrix. A blocked layout replaces the native layout when
 the selected consumers share it and the measured workload benefits.
 
 - **QKV.** Projections that read the same input can share one dispatch.
-  Preserve the order and widths of Q, K and V for head normalization,
-  rotary encoding and cache writes. A shared K/V binding follows the
-  adapter's alias rules.
+  Preserve the order and widths of Q, K and V for
+  [attention preparation](metal-attention.md#preparing-queries-and-cache-rows).
+  A shared K/V projection can feed distinct transforms and cache planes.
 - **Gate and up.** When SwiGLU is the only consumer, accumulate both products
   and compute `SiLU(gate) * up` before storing the down projection's input.
   Preserve required rounding at the gate and up boundary. Separate variants

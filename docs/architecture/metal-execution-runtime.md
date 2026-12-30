@@ -41,7 +41,8 @@ flowchart TD
     limits["GPU, precision and workload limits"] --> match
     library["Registry and bundled metallib"] --> match
     expand --> match["Match standalone and fused kernels<br/>by phase and shape range"]
-    match --> select["Select implementations and weight layouts"]
+    match --> base["Map compatible general kernels to each range"]
+    base --> select["Select measured variants and weight layouts"]
     select --> compile["Specialize pipelines and check compiled limits"]
     compile --> coverage{"All admitted shapes covered?"}
     coverage -->|More candidates| select
@@ -51,6 +52,30 @@ flowchart TD
     sync --> publish["Publish immutable plan,<br/>dispatch programs and pipeline archives"]
 ```
 
+### Default kernel coverage
+
+**A new checkpoint can run without a tuning profile.** The registry supplies
+a general Metal implementation for each supported operation over its declared
+types, layouts and shape range. An implementation can be a sequence of
+standalone kernels. Configuration matches the resolved computation, including
+its state updates and precision boundaries, independently of the model name.
+
+| Configuration input | Planner decision |
+| --- | --- |
+| Compatible operation, unfamiliar geometry or missing measurements | Use the general implementation and its tail handling. |
+| Measured specialization or fusion | Substitute it over the ranges where it wins and preserves every required result. Keep general coverage for the remaining ranges. |
+| Candidate exceeds compiled limits or its memory budget | Reconsider compatible alternatives and their storage costs before publishing the plan. |
+| Source encoding needs conversion | Use an allowed, budgeted preparation transform and match the resulting representation. |
+| Required operation or shape has no legal implementation | Report the layer, operation, shape and unmet requirement during configuration. |
+
+General, specialized and fused paths are production implementations. They
+share the same completion, allocation and external verification contracts.
+Selection covers every admitted combination of phase, batch and history
+length. The plan stores the chosen programs and budgets their live resources.
+Only reachable variants need to be resident. A dispatch uses its prepared
+range directly. A device error follows the [completion contract](#synchronization-and-completion)
+and cannot trigger an unplanned retry over partially written state.
+
 ### Selection and fusion
 
 [Metal linear algebra](metal-linear-algebra.md) maps each projection to
@@ -58,8 +83,8 @@ vector and TensorOps variants, sharing a prepared weight representation.
 The macOS 26.1 deployment target supports [BF16 TensorOps](https://developer.apple.com/videos/play/tech-talks/111432/).
 The backend selects tiles and fusion boundaries for the installed GPU.
 
-One logical attention operation can expand into projections, rotary
-encoding, cache updates and attention dispatches. Conversely, a single
+One logical [attention operation](metal-attention.md) can expand into
+projections, rotary encoding, cache updates and attention dispatches. A single
 dispatch can satisfy several computations. Each dispatch records the
 logical operations it serves. The mapping lets the backend change how
 work runs while preserving the model graph.

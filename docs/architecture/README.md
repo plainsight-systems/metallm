@@ -41,6 +41,9 @@ fusion, pipeline specialization, command submission and GPU synchronization.
 See [metal-linear-algebra](metal-linear-algebra.md) for projection kernels,
 weight layouts, fusion and row-count selection for each model and device.
 
+See [metal-attention](metal-attention.md) for head normalization, rotary
+encoding, paged prefill and decode, and split-KV reduction.
+
 | Boundary | Responsibility |
 | --- | --- |
 | `include/metallm/`, `src/` | Native C++23 library interface, inference, and execution |

@@ -63,8 +63,11 @@ maps each phase to physical dispatches. It selects fused or standalone
 kernels and specializes pipelines before scratch placement. The schedule
 keeps the logical operation IDs even when several operations share a dispatch.
 Each model configuration stores [projection choices](metal-linear-algebra.md#configuration-workflow)
-by operation and valid row range. Layers with the same dimensions and
-arithmetic can reuse specialized pipelines with separate weight bindings.
+by operation and valid row range. [Attention](metal-attention.md#configuration)
+also uses the visible history and active sequence count. The
+[general kernel registry](metal-execution-runtime.md#default-kernel-coverage)
+supplies compatible defaults for untuned ranges. Layers with the same
+dimensions and arithmetic can reuse pipelines with separate weight bindings.
 
 ## ANE prefill policy
 

@@ -28,11 +28,18 @@ The baseline uses **16 logical tokens per page** and separate token-major
 K and V planes. Each plane is ordered by physical page, token within the
 page, KV head and contiguous channel. Configuration specializes the page
 size independently of the attention tile. For logical token `t` with
-page size `B`, look up `floor(t / B)` in the group's table. Its physical
-ID selects a page relative to each plane's payload base. Within that
-page, row `t % B` uses the plane's own byte stride. The plan records
+page size `B`, index the group's table at
+`floor(t / B) - page_table_base_logical_page`. The physical ID selects
+a page relative to each plane's payload base. Within that page, row
+`t % B` uses the plane's own byte stride. The plan records
 buffer boundaries and alignment so a direct run fits one dense view
 per plane.
+
+[Metal attention](metal-attention.md#preparing-queries-and-cache-rows)
+writes new K and V rows at those addresses and reads pinned history in
+place. An attention tile can cross several unrelated physical pages.
+The consumer uses absolute positions for masking and rotary encoding,
+including after a sliding table advances.
 
 | Model | Persistent storage | What a continuation needs |
 | --- | --- | --- |

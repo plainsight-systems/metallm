@@ -203,6 +203,13 @@ A view extends the backing's lifetime through its
 own last consumer. Independent queues can overlap even when the CPU
 submits their work in order.
 
+For [split-KV decode](metal-attention.md#decode), each live partition
+needs an FP32 maximum, normalization sum and weighted value vector per
+query head. Reserve disjoint ranges for concurrent rows and submissions
+through the last reduction read. Configuration accounts for the largest
+permitted combination of live ranges, including query scratch. A single-pass
+program needs no partition buffer.
+
 For example, mutually exclusive 64 MiB prefill and 16 MiB decode workspaces
 can share 64 MiB. If both are live together they need 80 MiB, plus any
 separate handoff storage. The [overlap policy](execution-planning.md#diagnostics-and-measurement)

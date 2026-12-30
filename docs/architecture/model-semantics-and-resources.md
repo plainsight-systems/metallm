@@ -26,6 +26,10 @@ implementation.
 Format support, architecture resolution and execution support are independent
 capabilities. A supported container can carry an unsupported model or encoding;
 a resolved model becomes loadable only with complete execution requirements.
+The [default Metal kernels](metal-execution-runtime.md#default-kernel-coverage)
+can satisfy those requirements for a checkpoint without a tuning profile.
+The adapter supplies the [attention semantics](metal-attention.md#layer-semantics)
+that determine whether a kernel is compatible.
 
 ## Workflow and ownership
 
