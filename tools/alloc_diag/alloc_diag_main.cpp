@@ -44,6 +44,8 @@
 #include <vector>
 
 #include "core/alloc_diag.hpp"
+#include "inference/scheduler_internal.hpp"
+#include "metal/metal_internal.hpp"
 #include "metallm/inference/scheduler.hpp"
 #include "metallm/inference/session.hpp"
 #include "metallm/metal/runtime.hpp"
@@ -52,6 +54,7 @@
 #include "metallm/runtime/planner.hpp"
 #include "metallm/runtime/preparation.hpp"
 #include "metallm/tokenizer/tokenizer.hpp"
+#include "support/attention_fixture.hpp"
 #include "support/fixtures.hpp"
 #include "support/gemma4_fixture.hpp"
 #include "support/metal_cache_test_producer.hpp"
@@ -2996,6 +2999,185 @@ void run_cache_memory_layout_diag_suite(
   }
 }
 
+void run_metal_attention_alloc_diag_suite(HarnessState& hs) {
+  auto dev = metallm::runtime::query_default_device();
+  if (!dev || !dev->supports_metal4) {
+    std::cout << "[INFO] skipping metal_attention alloc diag (no Metal 4 "
+                 "device available)\n";
+    return;
+  }
+
+  testing::SyntheticAttentionModelSpec spec{};
+  spec.layers = 1;
+  spec.hidden = 256;
+  spec.query_heads = 4;
+  spec.kv_heads = 2;
+  spec.head_dim = 128;
+  spec.rope_dim = 128;
+  spec.rope_theta = 1000000.0;
+  auto fx = testing::build_synthetic_attention_fixture(spec);
+
+  metallm::metal::MetalExecutionOptions opts{};
+  opts.execution_scope = metallm::metal::ExecutionScope::kAttentionLayer;
+  opts.attention_layer_index = 0;
+  opts.selection_mode = metallm::metal::KernelSelectionMode::kFused;
+  opts.attention_decode_mode = metallm::metal::AttentionDecodeMode::kSplitKv;
+  opts.kv_cache_encoding = Encoding::kBF16;
+  opts.kv_cache_access = metallm::runtime::CacheStorageAccess::kPrivateGpu;
+  opts.attention_input_rows = 64;
+  opts.split_kv_partitions = 4;
+
+  metallm::runtime::WorkloadSettings settings{};
+  settings.cache_budget_bytes = 64ULL << 20U;
+  settings.worker_limit = 4;
+  settings.max_context_tokens = 256;
+  settings.max_batch_tokens = 64;
+
+  auto exec_impl = metallm::metal::make_metal_execution(opts);
+  metallm::runtime::ExecutionRegistry reg;
+  reg.add(exec_impl);
+  std::stop_source stop;
+  auto outcome = metallm::runtime::configure_model(
+      fx.store, fx.model, *dev, reg, settings, stop.get_token());
+  if (!outcome || !outcome->plan.has_value()) {
+    throw std::runtime_error("attention alloc diag configure failed: " +
+                             (outcome ? "no plan" : outcome.error().detail));
+  }
+  const metallm::runtime::ReservationLedger ledger(
+      dev->recommended_max_working_set);
+  const auto assessed =
+      metallm::runtime::assess(*outcome->plan, fx.model, *dev, reg, ledger);
+  if (assessed.status != metallm::runtime::Assessment::Status::kEligible ||
+      !assessed.plan.has_value()) {
+    throw std::runtime_error("attention alloc diag assess failed");
+  }
+  auto reservation = ledger.reserve(*assessed.plan);
+  if (!reservation) {
+    throw std::runtime_error("attention alloc diag reserve failed: " +
+                             reservation.error().detail);
+  }
+  auto prep = metallm::runtime::prepare(fx.model, *assessed.plan,
+                                        std::move(*reservation), *exec_impl,
+                                        fx.store, stop.get_token());
+  if (!prep) {
+    throw std::runtime_error("attention alloc diag prepare failed: " +
+                             prep.error().detail);
+  }
+  auto runner = metallm::metal::AttentionSegmentRunner::create(*prep);
+  if (!runner) {
+    throw std::runtime_error("attention alloc diag runner failed: " +
+                             runner.error().detail);
+  }
+
+  std::vector<std::byte> x_buf(static_cast<std::size_t>(64) * spec.hidden * 2U,
+                               std::byte{0x3C});
+  if (auto wr = (*runner)->write_input_rows(0, x_buf); !wr) {
+    throw std::runtime_error("write_input_rows failed: " + wr.error().detail);
+  }
+
+  std::array<std::uint32_t, 3> pages_a = {0, 1, 2};
+  std::array<std::uint32_t, 2> pages_b = {0, 3};
+  std::array<metallm::inference::BatchStateCopy, 1> cow_b = {
+      metallm::inference::BatchStateCopy{
+          .kind = metallm::inference::BatchStateCopy::Kind::kPartialKvBlock,
+          .physical_group_id = 0,
+          .src_block_or_slot = 1,
+          .dst_block_or_slot = 3,
+          .valid_rows = 4,
+      }};
+  std::array<metallm::metal::AttentionSegmentRow, 2> rows{};
+
+  auto run_step = [&](metallm::runtime::ExecutionPhase phase,
+                      std::size_t nrows) -> bool {
+    metallm::metal::AttentionSegmentRequest req{};
+    req.phase = phase;
+    req.rows = std::span(rows.data(), nrows);
+    return (*runner)->execute(req).has_value();
+  };
+
+  // Warmup both prefill and real kDecode (split-KV) so one-time Metal command
+  // allocator and pipeline state are settled before steady-state measurement.
+  rows[0] = metallm::metal::AttentionSegmentRow{};
+  rows[0].turn_id = 1;
+  rows[0].slot_index = 0;
+  rows[0].backing_id = 1;
+  rows[0].start_position = 0;
+  rows[0].valid_tokens = 20;
+  rows[0].padded_tokens = 20;
+  rows[0].page_table_version = 1;
+  rows[0].page_table = std::span(pages_a.data(), 2);
+  if (!run_step(metallm::runtime::ExecutionPhase::kPrefill, 1)) {
+    throw std::runtime_error("attention alloc diag prefill warmup failed");
+  }
+  rows[0].start_position = 20;
+  rows[0].valid_tokens = 1;
+  rows[0].padded_tokens = 1;
+  if (!run_step(metallm::runtime::ExecutionPhase::kDecode, 1)) {
+    throw std::runtime_error("attention alloc diag decode warmup failed");
+  }
+
+  const auto alloc_before =
+      metallm::metal::detail::query_attention_runner_allocator_sizes(**runner);
+  bool attn_ok = true;
+  auto attn_snap = measure_scenario([&] {
+    // 1. Mid-page CoW fork + prefill on row B (slot 1) via kPrefill.
+    rows[0] = metallm::metal::AttentionSegmentRow{};
+    rows[0].turn_id = 2;
+    rows[0].slot_index = 1;
+    rows[0].backing_id = 2;
+    rows[0].start_position = 20;
+    rows[0].valid_tokens = 8;
+    rows[0].padded_tokens = 8;
+    rows[0].page_table_version = 1;
+    rows[0].page_table = std::span(pages_b.data(), 2);
+    rows[0].pending_copies = cow_b;
+    if (!run_step(metallm::runtime::ExecutionPhase::kPrefill, 1)) {
+      attn_ok = false;
+      return;
+    }
+
+    // 2. Concurrent multi-row split-KV decode via real ExecutionPhase::kDecode
+    //    with incremental page-table reuse across 16 steps (including appending
+    //    page 2 on row A).
+    for (std::uint32_t step = 0; step < 16U; ++step) {
+      const bool append_page = (step >= 12U);
+      rows[0] = metallm::metal::AttentionSegmentRow{};
+      rows[0].turn_id = 1;
+      rows[0].slot_index = 0;
+      rows[0].backing_id = 1;
+      rows[0].start_position = 20ULL + step;
+      rows[0].valid_tokens = 1;
+      rows[0].padded_tokens = 1;
+      rows[0].page_table_version = append_page ? 2ULL : 1ULL;
+      rows[0].page_table = std::span(pages_a.data(), append_page ? 3U : 2U);
+
+      rows[1] = metallm::metal::AttentionSegmentRow{};
+      rows[1].turn_id = 2;
+      rows[1].slot_index = 1;
+      rows[1].backing_id = 2;
+      rows[1].start_position = 28ULL + (step % 4U);
+      rows[1].valid_tokens = 1;
+      rows[1].padded_tokens = 1;
+      rows[1].page_table_version = 1;
+      rows[1].page_table = std::span(pages_b.data(), 2);
+
+      if (!run_step(metallm::runtime::ExecutionPhase::kDecode, 2)) {
+        attn_ok = false;
+        return;
+      }
+    }
+  });
+  const auto alloc_after =
+      metallm::metal::detail::query_attention_runner_allocator_sizes(**runner);
+  const bool no_cmd_growth = (alloc_before == alloc_after);
+  hs.report_gpu("metal4_attention_prefill_cow_splitkv_steady_state", attn_snap,
+                g_cpp_new_calls.load(std::memory_order_relaxed),
+                g_cpp_new_bytes.load(std::memory_order_relaxed),
+                attn_ok && no_cmd_growth,
+                "ok=" + std::to_string(attn_ok) +
+                    " cmd_alloc_stable=" + std::to_string(no_cmd_growth));
+}
+
 int main(int argc, char** argv) try {
   fs::path fixtures_root = fs::current_path() / "research-raw";
   bool require_real_fixtures = false;
@@ -3068,6 +3250,7 @@ int main(int argc, char** argv) try {
                                read_buf);
     run_scheduler_suite(hs, "synthetic_qwen3", synth_q3, synth_reply, read_buf);
     run_cache_memory_layout_diag_suite(hs, read_buf, synth_q4.tokenizer);
+    run_metal_attention_alloc_diag_suite(hs);
   }
 
   // Part 2: Real pinned model fixtures when available.

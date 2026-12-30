@@ -3130,6 +3130,7 @@ Result<ConfigurationOutcome> configure_model(
         .max_sequences = plan.effective_max_sequences(),
         .max_batch_tokens = plan.settings().max_batch_tokens,
         .max_context_tokens = plan.settings().max_context_tokens,
+        .metal_scratch_budget_bytes = plan.scratch_layout().total_metal_bytes,
     };
 
     // Snapshot pre-call on-disk state of previously referenced program assets
@@ -3313,6 +3314,7 @@ Result<ExecutionPlan> load_active_configuration(
         .max_sequences = plan.effective_max_sequences(),
         .max_batch_tokens = plan.settings().max_batch_tokens,
         .max_context_tokens = plan.settings().max_context_tokens,
+        .metal_scratch_budget_bytes = plan.scratch_layout().total_metal_bytes,
     };
     for (const ExecutionTarget target : required_program_targets(plan)) {
       auto ok = matching_impl->verify_program_assets(
@@ -3394,6 +3396,7 @@ Result<ExecutionPlan> load_active_configuration(
         .max_sequences = plan.effective_max_sequences(),
         .max_batch_tokens = plan.settings().max_batch_tokens,
         .max_context_tokens = plan.settings().max_context_tokens,
+        .metal_scratch_budget_bytes = plan.scratch_layout().total_metal_bytes,
     };
     for (const ExecutionTarget target : required_program_targets(plan)) {
       auto rebuilt_progs = matching_impl->prepare_program_assets(

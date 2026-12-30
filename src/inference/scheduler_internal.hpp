@@ -93,6 +93,43 @@ struct BatchCompletionFactory {
   }
 };
 
+// Shared zero-allocation schedule-bound physical scratch lease pool used by
+// both `HostScheduler` and `AttentionSegmentRunner`. Enforces physical byte
+// range disjointness across all live leases and binds strictly to buffers
+// referenced by the active `PhaseSchedule`.
+struct PhaseLeaseTagFilter {
+  std::uint64_t owner_tag = 0;
+  std::uint64_t allowed_a = 0;
+  std::uint64_t allowed_b = 0;
+};
+
+struct TrackedScratchPlacement {
+  BatchScratchLease lease;
+  std::uint64_t owner_tag = 0;
+};
+
+bool scratch_leases_overlap(const BatchScratchLease& a,
+                            const BatchScratchLease& b) noexcept;
+
+bool schedule_references_scratch_buffer(const runtime::PhaseSchedule* schedule,
+                                        std::uint32_t buffer_id) noexcept;
+
+bool placement_range_is_free(
+    std::span<const TrackedScratchPlacement> placements,
+    std::uint32_t placement_idx, PhaseLeaseTagFilter filter) noexcept;
+
+void release_scratch_lease_tag(std::span<TrackedScratchPlacement> placements,
+                               std::uint64_t owner_tag) noexcept;
+
+bool acquire_phase_scratch_leases(std::span<TrackedScratchPlacement> placements,
+                                  runtime::ExecutionPhase phase,
+                                  runtime::ExecutionTarget target,
+                                  const runtime::PhaseSchedule* schedule,
+                                  PhaseLeaseTagFilter filter,
+                                  std::vector<std::uint32_t>& out_indices,
+                                  std::vector<BatchScratchLease>& out_leases,
+                                  bool optional_if_none = false);
+
 // Per-engine host scheduler & admission coordinator.
 // - In TurnExecutor mode (`batch_executor == nullptr`), manages the waiting
 //   queue, single-operation admission selection/pinning, idle cache
@@ -217,16 +254,8 @@ class HostScheduler {
     kTerminal,
   };
 
-  struct TrackedPlacement {
-    BatchScratchLease lease;
-    std::uint64_t owner_tag = 0;  // 0 = free; >0 = submission or turn handoff.
-  };
-
-  struct LeaseTagFilter {
-    std::uint64_t owner_tag = 0;
-    std::uint64_t allowed_a = 0;
-    std::uint64_t allowed_b = 0;
-  };
+  using TrackedPlacement = TrackedScratchPlacement;
+  using LeaseTagFilter = PhaseLeaseTagFilter;
 
   struct RowErrorBuffer {
     std::size_t len = 0;

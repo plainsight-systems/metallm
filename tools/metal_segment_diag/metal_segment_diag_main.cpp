@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -150,6 +151,7 @@ struct Options {
   fs::path export_dir;
   fs::path wrong_archive_path;
   fs::path x_file;
+  fs::path long_decode_tokens_file;
   std::string artifact_id;
   std::string workload_name = "embed-norm0";
   metal::DiagnosticSegment segment =
@@ -222,12 +224,21 @@ bool parse_workload(std::string_view name, metal::DiagnosticSegment& out) {
     out = metal::DiagnosticSegment::kQwen3TiedVocabulary;
     return true;
   }
+  if (name == "layer-attn") {
+    out = metal::DiagnosticSegment::kLayerAttention;
+    return true;
+  }
+  if (name == "embed-layer-attn") {
+    out = metal::DiagnosticSegment::kEmbeddingToLayerAttention;
+    return true;
+  }
   return false;
 }
 
 bool segment_uses_external_input(metal::DiagnosticSegment seg) noexcept {
   return seg != metal::DiagnosticSegment::kQwen3EmbeddingAndLayer0InputNorm &&
-         seg != metal::DiagnosticSegment::kQwen3EmbeddingToLayer0Qkv;
+         seg != metal::DiagnosticSegment::kQwen3EmbeddingToLayer0Qkv &&
+         seg != metal::DiagnosticSegment::kEmbeddingToLayerAttention;
 }
 
 std::vector<std::uint32_t> parse_csv_ids(std::string_view csv) {
@@ -293,6 +304,10 @@ bool parse_args(int argc, char** argv, Options& opt) {
       auto v = next_val(arg);
       if (!v) return false;
       opt.x_file = fs::path(*v);
+    } else if (arg == "--long-decode-tokens-file") {
+      auto v = next_val(arg);
+      if (!v) return false;
+      opt.long_decode_tokens_file = fs::path(*v);
     } else if (arg == "--ext-rows") {
       auto v = next_val(arg);
       if (!v) return false;
@@ -2798,6 +2813,12 @@ int run_alloc_probe(const AllocProbeContext& ctx) {
   return all_ok ? 0 : 1;
 }
 
+int run_attention_oracle_suite(
+    const Options& opt, const models::ModelStore& store,
+    const models::ResolvedModel& resolved,
+    const runtime::DeviceCapabilities& dev,
+    const std::shared_ptr<const tokenizer::PreparedTokenizer>& prepared_tok);
+
 int run_main(int argc, char** argv) {
   Options opt;
   if (!parse_args(argc, argv, opt)) {
@@ -2909,6 +2930,12 @@ int run_main(int argc, char** argv) {
     } else if (effective_ext_rows == 0U) {
       effective_ext_rows = opt.max_batch;
     }
+  }
+
+  if (opt.segment == metal::DiagnosticSegment::kEmbeddingToLayerAttention ||
+      opt.segment == metal::DiagnosticSegment::kLayerAttention) {
+    return run_attention_oracle_suite(opt, *store, *resolved, *dev,
+                                      *prepared_tok);
   }
 
   metal::MetalExecutionOptions exec_opts;
@@ -3151,6 +3178,9 @@ int run_main(int argc, char** argv) {
     case metal::DiagnosticSegment::kQwen3TiedVocabulary:
       max_pri_bytes = static_cast<std::uint64_t>(plan_max_batch) *
                       resolved->vocabulary_size * 4ULL;
+      break;
+    case metal::DiagnosticSegment::kLayerAttention:
+    case metal::DiagnosticSegment::kEmbeddingToLayerAttention:
       break;
   }
 
@@ -3873,6 +3903,820 @@ int run_main(int argc, char** argv) {
     });
   }
 
+  return 0;
+}
+
+int run_attention_oracle_suite(
+    const Options& opt, const models::ModelStore& store,
+    const models::ResolvedModel& resolved,
+    const runtime::DeviceCapabilities& dev,
+    const std::shared_ptr<const tokenizer::PreparedTokenizer>& prepared_tok) {
+  if (opt.export_dir.empty()) {
+    std::cerr << "embed-layer-attn requires --export-dir\n";
+    return 1;
+  }
+  fs::create_directories(opt.export_dir);
+
+  auto write_bin = [](const fs::path& p,
+                      std::span<const std::byte> data) -> bool {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(data.data()),
+              static_cast<std::streamsize>(data.size()));
+    return static_cast<bool>(out);
+  };
+
+  struct AttnCapture {
+    std::mutex mu;
+    std::vector<std::byte> prepared_q;
+    std::vector<std::byte> attn_out;
+    std::vector<std::byte> o_proj_out;
+    std::uint32_t token_count = 0;
+    std::uint32_t q_cols = 0;
+    std::uint32_t hidden_cols = 0;
+    bool capture_failed = false;
+
+    static void on_capture(void* ctx,
+                           const metal::SegmentCaptureView& view) noexcept {
+      auto* self = static_cast<AttnCapture*>(ctx);
+      try {
+        const std::scoped_lock lock(self->mu);
+        self->token_count = view.token_count;
+        self->q_cols = view.prepared_q_cols;
+        self->hidden_cols = view.primary_cols;
+        self->prepared_q.assign(view.prepared_q_bf16.begin(),
+                                view.prepared_q_bf16.end());
+        self->attn_out.assign(view.secondary_output.begin(),
+                              view.secondary_output.end());
+        self->o_proj_out.assign(view.primary_output.begin(),
+                                view.primary_output.end());
+      } catch (...) {
+        self->capture_failed = true;
+      }
+    }
+  };
+
+  struct PreparedCase {
+    std::string plan_id;
+    bool reused_plan = false;
+    std::uint32_t prepared_assets = 0;
+    std::shared_ptr<const runtime::PreparedModel> prepared;
+    std::shared_ptr<metal::AttentionSegmentRunner> runner;
+    std::shared_ptr<metal::MetalCacheRuntime> cache_rt;
+    std::unique_ptr<AttnCapture> cap;
+  };
+
+  struct PrepBudget {
+    std::uint32_t max_context_tokens = 256U;
+    std::uint64_t cache_budget_bytes = 256ULL << 20U;
+  };
+
+  auto prepare_case = [&](metal::KernelSelectionMode sel,
+                          metal::AttentionDecodeMode dec, Encoding kv_enc,
+                          runtime::CacheStorageAccess kv_acc,
+                          std::uint32_t split_parts, bool reopen_only,
+                          PrepBudget budget = {}) -> Result<PreparedCase> {
+    metal::MetalExecutionOptions exec_opts{};
+    exec_opts.execution_scope =
+        metal::ExecutionScope::kEmbeddingToAttentionLayer;
+    exec_opts.attention_layer_index = 0;
+    exec_opts.selection_mode = sel;
+    exec_opts.attention_decode_mode = dec;
+    exec_opts.kv_cache_encoding = kv_enc;
+    exec_opts.kv_cache_access = kv_acc;
+    exec_opts.split_kv_partitions = split_parts;
+    exec_opts.diagnostic_segment =
+        metal::DiagnosticSegment::kEmbeddingToLayerAttention;
+
+    auto metal_impl = metal::make_metal_execution(exec_opts);
+    runtime::ExecutionRegistry reg;
+    reg.add(metal_impl);
+
+    runtime::WorkloadSettings settings{};
+    settings.worker_limit = 4;
+    settings.reserved_sessions = 4;
+    settings.max_batch_tokens = 128;
+    settings.max_context_tokens = budget.max_context_tokens;
+    settings.cache_budget_bytes = budget.cache_budget_bytes;
+    settings.ane_prefill = runtime::AnePrefillPolicy::kDisabled;
+    settings.diagnostic_mode = true;
+
+    const std::stop_source stop;
+    std::optional<runtime::ExecutionPlan> plan;
+    bool reused_plan = false;
+    std::uint32_t prepared_assets = 0;
+    if (reopen_only) {
+      auto loaded = runtime::load_active_configuration(
+          store, resolved, dev, reg, false, stop.get_token(),
+          prepared_tok->resources());
+      if (!loaded) return std::unexpected(loaded.error());
+      reused_plan = true;
+      plan = std::move(*loaded);
+    } else {
+      auto cfg =
+          runtime::configure_model(store, resolved, dev, reg, settings,
+                                   stop.get_token(), prepared_tok->resources());
+      if (!cfg || !cfg->plan.has_value()) {
+        return internal::fail(Stage::kPlanning, ErrorCode::kInconsistent,
+                              cfg ? cfg->readiness.detail
+                                  : std::string(cfg.error().detail.view()));
+      }
+      reused_plan = cfg->reused_plan;
+      prepared_assets = cfg->program_assets_prepared;
+      plan = std::move(*cfg->plan);
+    }
+
+    runtime::ReservationLedger ledger(dev.unified_memory_bytes,
+                                      dev.recommended_max_working_set);
+    const runtime::Assessment a =
+        runtime::assess(*plan, resolved, dev, reg, ledger);
+    if (a.status != runtime::Assessment::Status::kEligible ||
+        !a.plan.has_value()) {
+      return internal::fail(Stage::kPlanning, ErrorCode::kInconsistent,
+                            "assess failed for attention oracle case");
+    }
+    auto res = ledger.reserve(*a.plan);
+    if (!res) return std::unexpected(res.error());
+    auto prep = runtime::prepare(resolved, *a.plan, std::move(*res),
+                                 *metal_impl, store, stop.get_token());
+    if (!prep) return std::unexpected(prep.error());
+
+    auto cap = std::make_unique<AttnCapture>();
+    metal::MetalExecutorOptions eopts{};
+    eopts.capture_sink = metal::SegmentCaptureSink{
+        .ctx = cap.get(),
+        .on_capture = &AttnCapture::on_capture,
+    };
+    auto runner = metal::AttentionSegmentRunner::create(*prep, eopts);
+    if (!runner) return std::unexpected(runner.error());
+    auto crt = metal::MetalCacheRuntime::create(*prep);
+    if (!crt) return std::unexpected(crt.error());
+
+    return PreparedCase{
+        .plan_id = std::string(plan->plan_id()),
+        .reused_plan = reused_plan,
+        .prepared_assets = prepared_assets,
+        .prepared = std::move(*prep),
+        .runner = std::move(*runner),
+        .cache_rt = std::move(*crt),
+        .cap = std::move(cap),
+    };
+  };
+
+  struct RowSpec {
+    std::uint64_t turn_id = 1;
+    std::uint32_t slot_index = 0;
+    runtime::ExecutionPhase phase = runtime::ExecutionPhase::kPrefill;
+    std::uint64_t backing_id = 1;
+    std::uint64_t start_pos = 0;
+    std::uint64_t pt_ver = 1;
+    std::vector<std::uint32_t> tokens;
+    std::vector<std::uint32_t> pages;
+    std::vector<inference::BatchStateCopy> cow;
+  };
+
+  auto run_sub = [&](const PreparedCase& pc,
+                     std::span<const RowSpec> specs) -> bool {
+    if (specs.empty()) return false;
+    const runtime::ExecutionPhase phase = specs.front().phase;
+    std::vector<metal::AttentionSegmentRow> rows(specs.size());
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+      const RowSpec& s = specs[i];
+      if (s.phase != phase) {
+        std::cerr << "attention oracle mixed row phases in submission\n";
+        return false;
+      }
+      rows[i].turn_id = s.turn_id;
+      rows[i].slot_index = s.slot_index;
+      rows[i].backing_id = s.backing_id;
+      rows[i].start_position = s.start_pos;
+      rows[i].valid_tokens = static_cast<std::uint32_t>(s.tokens.size());
+      rows[i].padded_tokens = rows[i].valid_tokens;
+      rows[i].page_table_version = s.pt_ver;
+      rows[i].input_tokens = s.tokens;
+      rows[i].page_table = s.pages;
+      rows[i].pending_copies = s.cow;
+    }
+    metal::AttentionSegmentRequest req{};
+    req.phase = phase;
+    req.rows = rows;
+    auto sr = pc.runner->execute(req);
+    if (!sr) {
+      std::cerr << "attention oracle execute failed: " << sr.error().detail
+                << "\n";
+      return false;
+    }
+    return !pc.cap->capture_failed;
+  };
+
+  // Gathers layer 0 K and V planes (first two planes of physical group 0) for
+  // [0, count) into separate contiguous K and V host byte buffers.
+  auto gather_l0_kv = [&](const PreparedCase& pc, std::uint32_t count,
+                          std::span<const std::uint32_t> pages,
+                          std::vector<std::byte>& out_k,
+                          std::vector<std::byte>& out_v) -> bool {
+    const auto& planes = pc.prepared->cache_planes();
+    std::uint64_t row_bytes_all = 0;
+    for (const auto& pl : planes) {
+      if (pl.physical_group_id == 0U) {
+        row_bytes_all += pl.row_stride_bytes;
+      }
+    }
+    const std::uint64_t slot_cap = pc.cache_rt->staging_slot_capacity_bytes(0);
+    const std::uint32_t chunk_cap = static_cast<std::uint32_t>(
+        std::max<std::uint64_t>(1ULL, slot_cap / row_bytes_all));
+    const std::uint64_t k_rb = planes[0].row_stride_bytes;
+    const std::uint64_t v_rb = planes[1].row_stride_bytes;
+    out_k.resize(static_cast<std::size_t>(count) * k_rb);
+    out_v.resize(static_cast<std::size_t>(count) * v_rb);
+
+    for (std::uint32_t start = 0; start < count;) {
+      const std::uint32_t take = std::min(chunk_cap, count - start);
+      const std::uint64_t bytes = row_bytes_all * take;
+      auto lease = pc.cache_rt->acquire_staging_lease(bytes);
+      if (!lease) return false;
+      metal::CacheTransferDescriptor td{};
+      td.op = metal::CacheTransferDescriptor::Op::kPagedGather;
+      td.physical_group_id = 0U;
+      td.start_token = start;
+      td.valid_tokens = take;
+      td.page_table_base_logical_page = 0;
+      td.page_table = pages;
+      td.staging_slot = lease->slot_index();
+      td.staging_byte_length = bytes;
+      if (!pc.cache_rt->execute_transfers(std::span(&td, 1)).has_value()) {
+        return false;
+      }
+      // Planes are stored plane-major in gather staging: plane 0 [take rows],
+      // plane 1 [take rows], ...
+      const std::byte* base = lease->bytes().data();
+      std::memcpy(out_k.data() + static_cast<std::size_t>(start) * k_rb, base,
+                  static_cast<std::size_t>(take) * k_rb);
+      std::memcpy(out_v.data() + static_cast<std::size_t>(start) * v_rb,
+                  base + static_cast<std::size_t>(take) * k_rb,
+                  static_cast<std::size_t>(take) * v_rb);
+      start += take;
+    }
+    return true;
+  };
+
+  auto format_u32_list = [](std::span<const std::uint32_t> xs) {
+    std::string s = "[";
+    for (std::size_t i = 0; i < xs.size(); ++i) {
+      if (i > 0) s += ",";
+      s += std::to_string(xs[i]);
+    }
+    s += "]";
+    return s;
+  };
+
+  // Real Qwen3-0.6B token sequences covering partial page tails and multi-page
+  // context (all valid token IDs < 151936).
+  const std::vector<std::uint32_t> seq_37 = {
+      151644, 872,  198,  3838, 374,  279,  220,   17,   15,  15,
+      339,    315,  9338, 323,  1246, 1558, 432,   1671, 304, 5484,
+      11,     198,  785,  6864, 374,  459,  220,   19,   15,  11,
+      481,    5707, 389,  279,  1495, 30,   151645};
+  const std::vector<std::uint32_t> dec_4 = {198, 151644, 77091, 198};
+  std::vector<std::uint32_t> seq_40(seq_37.begin(), seq_37.begin() + 36);
+  seq_40.insert(seq_40.end(), dec_4.begin(), dec_4.end());
+
+  auto export_simple_prefill =
+      [&](const std::string& name, metal::KernelSelectionMode sel,
+          Encoding kv_enc, runtime::CacheStorageAccess kv_acc, bool reopen_only,
+          std::string* out_plan_id = nullptr) -> bool {
+    auto pc = prepare_case(sel, metal::AttentionDecodeMode::kSinglePass, kv_enc,
+                           kv_acc, 0, reopen_only);
+    if (!pc) {
+      std::cerr << name << " prepare failed: " << pc.error().detail << "\n";
+      return false;
+    }
+    if (out_plan_id != nullptr) *out_plan_id = pc->plan_id;
+    RowSpec r{};
+    r.phase = runtime::ExecutionPhase::kPrefill;
+    r.tokens = seq_37;
+    r.pages = {0, 1, 2};
+    if (!run_sub(*pc, std::span(&r, 1))) return false;
+    std::vector<std::byte> k_buf;
+    std::vector<std::byte> v_buf;
+    if (!gather_l0_kv(*pc, 37, r.pages, k_buf, v_buf)) return false;
+
+    const fs::path dir = opt.export_dir / name;
+    fs::create_directories(dir);
+    if (!write_bin(dir / "prepared_q.bin", pc->cap->prepared_q) ||
+        !write_bin(dir / "attn_out.bin", pc->cap->attn_out) ||
+        !write_bin(dir / "o_proj_out.bin", pc->cap->o_proj_out) ||
+        !write_bin(dir / "k_cache.bin", k_buf) ||
+        !write_bin(dir / "v_cache.bin", v_buf)) {
+      return false;
+    }
+    std::ofstream mf(dir / "meta.json");
+    mf << "{\"case\":\"" << name << "\",\"kind\":\"prefill\",\"kv_encoding\":\""
+       << (kv_enc == Encoding::kF16 ? "f16" : "bf16") << "\",\"plan_id\":\""
+       << pc->plan_id
+       << "\",\"reused_plan\":" << (pc->reused_plan ? "true" : "false")
+       << ",\"prepared_assets\":" << pc->prepared_assets
+       << ",\"tokens\":" << format_u32_list(seq_37) << "}\n";
+    return true;
+  };
+
+  std::string fused_plan_id;
+  std::uint32_t exported_cases = 0;
+  if (!export_simple_prefill("fresh_prefill_standalone_bf16",
+                             metal::KernelSelectionMode::kStandalone,
+                             Encoding::kBF16,
+                             runtime::CacheStorageAccess::kPrivateGpu, false)) {
+    return 1;
+  }
+  ++exported_cases;
+  if (!export_simple_prefill(
+          "fresh_prefill_standalone_f16",
+          metal::KernelSelectionMode::kStandalone, Encoding::kF16,
+          runtime::CacheStorageAccess::kSharedCpuGpu, false)) {
+    return 1;
+  }
+  ++exported_cases;
+  if (!export_simple_prefill(
+          "fresh_prefill_fused_f16", metal::KernelSelectionMode::kFused,
+          Encoding::kF16, runtime::CacheStorageAccess::kSharedCpuGpu, false)) {
+    return 1;
+  }
+  ++exported_cases;
+  if (!export_simple_prefill(
+          "fresh_prefill_fused_bf16", metal::KernelSelectionMode::kFused,
+          Encoding::kBF16, runtime::CacheStorageAccess::kPrivateGpu, false,
+          &fused_plan_id)) {
+    return 1;
+  }
+  ++exported_cases;
+  // Reopen the immediately preceding active configuration strictly
+  // (`reopen_only=true`).
+  std::string reopened_plan_id;
+  if (!export_simple_prefill(
+          "reopen_persisted_plan", metal::KernelSelectionMode::kFused,
+          Encoding::kBF16, runtime::CacheStorageAccess::kPrivateGpu, true,
+          &reopened_plan_id)) {
+    return 1;
+  }
+  ++exported_cases;
+  if (reopened_plan_id != fused_plan_id) {
+    std::cerr << "reopen_persisted_plan plan_id mismatch\n";
+    return 1;
+  }
+
+  // Diagnostic invariant check: direct MetalBatchExecutor MUST refuse prefill
+  // scratch leases submitted under ExecutionPhase::kDecode.
+  {
+    auto pc =
+        prepare_case(metal::KernelSelectionMode::kFused,
+                     metal::AttentionDecodeMode::kSinglePass, Encoding::kBF16,
+                     runtime::CacheStorageAccess::kPrivateGpu, 0, false);
+    if (!pc) return 1;
+    auto direct_exec = metal::create_metal_batch_executor(pc->prepared);
+    if (!direct_exec) return 1;
+    std::vector<inference::BatchScratchLease> prefill_leases;
+    for (const auto& p : pc->prepared->plan().scratch_layout().placements) {
+      if (p.target == runtime::ExecutionTarget::kMetal &&
+          p.phase == runtime::ExecutionPhase::kPrefill && p.slot_index == 0U) {
+        prefill_leases.push_back(inference::BatchScratchLease{
+            .buffer_id = p.buffer_id,
+            .arena_id = p.arena_id,
+            .offset = p.offset,
+            .size_bytes = p.size_bytes,
+            .phase = p.phase,
+            .target = p.target,
+            .role = p.role,
+            .slot_index = p.slot_index,
+        });
+      }
+    }
+    const std::array<std::uint32_t, 1> tok = {198};
+    const std::array<std::uint32_t, 1> pgs_arr = {0};
+    inference::BatchPhysicalGroupBinding pg{};
+    pg.physical_group_id = 0;
+    pg.logical_page_tokens = 16;
+    pg.page_table_version = 1;
+    pg.page_table = pgs_arr;
+    inference::BatchRow row{};
+    row.turn_id = 1;
+    row.slot_index = 0;
+    row.phase = inference::BatchRowPhase::kDecodeStep;
+    row.input_tokens = tok;
+    row.start_position = 0;
+    row.valid_tokens = 1;
+    row.padded_tokens = 1;
+    row.private_state.backing_id = 1;
+    row.private_state.kv_block_tokens = 16;
+    row.private_state.physical_groups = std::span(&pg, 1);
+    inference::BatchRowOutcome out{};
+    inference::BatchSubmission bad_sub{};
+    bad_sub.submission_id = 9999;
+    bad_sub.phase = runtime::ExecutionPhase::kDecode;
+    bad_sub.target = runtime::ExecutionTarget::kMetal;
+    bad_sub.prepared_model = pc->prepared.get();
+    bad_sub.rows = std::span(&row, 1);
+    bad_sub.scratch_leases = prefill_leases;
+    bad_sub.total_valid_tokens = 1;
+    bad_sub.total_padded_tokens = 1;
+    auto dummy_pub = [](void*, inference::BatchSubmissionKey,
+                        const inference::BatchCompletionStatus&) noexcept {};
+    auto comp = inference::scheduler_internal::BatchCompletionFactory::make(
+        nullptr, dummy_pub, inference::BatchSubmissionKey{0, 9999},
+        std::span(&out, 1));
+    auto res = (*direct_exec)->submit_batch(bad_sub, std::move(comp));
+    // NOLINTNEXTLINE(bugprone-use-after-move)
+    if (static_cast<bool>(comp)) {
+      inference::scheduler_internal::BatchCompletionFactory::disarm(comp);
+    }
+    if (res.has_value() || res.error().code != ErrorCode::kInvalidArgument) {
+      std::cerr << "expected kInvalidArgument when submitting kPrefill leases "
+                   "for kDecode phase\n";
+      return 1;
+    }
+  }
+
+  // Resumed chunked prefill (11 + 17 + 8 = 36) + 4 real kDecode steps for
+  // single-pass, split-KV p=4, and split-KV p=8.
+  auto export_resumed_decode = [&](const std::string& name,
+                                   metal::AttentionDecodeMode dec,
+                                   std::uint32_t split_parts) -> bool {
+    auto pc = prepare_case(
+        metal::KernelSelectionMode::kFused, dec, Encoding::kBF16,
+        runtime::CacheStorageAccess::kPrivateGpu, split_parts, false);
+    if (!pc) {
+      std::cerr << name << " prepare failed: " << pc.error().detail << "\n";
+      return false;
+    }
+    std::vector<std::byte> all_q;
+    std::vector<std::byte> all_attn;
+    std::vector<std::byte> all_o;
+    struct PartSpec {
+      runtime::ExecutionPhase phase = runtime::ExecutionPhase::kPrefill;
+      std::uint32_t start = 0;
+      std::uint32_t len = 0;
+      std::uint64_t pt_ver = 1;
+      std::vector<std::uint32_t> pages;
+    };
+    auto run_part = [&](PartSpec part) -> bool {
+      RowSpec r{};
+      r.phase = part.phase;
+      r.start_pos = part.start;
+      r.pt_ver = part.pt_ver;
+      r.tokens.assign(seq_40.begin() + part.start,
+                      seq_40.begin() + part.start + part.len);
+      r.pages = std::move(part.pages);
+      if (!run_sub(*pc, std::span(&r, 1))) return false;
+      all_q.insert(all_q.end(), pc->cap->prepared_q.begin(),
+                   pc->cap->prepared_q.end());
+      all_attn.insert(all_attn.end(), pc->cap->attn_out.begin(),
+                      pc->cap->attn_out.end());
+      all_o.insert(all_o.end(), pc->cap->o_proj_out.begin(),
+                   pc->cap->o_proj_out.end());
+      return true;
+    };
+    if (!run_part({runtime::ExecutionPhase::kPrefill, 0, 11, 1, {0}}) ||
+        !run_part({runtime::ExecutionPhase::kPrefill, 11, 17, 2, {0, 1}}) ||
+        !run_part({runtime::ExecutionPhase::kPrefill, 28, 8, 3, {0, 1, 2}}) ||
+        !run_part({runtime::ExecutionPhase::kDecode, 36, 1, 3, {0, 1, 2}}) ||
+        !run_part({runtime::ExecutionPhase::kDecode, 37, 1, 3, {0, 1, 2}}) ||
+        !run_part({runtime::ExecutionPhase::kDecode, 38, 1, 3, {0, 1, 2}}) ||
+        !run_part({runtime::ExecutionPhase::kDecode, 39, 1, 3, {0, 1, 2}})) {
+      return false;
+    }
+    const std::vector<std::uint32_t> pages = {0, 1, 2};
+    std::vector<std::byte> k_buf;
+    std::vector<std::byte> v_buf;
+    if (!gather_l0_kv(*pc, 40, pages, k_buf, v_buf)) return false;
+
+    const fs::path dir = opt.export_dir / name;
+    fs::create_directories(dir);
+    if (!write_bin(dir / "prepared_q.bin", all_q) ||
+        !write_bin(dir / "attn_out.bin", all_attn) ||
+        !write_bin(dir / "o_proj_out.bin", all_o) ||
+        !write_bin(dir / "k_cache.bin", k_buf) ||
+        !write_bin(dir / "v_cache.bin", v_buf)) {
+      return false;
+    }
+    std::ofstream mf(dir / "meta.json");
+    mf << "{\"case\":\"" << name
+       << "\",\"kind\":\"resumed_decode\",\"kv_encoding\":\"bf16\","
+       << "\"tokens\":" << format_u32_list(seq_40) << "}\n";
+    return true;
+  };
+
+  if (!export_resumed_decode("resumed_chunked_and_decode_single_pass",
+                             metal::AttentionDecodeMode::kSinglePass, 0) ||
+      !export_resumed_decode("decode_split_kv_p4",
+                             metal::AttentionDecodeMode::kSplitKv, 4) ||
+      !export_resumed_decode("decode_split_kv_p8",
+                             metal::AttentionDecodeMode::kSplitKv, 8)) {
+    return 1;
+  }
+  exported_cases += 3U;
+
+  // Concurrent mixed-length decode (lengths 3, 21, 53 -> includes inactive
+  // partitions under split_parts=8) with reordered batch [row2, row0, row1].
+  {
+    auto pc =
+        prepare_case(metal::KernelSelectionMode::kFused,
+                     metal::AttentionDecodeMode::kSplitKv, Encoding::kBF16,
+                     runtime::CacheStorageAccess::kPrivateGpu, 8, false);
+    if (!pc) return 1;
+    std::vector<std::uint32_t> s0 = {151644, 872, 198, 3838};
+    std::vector<std::uint32_t> s1(22);
+    std::vector<std::uint32_t> s2(54);
+    for (std::uint32_t i = 0; i < 22; ++i) s1[i] = 1000U + i * 37U;
+    for (std::uint32_t i = 0; i < 54; ++i) s2[i] = 5000U + i * 53U;
+
+    struct PrefillSeqSpec {
+      std::uint32_t slot = 0;
+      std::span<const std::uint32_t> full;
+      std::vector<std::uint32_t> pages;
+    };
+    auto prefill_seq = [&](PrefillSeqSpec spec) -> bool {
+      RowSpec r{};
+      r.phase = runtime::ExecutionPhase::kPrefill;
+      r.turn_id = 10 + spec.slot;
+      r.slot_index = spec.slot;
+      r.backing_id = 100 + spec.slot;
+      r.tokens.assign(spec.full.begin(), spec.full.end() - 1);
+      r.pages = std::move(spec.pages);
+      return run_sub(*pc, std::span(&r, 1));
+    };
+    if (!prefill_seq({0, s0, {0}}) || !prefill_seq({1, s1, {1, 2}}) ||
+        !prefill_seq({2, s2, {3, 4, 5, 6}})) {
+      return 1;
+    }
+
+    // Reordered concurrent decode via real ExecutionPhase::kDecode:
+    // [seq2 (len 53->54), seq0 (len 3->4), seq1 (len 21->22)].
+    std::array<RowSpec, 3> batch{};
+    batch[0].turn_id = 12;
+    batch[0].slot_index = 2;
+    batch[0].phase = runtime::ExecutionPhase::kDecode;
+    batch[0].backing_id = 102;
+    batch[0].start_pos = 53;
+    batch[0].pt_ver = 1;
+    batch[0].tokens = {s2[53]};
+    batch[0].pages = {3, 4, 5, 6};
+
+    batch[1].turn_id = 10;
+    batch[1].slot_index = 0;
+    batch[1].phase = runtime::ExecutionPhase::kDecode;
+    batch[1].backing_id = 100;
+    batch[1].start_pos = 3;
+    batch[1].pt_ver = 1;
+    batch[1].tokens = {s0[3]};
+    batch[1].pages = {0};
+
+    batch[2].turn_id = 11;
+    batch[2].slot_index = 1;
+    batch[2].phase = runtime::ExecutionPhase::kDecode;
+    batch[2].backing_id = 101;
+    batch[2].start_pos = 21;
+    batch[2].pt_ver = 1;
+    batch[2].tokens = {s1[21]};
+    batch[2].pages = {1, 2};
+    if (!run_sub(*pc, batch)) return 1;
+
+    const fs::path dir = opt.export_dir / "concurrent_mixed_lengths_split_kv";
+    fs::create_directories(dir);
+    if (!write_bin(dir / "prepared_q.bin", pc->cap->prepared_q) ||
+        !write_bin(dir / "attn_out.bin", pc->cap->attn_out) ||
+        !write_bin(dir / "o_proj_out.bin", pc->cap->o_proj_out)) {
+      return 1;
+    }
+    std::ofstream mf(dir / "meta.json");
+    mf << "{\"case\":\"concurrent_mixed_lengths_split_kv\","
+       << "\"kind\":\"concurrent_decode\",\"kv_encoding\":\"bf16\","
+       << "\"rows\":[" << format_u32_list(s2) << "," << format_u32_list(s0)
+       << "," << format_u32_list(s1) << "]}\n";
+    ++exported_cases;
+  }
+
+  // Mid-page CoW fork at position 20 (page 0 full + 4 rows on page 1).
+  {
+    auto pc =
+        prepare_case(metal::KernelSelectionMode::kFused,
+                     metal::AttentionDecodeMode::kSinglePass, Encoding::kBF16,
+                     runtime::CacheStorageAccess::kPrivateGpu, 0, false);
+    if (!pc) return 1;
+    const std::vector<std::uint32_t> prefix(seq_37.begin(),
+                                            seq_37.begin() + 20);
+    const std::vector<std::uint32_t> tail_a(seq_37.begin() + 20,
+                                            seq_37.begin() + 28);
+    const std::vector<std::uint32_t> tail_b = {2001, 2002, 2003, 2004,
+                                               2005, 2006, 2007, 2008};
+
+    RowSpec a0{};
+    a0.phase = runtime::ExecutionPhase::kPrefill;
+    a0.turn_id = 1;
+    a0.slot_index = 0;
+    a0.backing_id = 10;
+    a0.start_pos = 0;
+    a0.tokens = prefix;
+    a0.pages = {0, 1};
+
+    RowSpec a1{};
+    a1.phase = runtime::ExecutionPhase::kPrefill;
+    a1.turn_id = 1;
+    a1.slot_index = 0;
+    a1.backing_id = 10;
+    a1.start_pos = 20;
+    a1.tokens = tail_a;
+    a1.pages = {0, 1};
+    if (!run_sub(*pc, std::span(&a0, 1)) || !run_sub(*pc, std::span(&a1, 1))) {
+      return 1;
+    }
+
+    RowSpec b_fork{};
+    b_fork.phase = runtime::ExecutionPhase::kPrefill;
+    b_fork.turn_id = 2;
+    b_fork.slot_index = 1;
+    b_fork.backing_id = 20;
+    b_fork.start_pos = 20;
+    b_fork.tokens = tail_b;
+    b_fork.pages = {0, 2};
+    b_fork.cow = {inference::BatchStateCopy{
+        .kind = inference::BatchStateCopy::Kind::kPartialKvBlock,
+        .physical_group_id = 0,
+        .src_block_or_slot = 1,
+        .dst_block_or_slot = 2,
+        .valid_rows = 4,
+    }};
+    if (!run_sub(*pc, std::span(&b_fork, 1))) return 1;
+
+    std::vector<std::byte> a_k;
+    std::vector<std::byte> a_v;
+    std::vector<std::byte> b_k;
+    std::vector<std::byte> b_v;
+    if (!gather_l0_kv(*pc, 28, a1.pages, a_k, a_v) ||
+        !gather_l0_kv(*pc, 28, b_fork.pages, b_k, b_v)) {
+      return 1;
+    }
+    const fs::path dir = opt.export_dir / "mid_page_cow_fork";
+    fs::create_directories(dir);
+    if (!write_bin(dir / "prepared_q.bin", pc->cap->prepared_q) ||
+        !write_bin(dir / "attn_out.bin", pc->cap->attn_out) ||
+        !write_bin(dir / "o_proj_out.bin", pc->cap->o_proj_out) ||
+        !write_bin(dir / "a_k_cache.bin", a_k) ||
+        !write_bin(dir / "a_v_cache.bin", a_v) ||
+        !write_bin(dir / "b_k_cache.bin", b_k) ||
+        !write_bin(dir / "b_v_cache.bin", b_v)) {
+      return 1;
+    }
+    std::vector<std::uint32_t> full_a = prefix;
+    full_a.insert(full_a.end(), tail_a.begin(), tail_a.end());
+    std::vector<std::uint32_t> full_b = prefix;
+    full_b.insert(full_b.end(), tail_b.begin(), tail_b.end());
+    std::ofstream mf(dir / "meta.json");
+    mf << "{\"case\":\"mid_page_cow_fork\",\"kind\":\"cow_fork\","
+       << "\"kv_encoding\":\"bf16\",\"fork_pos\":20,"
+       << "\"tokens_a\":" << format_u32_list(full_a)
+       << ",\"tokens_b\":" << format_u32_list(full_b) << "}\n";
+    ++exported_cases;
+  }
+
+  // Optional long-context decode export (e.g. 4096 prefill + 1 decode) driven
+  // by caller-supplied token IDs file (--long-decode-tokens-file).
+  if (!opt.long_decode_tokens_file.empty()) {
+    std::ifstream tf(opt.long_decode_tokens_file);
+    if (!tf) {
+      std::cerr << "failed to open --long-decode-tokens-file: "
+                << opt.long_decode_tokens_file << "\n";
+      return 1;
+    }
+    const std::string raw((std::istreambuf_iterator<char>(tf)), {});
+    std::string_view sv(raw);
+    if (const std::size_t key_pos = sv.find("\"tokens\"");
+        key_pos != std::string_view::npos) {
+      const std::size_t lb = sv.find('[', key_pos);
+      const std::size_t rb = (lb != std::string_view::npos)
+                                 ? sv.find(']', lb)
+                                 : std::string_view::npos;
+      if (lb == std::string_view::npos || rb == std::string_view::npos) {
+        std::cerr << "malformed JSON tokens array in "
+                  << opt.long_decode_tokens_file << "\n";
+        return 1;
+      }
+      sv = sv.substr(lb + 1, rb - lb - 1);
+    }
+    std::vector<std::uint32_t> long_tokens;
+    std::size_t i = 0;
+    while (i < sv.size()) {
+      while (i < sv.size() &&
+             !std::isdigit(static_cast<unsigned char>(sv[i]))) {
+        ++i;
+      }
+      if (i >= sv.size()) break;
+      std::uint64_t val = 0;
+      while (i < sv.size() && std::isdigit(static_cast<unsigned char>(sv[i]))) {
+        val = val * 10ULL + static_cast<std::uint64_t>(sv[i] - '0');
+        ++i;
+      }
+      if (val >= resolved.vocabulary_size) {
+        std::cerr << "long-decode token ID out of vocab range: " << val << "\n";
+        return 1;
+      }
+      long_tokens.push_back(static_cast<std::uint32_t>(val));
+    }
+    if (long_tokens.size() < 2U) {
+      std::cerr << "--long-decode-tokens-file must contain at least 2 tokens\n";
+      return 1;
+    }
+    const auto n_total = static_cast<std::uint32_t>(long_tokens.size());
+    const std::uint32_t n_prefill = n_total - 1U;
+    const std::uint32_t max_ctx =
+        std::max<std::uint32_t>(4608U, n_total + 512U);
+    const std::uint32_t total_pages = (n_total + 15U) / 16U;
+    std::vector<std::uint32_t> all_pages(total_pages);
+    for (std::uint32_t p = 0; p < total_pages; ++p) {
+      all_pages[p] = p;
+    }
+
+    auto export_long_decode = [&](const std::string& name,
+                                  metal::AttentionDecodeMode dec,
+                                  std::uint32_t split_parts) -> bool {
+      auto pc = prepare_case(
+          metal::KernelSelectionMode::kFused, dec, Encoding::kBF16,
+          runtime::CacheStorageAccess::kPrivateGpu, split_parts, false,
+          PrepBudget{.max_context_tokens = max_ctx,
+                     .cache_budget_bytes = 2ULL << 30U});
+      if (!pc) {
+        std::cerr << name << " prepare failed: " << pc.error().detail << "\n";
+        return false;
+      }
+      std::vector<std::byte> all_q;
+      std::vector<std::byte> all_attn;
+      std::vector<std::byte> all_o;
+      std::uint64_t pt_ver = 1;
+      for (std::uint32_t start = 0; start < n_prefill; start += 128U) {
+        const std::uint32_t len =
+            std::min<std::uint32_t>(128U, n_prefill - start);
+        const std::uint32_t pages_needed = (start + len + 15U) / 16U;
+        RowSpec r{};
+        r.phase = runtime::ExecutionPhase::kPrefill;
+        r.start_pos = start;
+        r.pt_ver = pt_ver++;
+        r.tokens.assign(long_tokens.begin() + start,
+                        long_tokens.begin() + start + len);
+        r.pages.assign(all_pages.begin(), all_pages.begin() + pages_needed);
+        if (!run_sub(*pc, std::span(&r, 1))) return false;
+        all_q.insert(all_q.end(), pc->cap->prepared_q.begin(),
+                     pc->cap->prepared_q.end());
+        all_attn.insert(all_attn.end(), pc->cap->attn_out.begin(),
+                        pc->cap->attn_out.end());
+        all_o.insert(all_o.end(), pc->cap->o_proj_out.begin(),
+                     pc->cap->o_proj_out.end());
+      }
+      // Final real kDecode step at position n_prefill.
+      {
+        RowSpec dec_r{};
+        dec_r.phase = runtime::ExecutionPhase::kDecode;
+        dec_r.start_pos = n_prefill;
+        dec_r.pt_ver = pt_ver++;
+        dec_r.tokens = {long_tokens[n_prefill]};
+        dec_r.pages = all_pages;
+        if (!run_sub(*pc, std::span(&dec_r, 1))) return false;
+        all_q.insert(all_q.end(), pc->cap->prepared_q.begin(),
+                     pc->cap->prepared_q.end());
+        all_attn.insert(all_attn.end(), pc->cap->attn_out.begin(),
+                        pc->cap->attn_out.end());
+        all_o.insert(all_o.end(), pc->cap->o_proj_out.begin(),
+                     pc->cap->o_proj_out.end());
+      }
+
+      std::vector<std::byte> k_buf;
+      std::vector<std::byte> v_buf;
+      if (!gather_l0_kv(*pc, n_total, all_pages, k_buf, v_buf)) return false;
+
+      const fs::path dir = opt.export_dir / name;
+      fs::create_directories(dir);
+      if (!write_bin(dir / "prepared_q.bin", all_q) ||
+          !write_bin(dir / "attn_out.bin", all_attn) ||
+          !write_bin(dir / "o_proj_out.bin", all_o) ||
+          !write_bin(dir / "k_cache.bin", k_buf) ||
+          !write_bin(dir / "v_cache.bin", v_buf)) {
+        return false;
+      }
+      std::ofstream mf(dir / "meta.json");
+      mf << "{\"case\":\"" << name
+         << "\",\"kind\":\"resumed_decode\",\"kv_encoding\":\"bf16\","
+         << "\"tokens\":" << format_u32_list(long_tokens) << "}\n";
+      return true;
+    };
+
+    if (!export_long_decode("long_decode_single_pass",
+                            metal::AttentionDecodeMode::kSinglePass, 0) ||
+        !export_long_decode("long_decode_split_kv_p16",
+                            metal::AttentionDecodeMode::kSplitKv, 16)) {
+      return 1;
+    }
+    exported_cases += 2U;
+  }
+
+  std::cout << "attention_oracle_suite: exported " << exported_cases
+            << " cases to " << opt.export_dir << "\n";
   return 0;
 }
 

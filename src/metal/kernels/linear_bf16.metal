@@ -297,6 +297,37 @@ inline void linear_tensorops_impl(device const bfloat* x,
   }
 }
 
+// General tail-safe BF16 dense projection covering any `kInputDim >= 1`
+// (including non-multiple-of-4 hidden widths) with FP32 accumulation.
+// 4 SIMD groups per threadgroup (128 threads); each SIMD group owns 1 output
+// column for 1 row.
+kernel void linear_bf16_general(device const bfloat* x [[buffer(0)]],
+                                device const bfloat* w [[buffer(1)]],
+                                device uchar* y_raw [[buffer(2)]],
+                                constant LinearDispatchParams& p [[buffer(3)]],
+                                device const uint* row_indices [[buffer(4)]],
+                                uint2 g [[threadgroup_position_in_grid]],
+                                uint s [[simdgroup_index_in_threadgroup]],
+                                uint l [[thread_index_in_simdgroup]]) {
+  const uint n = g.x * 4u + s;
+  const uint m = g.y;
+  if (n >= kOutputDim || m >= p.rows) {
+    return;
+  }
+  const uint src_row = kUseRowIndices ? row_indices[m] : m;
+  const ulong x_base = ulong(src_row) * ulong(p.input_stride);
+  const ulong w_base = ulong(n) * ulong(kInputDim);
+  float sum = 0.0f;
+  for (uint j = l; j < kInputDim; j += 32u) {
+    sum = fma(float(x[x_base + ulong(j)]), float(w[w_base + ulong(j)]), sum);
+  }
+  const float out_v = simd_sum(sum);
+  if (l == 0u) {
+    store_output_elem(y_raw, ulong(m) * ulong(p.output_stride) + ulong(n),
+                      out_v);
+  }
+}
+
 #define LINEAR_VEC_KERNEL(NAME, R, FUSED)                            \
   kernel void NAME(device const bfloat* x [[buffer(0)]],             \
                    device const bfloat* w [[buffer(1)]],             \

@@ -23,6 +23,30 @@ std::string_view kernel_selection_mode_name(KernelSelectionMode mode) noexcept {
   return "default";
 }
 
+std::string_view execution_scope_name(ExecutionScope scope) noexcept {
+  switch (scope) {
+    case ExecutionScope::kFullModel:
+      return "full-model";
+    case ExecutionScope::kAttentionLayer:
+      return "attention-layer";
+    case ExecutionScope::kEmbeddingToAttentionLayer:
+      return "embedding-to-attention-layer";
+  }
+  return "full-model";
+}
+
+std::string_view attention_decode_mode_name(AttentionDecodeMode mode) noexcept {
+  switch (mode) {
+    case AttentionDecodeMode::kDefault:
+      return "default";
+    case AttentionDecodeMode::kSinglePass:
+      return "single-pass";
+    case AttentionDecodeMode::kSplitKv:
+      return "split-kv";
+  }
+  return "default";
+}
+
 Result<void> check_metal4_device_support(
     const runtime::DeviceCapabilities& device) {
   if (device.os_major_version < 26U ||
@@ -65,8 +89,18 @@ namespace {
 
 constexpr std::uint64_t kRmsNormThreadgroupMemoryBytes =
     32ULL * sizeof(float) + sizeof(float);
+constexpr std::uint64_t kAttnPrepFusedTgBytes =
+    512ULL * sizeof(float) + 32ULL * sizeof(float);
+constexpr std::uint64_t kAttnPrefillTiledD128TgBytes =
+    16ULL * 128ULL * 2ULL * 2ULL + 16ULL * sizeof(std::uint64_t) * 2ULL;
+constexpr std::uint64_t kAttnDecodeGeneralTgBytes =
+    4ULL * 512ULL * sizeof(float) + 16ULL * sizeof(float);
+constexpr std::uint64_t kAttnDecodeD128TgBytes =
+    8ULL * 128ULL * sizeof(float) + 16ULL * sizeof(float);
+constexpr std::uint64_t kAttnSplitD128TgBytes =
+    4ULL * 128ULL * sizeof(float) + 16ULL * sizeof(float);
 
-constexpr std::array<KernelEntry, 20> kRegistryEntries = {{
+constexpr auto kRegistryEntries = std::to_array<KernelEntry>({
     // Embedding & pre-attention RMSNorm kernels.
     KernelEntry{
         .entry_point = "qwen3_embedding_gather_bf16",
@@ -120,6 +154,26 @@ constexpr std::array<KernelEntry, 20> kRegistryEntries = {{
         .preserves_residual_output = true,
         .supports_f32_output = false,
         .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+
+    // General tail-safe BF16 dense projection covering any `kInputDim >= 1`.
+    KernelEntry{
+        .entry_point = "linear_bf16_general",
+        .pattern = KernelOpPattern::kDenseLinearGeneral,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 65536,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 4,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = true,
+        .supports_row_indices = true,
         .uses_tensor_ops = false,
     },
 
@@ -440,7 +494,227 @@ constexpr std::array<KernelEntry, 20> kRegistryEntries = {{
         .supports_row_indices = true,
         .uses_tensor_ops = false,
     },
-}};
+
+    // Shared Metal 4 paged attention kernels (standalone preparation, fused
+    // preparation, general and tiled prefill, single-pass and split-KV decode,
+    // stable GPU split merge, and CoW partial-page tail copy).
+    KernelEntry{
+        .entry_point = "attn_head_rmsnorm_bf16",
+        .pattern = KernelOpPattern::kAttentionHeadRmsNorm,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 2,
+        .max_hidden_size = 4096,
+        .hidden_alignment = 2,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = kRmsNormThreadgroupMemoryBytes,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "attn_rope_bf16",
+        .pattern = KernelOpPattern::kAttentionRope,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 2,
+        .max_hidden_size = 4096,
+        .hidden_alignment = 2,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 64,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "attn_kv_write_paged",
+        .pattern = KernelOpPattern::kAttentionKvWritePaged,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 2,
+        .max_hidden_size = 4096,
+        .hidden_alignment = 2,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "attn_prep_fused",
+        .pattern = KernelOpPattern::kAttentionPrepFused,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 2,
+        .max_hidden_size = 512,
+        .hidden_alignment = 2,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = kAttnPrepFusedTgBytes,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "attn_prefill_paged_general",
+        .pattern = KernelOpPattern::kAttentionPrefillGeneral,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 2,
+        .max_hidden_size = 512,
+        .hidden_alignment = 2,
+        .tile_m = 4,
+        .tile_n = 1,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "attn_prefill_paged_tiled_d128",
+        .pattern = KernelOpPattern::kAttentionPrefillTiled,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 2,
+        .max_hidden_size = 128,
+        .hidden_alignment = 2,
+        .tile_m = 8,
+        .tile_n = 16,
+        .default_threads_per_group = 256,
+        .required_threadgroup_memory_bytes = kAttnPrefillTiledD128TgBytes,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "attn_decode_single_pass_general",
+        .pattern = KernelOpPattern::kAttentionDecodeSinglePassGeneral,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 2,
+        .max_hidden_size = 512,
+        .hidden_alignment = 2,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = kAttnDecodeGeneralTgBytes,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "attn_decode_single_pass_d128",
+        .pattern = KernelOpPattern::kAttentionDecodeSinglePassGrouped,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 2,
+        .max_hidden_size = 128,
+        .hidden_alignment = 2,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 256,
+        .required_threadgroup_memory_bytes = kAttnDecodeD128TgBytes,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "attn_decode_split_kv_general",
+        .pattern = KernelOpPattern::kAttentionDecodeSplitKvGeneral,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 2,
+        .max_hidden_size = 512,
+        .hidden_alignment = 2,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = kAttnDecodeGeneralTgBytes,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "attn_decode_split_kv_d128",
+        .pattern = KernelOpPattern::kAttentionDecodeSplitKvGrouped,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 2,
+        .max_hidden_size = 128,
+        .hidden_alignment = 2,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = kAttnSplitD128TgBytes,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "attn_decode_split_merge",
+        .pattern = KernelOpPattern::kAttentionDecodeSplitMerge,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 2,
+        .max_hidden_size = 512,
+        .hidden_alignment = 2,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "cache_copy_partial_page_rows",
+        .pattern = KernelOpPattern::kCachePartialPageCopy,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 65536,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 256,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+});
 
 struct PolicyBand {
   std::uint32_t min_rows = 1;
@@ -541,12 +815,20 @@ std::uint32_t choose_threads_per_group(
     return 0;
   }
   // Linear vector and TensorOps kernels require exactly 4 SIMD groups (128).
-  if ((entry.pattern == KernelOpPattern::kDenseLinearVector ||
+  if ((entry.pattern == KernelOpPattern::kDenseLinearGeneral ||
+       entry.pattern == KernelOpPattern::kDenseLinearVector ||
        entry.pattern == KernelOpPattern::kDenseLinearSplitKVector ||
        entry.pattern == KernelOpPattern::kDenseLinearTensorOps ||
        entry.pattern == KernelOpPattern::kFusedGateUpSwiGluVector ||
-       entry.pattern == KernelOpPattern::kFusedGateUpSwiGluTensorOps) &&
+       entry.pattern == KernelOpPattern::kFusedGateUpSwiGluTensorOps ||
+       entry.pattern == KernelOpPattern::kAttentionPrefillGeneral ||
+       entry.pattern == KernelOpPattern::kAttentionDecodeSinglePassGeneral ||
+       entry.pattern == KernelOpPattern::kAttentionDecodeSplitKvGeneral ||
+       entry.pattern == KernelOpPattern::kAttentionDecodeSplitKvGrouped) &&
       tg < 128U) {
+    return 0;
+  }
+  if (entry.pattern == KernelOpPattern::kAttentionPrefillTiled && tg < 256U) {
     return 0;
   }
   return tg;
@@ -825,13 +1107,300 @@ Result<std::vector<SelectedLinearRange>> select_linear_row_ranges(
     return materialize_bands(kDefaultDense, k_dim, n_dim, max_rows,
                              output_encoding, use_row_indices, device);
   }
-  static constexpr std::array<PolicyBand, 3> kDefaultDenseVec = {{
-      {1, 1, "linear_bf16_vec1"},
-      {2, 8, "linear_bf16_vec4"},
-      {9, UINT32_MAX, "linear_bf16_vec8"},
+  const bool vec_ok =
+      (find_linear_kernel_by_name("linear_bf16_vec1", k_dim, n_dim,
+                                  output_encoding, false, device) != nullptr);
+  if (vec_ok) {
+    static constexpr std::array<PolicyBand, 3> kDefaultDenseVec = {{
+        {1, 1, "linear_bf16_vec1"},
+        {2, 8, "linear_bf16_vec4"},
+        {9, UINT32_MAX, "linear_bf16_vec8"},
+    }};
+    return materialize_bands(kDefaultDenseVec, k_dim, n_dim, max_rows,
+                             output_encoding, use_row_indices, device);
+  }
+  static constexpr std::array<PolicyBand, 1> kDefaultGeneral = {{
+      {1, UINT32_MAX, "linear_bf16_general"},
   }};
-  return materialize_bands(kDefaultDenseVec, k_dim, n_dim, max_rows,
+  return materialize_bands(kDefaultGeneral, k_dim, n_dim, max_rows,
                            output_encoding, use_row_indices, device);
+}
+
+Result<AttentionKernelChoice> select_attention_kernels(
+    const AttentionLayerFacts& facts, const runtime::DeviceCapabilities& device,
+    const runtime::ShapeEnvelope& shape, const SegmentConfigOptions& config) {
+  if (auto ok = check_metal4_device_support(device); !ok) {
+    return std::unexpected(ok.error());
+  }
+
+  AttentionKernelChoice choice;
+  choice.cow_copy_kernel =
+      find_matching_kernel({KernelOpPattern::kCachePartialPageCopy,
+                            Encoding::kBF16, Encoding::kBF16, 1U},
+                           device);
+  if (choice.cow_copy_kernel == nullptr) {
+    return internal::fail(Stage::kPlanning, ErrorCode::kUnsupported,
+                          "missing cache_copy_partial_page_rows kernel");
+  }
+
+  // 1. Standalone preparation kernels (always resolved first as the general
+  //    baseline).
+  choice.prep_norm =
+      find_matching_kernel({KernelOpPattern::kAttentionHeadRmsNorm,
+                            Encoding::kBF16, Encoding::kBF16, facts.head_dim},
+                           device);
+  choice.prep_rope =
+      find_matching_kernel({KernelOpPattern::kAttentionRope, Encoding::kBF16,
+                            Encoding::kBF16, facts.head_dim},
+                           device);
+  choice.prep_kv_write =
+      find_matching_kernel({KernelOpPattern::kAttentionKvWritePaged,
+                            Encoding::kBF16, Encoding::kBF16, facts.head_dim},
+                           device);
+  choice.prep_fused =
+      find_matching_kernel({KernelOpPattern::kAttentionPrepFused,
+                            Encoding::kBF16, Encoding::kBF16, facts.head_dim},
+                           device);
+
+  // Measured Apple M3 Max Qwen3-0.6B BF16 private-cache causal profile.
+  // Automatic fusion, grouped decode, and split-KV are restricted strictly to
+  // this measured hardware, precision, storage, geometry, and semantic profile;
+  // all unmeasured cases use general standalone kernels and single-pass decode.
+  const bool is_measured_m3max_qwen3_attn =
+      is_m3_max_device(device) &&
+      config.base.kv_cache_encoding == Encoding::kBF16 &&
+      config.base.kv_cache_access == runtime::CacheStorageAccess::kPrivateGpu &&
+      facts.head_dim == 128U && facts.num_q_heads == 16U &&
+      facts.num_kv_heads == 8U && facts.rope_dim == 128U &&
+      facts.rope_freq_dim == 128U && facts.sliding_window == 0U &&
+      !facts.value_reuses_key_projection && facts.is_kv_producer &&
+      facts.q_norm_kind == kAttnNormRms && facts.k_norm_kind == kAttnNormRms &&
+      facts.v_norm_kind == kAttnNormNone;
+
+  switch (config.base.selection_mode) {
+    case KernelSelectionMode::kDefault:
+      if (is_measured_m3max_qwen3_attn && choice.prep_fused != nullptr) {
+        choice.use_fused_prep = true;
+      } else if (choice.prep_norm != nullptr && choice.prep_rope != nullptr &&
+                 choice.prep_kv_write != nullptr) {
+        choice.use_fused_prep = false;
+      } else {
+        return internal::fail(
+            Stage::kPlanning, ErrorCode::kUnsupported,
+            "no compatible Metal 4 attention preparation kernel covers "
+            "head_dim=" +
+                std::to_string(facts.head_dim));
+      }
+      break;
+    case KernelSelectionMode::kFused:
+      if (choice.prep_fused == nullptr) {
+        return internal::fail(
+            Stage::kPlanning, ErrorCode::kUnsupported,
+            "fused Metal 4 attention preparation kernel does not cover "
+            "head_dim=" +
+                std::to_string(facts.head_dim) +
+                " or device threadgroup memory limits");
+      }
+      choice.use_fused_prep = true;
+      break;
+    case KernelSelectionMode::kStandalone:
+      if (choice.prep_norm == nullptr || choice.prep_rope == nullptr ||
+          choice.prep_kv_write == nullptr) {
+        return internal::fail(
+            Stage::kPlanning, ErrorCode::kUnsupported,
+            "standalone Metal 4 attention preparation kernels do not cover "
+            "head_dim=" +
+                std::to_string(facts.head_dim));
+      }
+      choice.use_fused_prep = false;
+      break;
+  }
+
+  // 2. Prefill attention: general online-softmax prefill is default across all
+  //    shapes (higher occupancy and zero threadgroup-barrier overhead on
+  //    M3 Max); allow explicit tiled override only in benchmark/diagnostic
+  //    configs.
+  const KernelEntry* prefill_general =
+      find_matching_kernel({KernelOpPattern::kAttentionPrefillGeneral,
+                            Encoding::kBF16, Encoding::kBF16, facts.head_dim},
+                           device);
+  const KernelEntry* prefill_tiled =
+      find_matching_kernel({KernelOpPattern::kAttentionPrefillTiled,
+                            Encoding::kBF16, Encoding::kBF16, facts.head_dim},
+                           device);
+
+  if (config.attention_prefill_variant_override == 2U ||
+      prefill_general == nullptr) {
+    choice.prefill_kernel = prefill_tiled;
+    choice.prefill_tile_q = 8U;
+  } else {
+    choice.prefill_kernel = prefill_general;
+    choice.prefill_tile_q = 4U;
+  }
+  if (choice.prefill_kernel == nullptr) {
+    return internal::fail(
+        Stage::kPlanning, ErrorCode::kUnsupported,
+        "no compatible Metal 4 paged prefill kernel covers head_dim=" +
+            std::to_string(facts.head_dim));
+  }
+
+  // 3. Decode attention: general single-pass default for unmeasured cases;
+  //    grouped D<=128 and split-KV + GPU merge enabled automatically only on
+  //    measured M3 Max Qwen3 profile or explicit forced/override modes.
+  const std::uint32_t gqa_ratio = facts.num_q_heads / facts.num_kv_heads;
+  const KernelEntry* dec_general =
+      find_matching_kernel({KernelOpPattern::kAttentionDecodeSinglePassGeneral,
+                            Encoding::kBF16, Encoding::kBF16, facts.head_dim},
+                           device);
+  const KernelEntry* dec_grouped =
+      find_matching_kernel({KernelOpPattern::kAttentionDecodeSinglePassGrouped,
+                            Encoding::kBF16, Encoding::kBF16, facts.head_dim},
+                           device);
+  const KernelEntry* split_general =
+      find_matching_kernel({KernelOpPattern::kAttentionDecodeSplitKvGeneral,
+                            Encoding::kBF16, Encoding::kBF16, facts.head_dim},
+                           device);
+  const KernelEntry* split_grouped =
+      find_matching_kernel({KernelOpPattern::kAttentionDecodeSplitKvGrouped,
+                            Encoding::kBF16, Encoding::kBF16, facts.head_dim},
+                           device);
+  const KernelEntry* split_merge =
+      find_matching_kernel({KernelOpPattern::kAttentionDecodeSplitMerge,
+                            Encoding::kBF16, Encoding::kBF16, facts.head_dim},
+                           device);
+
+  const bool allow_grouped_decode =
+      dec_grouped != nullptr &&
+      (is_measured_m3max_qwen3_attn ||
+       config.attention_queries_per_simd_override > 0U);
+  if (allow_grouped_decode) {
+    choice.decode_single_kernel = dec_grouped;
+    choice.decode_threads_per_group =
+        choose_threads_per_group(*dec_grouped, facts.head_dim, device);
+    std::uint32_t q_per_simd =
+        (is_measured_m3max_qwen3_attn && gqa_ratio >= 2U) ? 2U : 1U;
+    if (config.attention_queries_per_simd_override > 0U) {
+      q_per_simd = std::min<std::uint32_t>(
+          std::min<std::uint32_t>(config.attention_queries_per_simd_override,
+                                  4U),
+          gqa_ratio);
+      if (q_per_simd != 1U && q_per_simd != 2U && q_per_simd != 4U) {
+        q_per_simd = 1U;
+      }
+    }
+    choice.decode_queries_per_simd = std::max<std::uint32_t>(1U, q_per_simd);
+  } else if (dec_general != nullptr) {
+    choice.decode_single_kernel = dec_general;
+    choice.decode_threads_per_group =
+        choose_threads_per_group(*dec_general, facts.head_dim, device);
+    choice.decode_queries_per_simd = 1U;
+  } else {
+    return internal::fail(
+        Stage::kPlanning, ErrorCode::kUnsupported,
+        "no compatible Metal 4 single-pass paged decode kernel covers "
+        "head_dim=" +
+            std::to_string(facts.head_dim));
+  }
+
+  // Split-KV policy:
+  //  - `kSinglePass`: never allocate split-KV partition scratch.
+  //  - `kSplitKv`: require split-KV + merge kernels and preplan partition
+  //    scratch (min context = 1 so explicit split-KV runs on every decode).
+  //  - `kDefault`: single-pass default for unmeasured geometries/devices/
+  //    precisions/semantics. For the measured Apple M3 Max Qwen3 BF16 private
+  //    causal profile (D=128, Hq=16, Hkv=8), enables split-KV at context >= 512
+  //    and active_rows <= 4, falling back cleanly to single-pass if complete
+  //    multi-slot split scratch would exceed buffer or working-set budgets.
+  const bool use_measured_m3max_split =
+      (config.base.attention_decode_mode == AttentionDecodeMode::kDefault) &&
+      is_measured_m3max_qwen3_attn && shape.max_context_tokens >= 512ULL;
+  const bool want_split =
+      (config.base.attention_decode_mode == AttentionDecodeMode::kSplitKv) ||
+      (config.base.attention_decode_mode == AttentionDecodeMode::kDefault &&
+       (config.split_kv_min_context_override > 0U || use_measured_m3max_split));
+  if (want_split) {
+    const KernelEntry* sk =
+        (split_grouped != nullptr && choice.decode_single_kernel == dec_grouped)
+            ? split_grouped
+            : split_general;
+    if (sk == nullptr || split_merge == nullptr) {
+      if (config.base.attention_decode_mode == AttentionDecodeMode::kSplitKv) {
+        return internal::fail(
+            Stage::kPlanning, ErrorCode::kUnsupported,
+            "no compatible Metal 4 split-KV decode kernel covers head_dim=" +
+                std::to_string(facts.head_dim));
+      }
+    } else {
+      const std::uint32_t max_rows_env = std::max<std::uint32_t>(
+          1U, std::min(shape.max_sequences, shape.max_batch_tokens));
+      const std::uint32_t max_rows =
+          (config.base.attention_decode_mode == AttentionDecodeMode::kDefault &&
+           use_measured_m3max_split &&
+           config.split_kv_min_context_override == 0U)
+              ? std::min<std::uint32_t>(max_rows_env, 4U)
+              : max_rows_env;
+      std::uint32_t default_splits = std::clamp<std::uint32_t>(
+          static_cast<std::uint32_t>((shape.max_context_tokens + 255ULL) /
+                                     256ULL),
+          2U, 16U);
+      if (use_measured_m3max_split &&
+          config.split_kv_min_context_override == 0U) {
+        default_splits =
+            (max_rows == 1U && shape.max_context_tokens >= 1024ULL) ? 16U : 8U;
+      }
+      const std::uint32_t req_splits = config.base.split_kv_partitions > 0U
+                                           ? config.base.split_kv_partitions
+                                           : default_splits;
+      const std::uint64_t entries =
+          static_cast<std::uint64_t>(max_rows) *
+          static_cast<std::uint64_t>(facts.num_q_heads) *
+          static_cast<std::uint64_t>(req_splits);
+      const std::uint64_t per_slot_ms =
+          ((std::max<std::uint64_t>(256ULL, entries * 8ULL)) + 255ULL) &
+          ~255ULL;
+      const std::uint64_t per_slot_v =
+          ((std::max<std::uint64_t>(
+               256ULL, entries * static_cast<std::uint64_t>(facts.head_dim) *
+                           sizeof(float))) +
+           255ULL) &
+          ~255ULL;
+      const std::uint64_t total_split_bytes =
+          static_cast<std::uint64_t>(std::max<std::uint32_t>(
+              1U, config.base.max_in_flight_submissions)) *
+          (per_slot_ms + per_slot_v);
+      const bool fits_buffer =
+          (device.max_buffer_length == 0 ||
+           (per_slot_ms <= device.max_buffer_length &&
+            per_slot_v <= device.max_buffer_length &&
+            total_split_bytes <= device.max_buffer_length));
+      const bool fits_ws =
+          (device.recommended_max_working_set == 0 ||
+           total_split_bytes <= device.recommended_max_working_set) &&
+          (shape.metal_scratch_budget_bytes == 0 ||
+           total_split_bytes <= shape.metal_scratch_budget_bytes);
+      if (fits_buffer && fits_ws && req_splits >= 2U) {
+        choice.decode_split_kernel = sk;
+        choice.decode_merge_kernel = split_merge;
+        choice.max_split_partitions = req_splits;
+        choice.split_max_active_rows = max_rows;
+        if (config.base.attention_decode_mode ==
+            AttentionDecodeMode::kSplitKv) {
+          choice.split_min_context = 1U;
+        } else if (config.split_kv_min_context_override > 0U) {
+          choice.split_min_context = config.split_kv_min_context_override;
+        } else {
+          choice.split_min_context = 512U;
+        }
+      } else if (config.base.attention_decode_mode ==
+                 AttentionDecodeMode::kSplitKv) {
+        return internal::fail(
+            Stage::kPlanning, ErrorCode::kResourceExhausted,
+            "split-KV FP32 partition scratch exceeds device buffer or "
+            "working-set budget");
+      }
+    }
+  }
+  return choice;
 }
 
 }  // namespace detail

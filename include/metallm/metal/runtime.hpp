@@ -27,6 +27,44 @@ enum class KernelSelectionMode : std::uint8_t {
 
 std::string_view kernel_selection_mode_name(KernelSelectionMode mode) noexcept;
 
+// Scopes which logical operations a Metal 4 ExecutionImplementation configures
+// and executes.
+// Invariants:
+//  - `kFullModel` (the default) requires complete logical-graph coverage and
+//    rejects incomplete models with `ErrorCode::kUnsupported` naming the
+//    uncovered operation.
+//  - `kAttentionLayer` and `kEmbeddingToAttentionLayer` scope configuration
+//    honestly to the implemented shared Metal 4 attention segment for
+//    `attention_layer_index`, matching resolved `AttentionMixerSpec`, norms,
+//    RoPE, mask, state layout, and weights independently of checkpoint name.
+//    Partial segments never manufacture sampled tokens, full-model progress,
+//    or completed generations.
+enum class ExecutionScope : std::uint8_t {
+  kFullModel,
+  kAttentionLayer,
+  kEmbeddingToAttentionLayer,
+};
+
+std::string_view execution_scope_name(ExecutionScope scope) noexcept;
+
+// Decode attention execution policy resolved once at configuration time.
+// Invariants:
+//  - `kDefault` keeps single-pass paged GQA as the default for unmeasured
+//    geometries/devices and enables split-KV with GPU merge only over measured
+//    winning ranges when disjoint FP32 partition scratch fits within budget.
+//  - `kSinglePass` forces single-pass paged GQA and reserves zero partition
+//    scratch.
+//  - `kSplitKv` forces split-KV paged decode with preplanned FP32 partition
+//    scratch and stable GPU merge, rejecting during configuration if the shape
+//    or partition scratch exceeds limits.
+enum class AttentionDecodeMode : std::uint8_t {
+  kDefault,
+  kSinglePass,
+  kSplitKv,
+};
+
+std::string_view attention_decode_mode_name(AttentionDecodeMode mode) noexcept;
+
 #ifdef METALLM_DIAGNOSTICS
 // Explicitly scoped partial execution segments available ONLY in diagnostic
 // builds (`METALLM_DIAGNOSTICS=1`). Production and Release builds compile out
@@ -44,6 +82,8 @@ enum class DiagnosticSegment : std::uint8_t {
   kQwen3Layer0FusedSwiGluToDown,
   kQwen3Layer0Down,
   kQwen3TiedVocabulary,
+  kLayerAttention,
+  kEmbeddingToLayerAttention,
 };
 
 // Borrowed read-only view of segment output tensors captured on GPU completion
@@ -64,10 +104,15 @@ struct SegmentCaptureView {
   Encoding primary_encoding = Encoding::kBF16;
   std::span<const std::byte> primary_output;
   // Optional secondary live intermediate (e.g. separate BF16 gate/up output
-  // before SwiGLU, or fused SwiGLU output before down projection).
+  // before SwiGLU, fused SwiGLU output before down projection, or pre-O-proj
+  // attention output `[token_count, num_q_heads * head_dim]`).
   std::uint32_t secondary_cols = 0;
   Encoding secondary_encoding = Encoding::kBF16;
   std::span<const std::byte> secondary_output;
+  // Optional prepared query tensor (`token_count * prepared_q_cols * 2` bytes,
+  // BF16 post-norm and post-RoPE) for attention segments; empty otherwise.
+  std::uint32_t prepared_q_cols = 0;
+  std::span<const std::byte> prepared_q_bf16;
   // For scheduler-shaped `kProjectAndSample` submissions: ordered `turn_id`
   // corresponding to each projected row `[0, token_count)` in `primary_output`
   // after excluding turns with `uses_retained_logits == true`. Empty for
@@ -98,6 +143,33 @@ struct MetalExecutionOptions {
   // command buffer, argument table, and planned shared param/token slices).
   // Zero selects `std::max<std::uint32_t>(2, max_in_flight_submissions)`.
   std::uint32_t command_slots = 0;
+  // Scopes configuration to either full-model coverage (`kFullModel`) or the
+  // implemented family-agnostic Metal 4 attention segment.
+  ExecutionScope execution_scope = ExecutionScope::kFullModel;
+  // Target resolved layer index when `execution_scope` selects an attention
+  // segment (`kEmbeddingToAttentionLayer` requires layer 0).
+  std::uint32_t attention_layer_index = 0;
+  // Paged decode attention policy resolved at configuration time.
+  AttentionDecodeMode attention_decode_mode = AttentionDecodeMode::kDefault;
+  // KV cache plane encoding (`kBF16` or `kF16`) and storage access mode
+  // (`kPrivateGpu` or `kSharedCpuGpu`) for paged KV attention segments,
+  // preserving compatibility with shared/staged ANE-to-Metal cache layouts.
+  Encoding kv_cache_encoding = Encoding::kBF16;
+  runtime::CacheStorageAccess kv_cache_access =
+      runtime::CacheStorageAccess::kPrivateGpu;
+  // For `kAttentionLayer`: number of BF16 hidden input rows reserved in the
+  // planned read-only input buffer (`0` defaults to `max_batch_tokens`). Must
+  // be `>= max_batch_tokens` when non-zero.
+  std::uint32_t attention_input_rows = 0;
+  // When true, places the attention segment's final projected output buffers in
+  // CPU-visible shared storage so `AttentionSegmentRunner` can copy completed
+  // output slices into `AttentionSegmentRequest::output_bf16` while holding the
+  // exclusive output lease. Defaults to `false` (private GPU storage with zero
+  // readback overhead).
+  bool share_attention_output_buffer = false;
+  // Optional partition cap for split-KV decode (`0` lets configuration select
+  // the planned split count from geometry and budget).
+  std::uint32_t split_kv_partitions = 0;
 #ifdef METALLM_DIAGNOSTICS
   DiagnosticSegment diagnostic_segment = DiagnosticSegment::kNone;
   // For external-activation linear segments: total input rows staged in the
@@ -195,6 +267,120 @@ Result<std::shared_ptr<const inference::BatchExecutor>>
 create_metal_batch_executor(
     std::shared_ptr<const runtime::PreparedModel> prepared_model,
     MetalExecutorOptions options = {});
+
+// Row descriptor for one sequence participating in a scoped Metal 4 attention
+// segment execution (`AttentionSegmentRunner`).
+// Invariants:
+//  - `slot_index` is the active worker slot (`< max_sequences`) and must be
+//    unique among rows in one request.
+//  - For `ExecutionScope::kEmbeddingToAttentionLayer`, `input_tokens.size()`
+//    must equal `valid_tokens`.
+//  - For `ExecutionScope::kAttentionLayer`, inputs are read from staged rows in
+//    the prepared model's input buffer
+//    (`AttentionSegmentRunner::write_input_rows`).
+//  - `page_table` covers all visible and newly written logical pages starting
+//    at `page_table_base_logical_page`. A nonzero version and backing ID
+//    identify immutable table contents. Change the version on each edit,
+//    or leave it zero to submit an unversioned table.
+//  - `pending_copies` lists any copy-on-write partial-tail copies required
+//    before reads/writes execute on this submission.
+struct AttentionSegmentRow {
+  std::uint64_t turn_id = 0;
+  std::uint32_t slot_index = 0;
+  std::uint64_t backing_id = 0;
+  std::uint64_t start_position = 0;
+  std::uint32_t valid_tokens = 0;
+  std::uint32_t padded_tokens = 0;
+  std::uint64_t earliest_retained_token = 0;
+  std::uint64_t page_table_base_logical_page = 0;
+  std::uint64_t page_table_version = 0;
+  std::span<const std::uint32_t> input_tokens;
+  std::span<const std::uint32_t> page_table;
+  std::span<const inference::BatchStateCopy> pending_copies;
+};
+
+// Scoped execution request for `AttentionSegmentRunner`.
+// Invariants:
+//  - `phase` must be `ExecutionPhase::kPrefill` or `ExecutionPhase::kDecode`.
+//  - Decode requests require every row to have `valid_tokens <= 1`.
+//  - `output_bf16`, when non-empty, requires `share_attention_output_buffer`
+//    and must equal `total_valid_tokens * hidden_size * 2` bytes; completed
+//    output rows are copied while the submission's exclusive output lease is
+//    still held, before releasing that lease for reuse.
+struct AttentionSegmentRequest {
+  runtime::ExecutionPhase phase = runtime::ExecutionPhase::kPrefill;
+  std::span<const AttentionSegmentRow> rows;
+  std::span<std::byte> output_bf16;
+};
+
+// Asynchronous completion callback for `AttentionSegmentRunner::submit`.
+// Invoked once per accepted submission after GPU completion and any requested
+// `output_bf16` copy finish.
+using AttentionSegmentCallback = void (*)(void* ctx,
+                                          const Result<void>& status) noexcept;
+
+// Scoped production runner for a prepared Metal 4 attention segment
+// (`ExecutionScope::kAttentionLayer` or `kEmbeddingToAttentionLayer`).
+// Executes planned prefill (`select_prefill_schedule`) and decode
+// (`decode_schedule`) batches through the bound `BatchExecutor` using
+// production schedule-bound scratch lease acquisition,
+// `PreparedModel::ActiveUse` lifetime pinning, and concurrent in-flight slot
+// isolation without fabricating full-model tokens or confirmed cache
+// generations. Invariants:
+//  - Refuses non-attention `PreparedModel`s.
+//  - Prefill requests exclusively acquire `ExecutionPhase::kPrefill` leases
+//    referenced by `plan().select_prefill_schedule(0)`.
+//  - Decode requests exclusively acquire `ExecutionPhase::kDecode` leases
+//    referenced by `plan().decode_schedule()`.
+//  - Never binds prefill leases for decode or violates
+//  `prefill_decode_overlap`.
+//  - Destructor drains all in-flight GPU work before releasing resources.
+//  - Steady-state `write_input_rows()`, `execute()`, and `submit()` perform
+//    zero metallm heap or device backing allocations.
+class AttentionSegmentRunner {
+ public:
+  struct State;
+
+  static Result<std::shared_ptr<AttentionSegmentRunner>> create(
+      std::shared_ptr<const runtime::PreparedModel> prepared_model,
+      MetalExecutorOptions options = {});
+
+  ~AttentionSegmentRunner();
+  AttentionSegmentRunner(const AttentionSegmentRunner&) = delete;
+  AttentionSegmentRunner& operator=(const AttentionSegmentRunner&) = delete;
+
+  // Copies BF16 hidden input rows into the planned CPU-visible input buffer of
+  // an `ExecutionScope::kAttentionLayer` model starting at `start_row`.
+  // Returns kBusy while a submission can read the shared input buffer.
+  Result<void> write_input_rows(
+      std::uint32_t start_row,
+      std::span<const std::byte> rows_bf16) const noexcept;
+
+  // Executes one scoped prefill or decode request synchronously on the real
+  // planned schedule and scratch leases, waiting on commit feedback (no
+  // device-wide wait).
+  Result<void> execute(const AttentionSegmentRequest& request) const;
+
+  // Submits one scoped prefill or decode request asynchronously on the real
+  // planned schedule and scratch leases, supporting up to
+  // `max_in_flight_submissions()` concurrent overlapping submissions on
+  // disjoint leases. On refusal, returns an Error without invoking
+  // `on_complete`. On acceptance, invokes `on_complete(ctx, status)` once.
+  // Keep the runner, output storage and callback context alive through
+  // completion. Input spans are consumed before submit returns. Concurrent
+  // submissions must own disjoint writable KV pages and worker slots.
+  Result<void> submit(const AttentionSegmentRequest& request,
+                      AttentionSegmentCallback on_complete,
+                      void* ctx) const noexcept;
+
+  std::uint32_t max_in_flight_submissions() const noexcept;
+
+  explicit AttentionSegmentRunner(std::shared_ptr<State> state);
+
+ private:
+  friend struct State;
+  std::shared_ptr<State> state_;
+};
 
 // Zero-copy interior view into a Metal-owned shared FP16 cache plane for
 // direct Core ML / ANE prefill output over a contiguous reserved page run.

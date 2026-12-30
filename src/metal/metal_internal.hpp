@@ -56,11 +56,13 @@ inline OwnedMtl<MTL::Buffer> alloc_mtl_buffer(
   return own_mtl(device.newBuffer(bytes, options));
 }
 
-// Bumped to v4 for scheduler-shaped vocabulary projection handoff leases.
-inline constexpr std::uint32_t kBindingAbiVersion = 3;
-inline constexpr std::uint32_t kDispatchProgramFormatVersion = 4;
-inline constexpr std::uint32_t kImplementationVersion = 4;
+// Bumped to v6 for phase-scoped prefill/decode attention scratch bindings.
+inline constexpr std::uint32_t kBindingAbiVersion = 5;
+inline constexpr std::uint32_t kDispatchProgramFormatVersion = 6;
+inline constexpr std::uint32_t kImplementationVersion = 6;
 inline constexpr std::uint32_t kMaxHandoffBatchRows = 1024;
+inline constexpr std::uint32_t kMaxAttentionBatchRows = 256;
+inline constexpr std::uint32_t kMaxCowCopiesPerSubmission = 64;
 
 // Function constant indices shared with `src/metal/kernels/*.metal`.
 inline constexpr std::uint32_t kFcHiddenSize = 0;
@@ -70,6 +72,20 @@ inline constexpr std::uint32_t kFcThreadsPerGroup = 2;
 inline constexpr std::uint32_t kFcOutputF32 = 3;
 inline constexpr std::uint32_t kFcRoundGateUpBf16 = 4;
 inline constexpr std::uint32_t kFcUseRowIndices = 5;
+
+// Function constant indices for `src/metal/kernels/attention.metal`.
+inline constexpr std::uint32_t kFcAttnNumQHeads = 0;
+inline constexpr std::uint32_t kFcAttnNumKvHeads = 1;
+inline constexpr std::uint32_t kFcAttnHeadDim = 2;
+inline constexpr std::uint32_t kFcAttnRopeDim = 3;
+inline constexpr std::uint32_t kFcAttnRopeFreqDim = 4;
+inline constexpr std::uint32_t kFcAttnQNormKind = 5;
+inline constexpr std::uint32_t kFcAttnKNormKind = 6;
+inline constexpr std::uint32_t kFcAttnVNormKind = 7;
+inline constexpr std::uint32_t kFcAttnKvEncoding = 8;
+inline constexpr std::uint32_t kFcAttnPageTokens = 9;
+inline constexpr std::uint32_t kFcAttnThreadsPerGroup = 10;
+inline constexpr std::uint32_t kFcAttnQueriesPerSimd = 11;
 
 // Argument-table buffer binding indices for `embedding_rmsnorm.metal`.
 inline constexpr std::uint32_t kBindingParams = 0;
@@ -86,9 +102,9 @@ inline constexpr std::uint32_t kLinearBindingOutput = 2;
 inline constexpr std::uint32_t kLinearBindingParams = 3;
 inline constexpr std::uint32_t kLinearBindingRowIndices = 4;
 
-inline constexpr std::uint32_t kMaxBufferBindings = 8;
+inline constexpr std::uint32_t kMaxBufferBindings = 12;
 inline constexpr std::uint32_t kParamsSliceBytes = 256;
-inline constexpr std::uint32_t kMaxDispatchesPerSubmission = 4;
+inline constexpr std::uint32_t kMaxDispatchesPerSubmission = 16;
 inline constexpr std::uint32_t kCommandSlotParamsBytes =
     kParamsSliceBytes * kMaxDispatchesPerSubmission;
 
@@ -142,10 +158,61 @@ struct alignas(16) LinearDispatchParams {
 };
 static_assert(sizeof(LinearDispatchParams) == 16);
 
+// Exact host mirrors of structs in `attention.metal`.
+struct alignas(8) AttentionRowMeta {
+  std::uint32_t token_offset = 0;
+  std::uint32_t valid_tokens = 0;
+  std::uint32_t start_position = 0;
+  std::uint32_t kv_length = 0;
+  std::uint32_t visible_start = 0;
+  std::uint32_t page_table_offset = 0;
+  std::uint32_t page_table_base_page = 0;
+  std::uint32_t page_table_length = 0;
+};
+static_assert(sizeof(AttentionRowMeta) == 32);
+
+struct alignas(8) AttentionTokenMeta {
+  std::uint32_t row_index = 0;
+  std::uint32_t abs_position = 0;
+};
+static_assert(sizeof(AttentionTokenMeta) == 8);
+
+struct alignas(16) AttentionDispatchParams {
+  std::uint32_t total_tokens = 0;
+  std::uint32_t num_rows = 0;
+  std::uint32_t qkv_stride = 0;
+  std::uint32_t k_offset_in_qkv = 0;
+  std::uint32_t v_offset_in_qkv = 0;
+  std::uint32_t q_stride = 0;
+  std::uint32_t out_stride = 0;
+  std::uint32_t num_splits = 1;
+  float scale = 0.0F;
+  float q_norm_eps = 0.0F;
+  float k_norm_eps = 0.0F;
+  float v_norm_eps = 0.0F;
+  float rope_theta = 0.0F;
+  std::uint32_t sliding_window = 0;
+  std::uint32_t write_kv = 1;
+  std::uint32_t max_row_tokens = 0;
+  std::uint64_t k_page_stride_bytes = 0;
+  std::uint64_t k_row_stride_bytes = 0;
+  std::uint64_t v_page_stride_bytes = 0;
+  std::uint64_t v_row_stride_bytes = 0;
+};
+static_assert(sizeof(AttentionDispatchParams) == 96);
+
+inline constexpr std::uint32_t kAttnNormNone = 0U;
+inline constexpr std::uint32_t kAttnNormRms = 1U;
+inline constexpr std::uint32_t kAttnNormUnscaled = 2U;
+
+inline constexpr std::uint32_t kAttnKvEncF16 = 1U;
+inline constexpr std::uint32_t kAttnKvEncBF16 = 2U;
+
 enum class SegmentExecutionMode : std::uint8_t {
   kProduction = 0,
   kDiagnosticSegment = 1,
   kBenchmarkSegment = 2,
+  kScopedAttentionSegment = 3,
 };
 
 enum class SegmentWorkloadKind : std::uint8_t {
@@ -160,7 +227,14 @@ enum class SegmentWorkloadKind : std::uint8_t {
   kQwen3Layer0FusedSwiGluToDown = 8,
   kQwen3Layer0Down = 9,
   kQwen3TiedVocabulary = 10,
+  kLayerAttention = 11,
+  kEmbeddingToLayerAttention = 12,
 };
+
+inline bool workload_is_attention(SegmentWorkloadKind kind) noexcept {
+  return kind == SegmentWorkloadKind::kLayerAttention ||
+         kind == SegmentWorkloadKind::kEmbeddingToLayerAttention;
+}
 
 inline bool workload_uses_external_input(SegmentWorkloadKind kind) noexcept {
   switch (kind) {
@@ -172,10 +246,12 @@ inline bool workload_uses_external_input(SegmentWorkloadKind kind) noexcept {
     case SegmentWorkloadKind::kQwen3Layer0FusedSwiGluToDown:
     case SegmentWorkloadKind::kQwen3Layer0Down:
     case SegmentWorkloadKind::kQwen3TiedVocabulary:
+    case SegmentWorkloadKind::kLayerAttention:
       return true;
     case SegmentWorkloadKind::kNone:
     case SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm:
     case SegmentWorkloadKind::kQwen3EmbeddingToLayer0Qkv:
+    case SegmentWorkloadKind::kEmbeddingToLayerAttention:
       return false;
   }
   return false;
@@ -183,7 +259,8 @@ inline bool workload_uses_external_input(SegmentWorkloadKind kind) noexcept {
 
 inline bool workload_produces_embed_norm(SegmentWorkloadKind kind) noexcept {
   return kind == SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm ||
-         kind == SegmentWorkloadKind::kQwen3EmbeddingToLayer0Qkv;
+         kind == SegmentWorkloadKind::kQwen3EmbeddingToLayer0Qkv ||
+         kind == SegmentWorkloadKind::kEmbeddingToLayerAttention;
 }
 
 struct SegmentConfigOptions {
@@ -196,12 +273,16 @@ struct SegmentConfigOptions {
   bool use_row_indices = false;
   bool use_handoff_leases = false;
   bool minimal_legal_backing = false;
+  std::uint32_t attention_queries_per_simd_override = 0;
+  std::uint32_t attention_prefill_variant_override = 0;
+  std::uint32_t split_kv_min_context_override = 0;
 };
 
 enum class KernelOpPattern : std::uint8_t {
   kTokenEmbeddingGather,
   kPreAttentionRmsNorm,
   kFusedTokenEmbeddingAndPreAttentionRmsNorm,
+  kDenseLinearGeneral,
   kDenseLinearVector,
   kDenseLinearSplitKVector,
   kDenseLinearTensorOps,
@@ -209,6 +290,18 @@ enum class KernelOpPattern : std::uint8_t {
   kFusedGateUpSwiGluTensorOps,
   kSwiGluActivation,
   kGatherRows,
+  kAttentionHeadRmsNorm,
+  kAttentionRope,
+  kAttentionKvWritePaged,
+  kAttentionPrepFused,
+  kAttentionPrefillGeneral,
+  kAttentionPrefillTiled,
+  kAttentionDecodeSinglePassGeneral,
+  kAttentionDecodeSinglePassGrouped,
+  kAttentionDecodeSplitKvGeneral,
+  kAttentionDecodeSplitKvGrouped,
+  kAttentionDecodeSplitMerge,
+  kCachePartialPageCopy,
 };
 
 enum class ProjectionRole : std::uint8_t {
@@ -307,6 +400,81 @@ Result<std::vector<SelectedLinearRange>> select_linear_row_ranges(
     const runtime::DeviceCapabilities& device,
     benchmark_internal::BenchmarkLinearVariant variant_override);
 
+struct AttentionLayerFacts {
+  std::uint32_t layer_index = 0;
+  std::uint32_t hidden_size = 0;
+  std::uint32_t vocab_size = 0;
+  std::uint32_t num_q_heads = 0;
+  std::uint32_t num_kv_heads = 0;
+  std::uint32_t head_dim = 0;
+  std::uint32_t q_dim = 0;
+  std::uint32_t kv_dim = 0;
+  std::uint32_t rope_dim = 0;
+  std::uint32_t rope_freq_dim = 0;
+  std::uint32_t q_norm_kind = kAttnNormNone;
+  std::uint32_t k_norm_kind = kAttnNormNone;
+  std::uint32_t v_norm_kind = kAttnNormNone;
+  float attention_scale = 0.0F;
+  float q_norm_eps = 0.0F;
+  float k_norm_eps = 0.0F;
+  float v_norm_eps = 0.0F;
+  float rope_theta = 0.0F;
+  std::uint32_t sliding_window = 0;
+  bool value_reuses_key_projection = false;
+  bool is_kv_producer = true;
+  std::uint32_t kv_state_id = 0;
+  std::uint32_t kv_owner_id = 0;
+
+  // Optional embedding + layer-0 input norm facts (populated for
+  // kEmbeddingToLayerAttention).
+  bool has_embed_norm = false;
+  float input_norm_eps = 0.0F;
+  std::uint32_t embed_binding_index = UINT32_MAX;
+  std::uint32_t input_norm_binding_index = UINT32_MAX;
+  std::uint32_t embed_op_id = 0;
+  std::uint32_t input_norm_op_id = 0;
+
+  std::uint32_t q_binding_index = UINT32_MAX;
+  std::uint32_t k_binding_index = UINT32_MAX;
+  std::uint32_t v_binding_index = UINT32_MAX;
+  std::uint32_t o_binding_index = UINT32_MAX;
+  std::uint32_t q_norm_binding_index = UINT32_MAX;
+  std::uint32_t k_norm_binding_index = UINT32_MAX;
+  std::uint32_t attn_op_id = 0;
+};
+
+// Family-agnostic validation of an attention layer from resolved model
+// semantics (norms, RoPE, mask, state layout, and BF16 projection weights).
+Result<AttentionLayerFacts> validate_attention_layer_model(
+    const models::ResolvedModel& model,
+    const runtime::DeviceCapabilities* device,
+    const SegmentConfigOptions& config);
+
+// Chooses attention kernel policies (decode query grouping, split-KV
+// threshold, prefill tiling) from geometry, device, and options.
+struct AttentionKernelChoice {
+  const KernelEntry* prep_fused = nullptr;
+  const KernelEntry* prep_norm = nullptr;
+  const KernelEntry* prep_rope = nullptr;
+  const KernelEntry* prep_kv_write = nullptr;
+  const KernelEntry* prefill_kernel = nullptr;
+  std::uint32_t prefill_tile_q = 4;
+  const KernelEntry* decode_single_kernel = nullptr;
+  const KernelEntry* decode_split_kernel = nullptr;
+  const KernelEntry* decode_merge_kernel = nullptr;
+  const KernelEntry* cow_copy_kernel = nullptr;
+  bool use_fused_prep = false;
+  std::uint32_t decode_queries_per_simd = 1;
+  std::uint32_t decode_threads_per_group = 128;
+  std::uint32_t max_split_partitions = 1;
+  std::uint32_t split_min_context = 0;
+  std::uint32_t split_max_active_rows = 0;
+};
+
+Result<AttentionKernelChoice> select_attention_kernels(
+    const AttentionLayerFacts& facts, const runtime::DeviceCapabilities& device,
+    const runtime::ShapeEnvelope& shape, const SegmentConfigOptions& config);
+
 // Validates hardware support, Qwen3 BF16 model facts, logical graph op
 // provenance, and production full-coverage honesty WITHOUT fabricating any
 // shape envelope. Used by `requirements()` and `bind_program_asset()`.
@@ -346,19 +514,34 @@ struct PipelineSpec {
   std::string pipeline_key;
   std::string entry_point;
   // Typed configuration-time function constants:
-  //  - `input_dim` -> FC 0 (`kHiddenSize` / `kInputDim`)
-  //  - `output_dim` -> FC 1 (`kOutputDim`, used by linear/SwiGLU kernels)
-  //  - `threads_per_group` -> FC 2 (`kThreadsPerGroup`)
-  //  - `output_f32` -> FC 3 (`kOutputF32`, linear/SwiGLU kernels)
-  //  - `round_gate_up_bf16` -> FC 4 (`kRoundGateUpBf16`, linear/SwiGLU kernels)
-  //  - `use_row_indices` -> FC 5 (`kUseRowIndices`, linear vector kernels)
+  //  - When `has_no_constants`: kernel has no function constants (e.g. cache
+  //    partial-page copy).
+  //  - When `has_attention_constants`: FC 0..11 from `attention.metal`.
+  //  - Otherwise: `input_dim` -> FC 0, `threads_per_group` -> FC 2, plus
+  //    `output_dim` / `output_f32` / `round_gate_up_bf16` / `use_row_indices`
+  //    when `has_linear_constants` is true.
   std::uint32_t input_dim = 0;
   std::uint32_t output_dim = 0;
   std::uint32_t threads_per_group = 256;
   bool has_linear_constants = false;
+  bool has_attention_constants = false;
+  bool has_no_constants = false;
   bool output_f32 = false;
   bool round_gate_up_bf16 = true;
   bool use_row_indices = false;
+  // Attention specialization constants (when `has_attention_constants` is
+  // true):
+  std::uint32_t attn_num_q_heads = 0;
+  std::uint32_t attn_num_kv_heads = 0;
+  std::uint32_t attn_head_dim = 0;
+  std::uint32_t attn_rope_dim = 0;
+  std::uint32_t attn_rope_freq_dim = 0;
+  std::uint32_t attn_q_norm_kind = 0;
+  std::uint32_t attn_k_norm_kind = 0;
+  std::uint32_t attn_v_norm_kind = 0;
+  std::uint32_t attn_kv_encoding = kAttnKvEncBF16;
+  std::uint32_t attn_page_tokens = 16;
+  std::uint32_t attn_queries_per_simd = 1;
   std::uint64_t required_threadgroup_memory_bytes = 0;
   bool multiple_of_execution_width = true;
 };
@@ -369,6 +552,8 @@ enum class DispatchStepKind : std::uint8_t {
   kFusedEmbeddingRmsNorm = 2,
   kDenseLinear = 3,
   kSwiGluActivation = 4,
+  kAttentionPrep = 5,
+  kAttentionCore = 6,
 };
 
 enum class StepBufferSlot : std::uint8_t {
@@ -379,6 +564,86 @@ enum class StepBufferSlot : std::uint8_t {
   kSecondaryOut = 4,
   kExternalInput = 5,
   kGatheredInput = 6,
+  kAttnQkvScratch = 7,
+  kAttnQScratch = 8,
+  kAttnOutScratch = 9,
+};
+
+struct AttentionProgramMeta {
+  bool enabled = false;
+  std::uint32_t layer_index = 0;
+  std::uint32_t num_q_heads = 0;
+  std::uint32_t num_kv_heads = 0;
+  std::uint32_t head_dim = 0;
+  std::uint32_t rope_dim = 0;
+  std::uint32_t rope_freq_dim = 0;
+  std::uint32_t q_norm_kind = kAttnNormNone;
+  std::uint32_t k_norm_kind = kAttnNormNone;
+  std::uint32_t v_norm_kind = kAttnNormNone;
+  float attention_scale = 0.0F;
+  float q_norm_eps = 0.0F;
+  float k_norm_eps = 0.0F;
+  float v_norm_eps = 0.0F;
+  float rope_theta = 0.0F;
+  std::uint32_t sliding_window = 0;
+  std::uint32_t page_tokens = 16;
+  Encoding kv_encoding = Encoding::kBF16;
+  runtime::CacheStorageAccess kv_access =
+      runtime::CacheStorageAccess::kPrivateGpu;
+  bool value_reuses_key_projection = false;
+  bool is_kv_producer = true;
+  std::uint32_t kv_state_id = 0;
+  std::uint32_t kv_owner_id = 0;
+  std::uint32_t q_norm_binding_index = UINT32_MAX;
+  std::uint32_t k_norm_binding_index = UINT32_MAX;
+  std::uint32_t max_sequences = 1;
+  std::uint32_t max_decode_tokens = 1;
+  std::uint32_t max_context_tokens = 0;
+  std::uint32_t max_pages_per_seq = 0;
+  AttentionDecodeMode decode_mode = AttentionDecodeMode::kDefault;
+  std::uint32_t decode_queries_per_simd = 1;
+  std::uint32_t max_split_kv_partitions = 1;
+  std::uint32_t split_kv_min_context = 0;
+  std::uint32_t split_kv_max_active_rows = 0;
+  bool share_output_buffer = false;
+
+  std::uint32_t cow_copy_pipeline_id = UINT32_MAX;
+  std::uint32_t prep_fused_pipeline_id = UINT32_MAX;
+  std::uint32_t prep_norm_pipeline_id = UINT32_MAX;
+  std::uint32_t prep_rope_pipeline_id = UINT32_MAX;
+  std::uint32_t prep_kv_write_pipeline_id = UINT32_MAX;
+  std::uint32_t prefill_pipeline_id = UINT32_MAX;
+  std::uint32_t prefill_tile_q = 4;
+  std::uint32_t decode_single_pipeline_id = UINT32_MAX;
+  std::uint32_t decode_split_pipeline_id = UINT32_MAX;
+  std::uint32_t decode_merge_pipeline_id = UINT32_MAX;
+
+  // Prefill-phase working and staging buffers (bound by `prefill_schedule`).
+  std::vector<std::uint32_t> qkv_scratch_buffer_ids;
+  std::vector<std::uint32_t> q_scratch_buffer_ids;
+  std::vector<std::uint32_t> k_tmp_buffer_ids;
+  std::vector<std::uint32_t> v_tmp_buffer_ids;
+  std::vector<std::uint32_t> attn_out_buffer_ids;
+  std::vector<std::uint32_t> attn_meta_buffer_ids;
+
+  // Decode-phase working, split-KV, and staging buffers (bound by
+  // `decode_schedule`). Split-KV buffers exist ONLY in decode.
+  std::vector<std::uint32_t> decode_residual_buffer_ids;
+  std::vector<std::uint32_t> decode_norm_out_buffer_ids;
+  std::vector<std::uint32_t> decode_primary_out_buffer_ids;
+  std::vector<std::uint32_t> decode_qkv_scratch_buffer_ids;
+  std::vector<std::uint32_t> decode_q_scratch_buffer_ids;
+  std::vector<std::uint32_t> decode_k_tmp_buffer_ids;
+  std::vector<std::uint32_t> decode_v_tmp_buffer_ids;
+  std::vector<std::uint32_t> decode_attn_out_buffer_ids;
+  std::vector<std::uint32_t> split_ms_buffer_ids;
+  std::vector<std::uint32_t> split_v_buffer_ids;
+  std::vector<std::uint32_t> decode_params_buffer_ids;
+  std::vector<std::uint32_t> decode_token_ids_buffer_ids;
+  std::vector<std::uint32_t> decode_gathered_input_buffer_ids;
+  std::vector<std::uint32_t> decode_attn_meta_buffer_ids;
+
+  std::uint32_t page_table_buffer_id = 0;
 };
 
 struct RowRangeVariant {
@@ -473,6 +738,7 @@ struct MetalDispatchProgram {
   std::vector<ProgramBufferSpec> buffers;
   std::vector<PipelineSpec> pipelines;
   std::vector<DispatchStepSpec> dispatches;
+  AttentionProgramMeta attention;
 };
 
 // Selects kernels ONCE for `(model, device, shape, config)` and builds physical
@@ -544,6 +810,9 @@ Result<OwnedMtl<MTL::Library>> load_bundled_metallib(MTL::Device& device);
 #ifdef METALLM_DIAGNOSTICS
 std::vector<std::uint64_t> query_metal_executor_allocator_sizes(
     const inference::BatchExecutor& executor);
+
+std::vector<std::uint64_t> query_attention_runner_allocator_sizes(
+    const AttentionSegmentRunner& runner);
 
 struct BoundLeaseTraceEntry {
   std::uint64_t submission_id = 0;

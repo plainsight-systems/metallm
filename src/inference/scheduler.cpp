@@ -93,26 +93,12 @@ std::optional<std::uint32_t> confirmed_prediction(
 
 bool ranges_overlap(const BatchScratchLease& a,
                     const BatchScratchLease& b) noexcept {
-  if (a.arena_id != b.arena_id) {
-    return false;
-  }
-  return a.offset < b.offset + b.size_bytes &&
-         b.offset < a.offset + a.size_bytes;
+  return scratch_leases_overlap(a, b);
 }
 
 bool schedule_references_buffer(const runtime::PhaseSchedule* schedule,
                                 std::uint32_t buffer_id) noexcept {
-  if (schedule == nullptr) {
-    return true;
-  }
-  for (const runtime::ScheduledStep& step : schedule->steps) {
-    for (const std::uint32_t bid : step.scratch_buffer_ids) {
-      if (bid == buffer_id) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return schedule_references_scratch_buffer(schedule, buffer_id);
 }
 
 bool placement_consumed_by_projection(const runtime::PhaseSchedule* schedule,
@@ -2727,65 +2713,88 @@ std::uint32_t HostScheduler::admit_waiting_locked(
   return admitted;
 }
 
-// --- Physical Scratch & Handoff Leases -------------------------------------
+// --- Shared Production Schedule-Bound Scratch Lease Pool -------------------
 
-bool HostScheduler::placement_range_free_locked(
-    std::uint32_t placement_idx, LeaseTagFilter filter) const noexcept {
-  const TrackedPlacement& cand = placements_[placement_idx];
-  for (std::size_t i = 0; i < placements_.size(); ++i) {
-    const TrackedPlacement& other = placements_[i];
+bool scratch_leases_overlap(const BatchScratchLease& a,
+                            const BatchScratchLease& b) noexcept {
+  if (a.arena_id != b.arena_id) {
+    return false;
+  }
+  return a.offset < b.offset + b.size_bytes &&
+         b.offset < a.offset + a.size_bytes;
+}
+
+bool schedule_references_scratch_buffer(const runtime::PhaseSchedule* schedule,
+                                        std::uint32_t buffer_id) noexcept {
+  if (schedule == nullptr) {
+    return true;
+  }
+  for (const runtime::ScheduledStep& step : schedule->steps) {
+    for (const std::uint32_t bid : step.scratch_buffer_ids) {
+      if (bid == buffer_id) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool placement_range_is_free(
+    std::span<const TrackedScratchPlacement> placements,
+    std::uint32_t placement_idx, PhaseLeaseTagFilter filter) noexcept {
+  const TrackedScratchPlacement& cand = placements[placement_idx];
+  for (std::size_t i = 0; i < placements.size(); ++i) {
+    const TrackedScratchPlacement& other = placements[i];
     if (other.owner_tag == 0 || other.owner_tag == filter.allowed_a ||
         other.owner_tag == filter.allowed_b) {
       continue;
     }
-    if (ranges_overlap(cand.lease, other.lease)) {
+    if (scratch_leases_overlap(cand.lease, other.lease)) {
       return false;
     }
   }
   return true;
 }
 
-void HostScheduler::release_lease_tag_locked(std::uint64_t owner_tag) noexcept {
+void release_scratch_lease_tag(std::span<TrackedScratchPlacement> placements,
+                               std::uint64_t owner_tag) noexcept {
   if (owner_tag == 0) {
     return;
   }
-  for (TrackedPlacement& p : placements_) {
+  for (TrackedScratchPlacement& p : placements) {
     if (p.owner_tag == owner_tag) {
       p.owner_tag = 0;
     }
   }
 }
 
-void HostScheduler::retire_turn_handoff_locked(ActiveTurn& turn) noexcept {
-  if (turn.handoff_owner_tag != 0) {
-    release_lease_tag_locked(turn.handoff_owner_tag);
-    turn.handoff_owner_tag = 0;
-  }
-  turn.held_handoff_count = 0;
-  turn.held_output_handoff_placement.reset();
-}
-
-bool HostScheduler::acquire_phase_leases_locked(
-    runtime::ExecutionPhase phase, runtime::ExecutionTarget target,
-    const runtime::PhaseSchedule* schedule, LeaseTagFilter filter,
-    std::vector<std::uint32_t>& out_indices,
-    std::vector<BatchScratchLease>& out_leases, bool optional_if_none) {
-  const std::size_t rollback_mark = out_indices.size();
-  auto rollback = [&]() noexcept {
-    while (out_indices.size() > rollback_mark) {
-      placements_[out_indices.back()].owner_tag = 0;
+bool acquire_phase_scratch_leases(std::span<TrackedScratchPlacement> placements,
+                                  runtime::ExecutionPhase phase,
+                                  runtime::ExecutionTarget target,
+                                  const runtime::PhaseSchedule* schedule,
+                                  PhaseLeaseTagFilter filter,
+                                  std::vector<std::uint32_t>& out_indices,
+                                  std::vector<BatchScratchLease>& out_leases,
+                                  bool optional_if_none) {
+  // Each phase appends to the submission's existing leases. Initialization
+  // reserves one entry per placement, including handoff and projection.
+  const std::size_t rollback_idx = out_indices.size();
+  const std::size_t rollback_lease = out_leases.size();
+  auto rollback = [&]() {
+    while (out_indices.size() > rollback_idx) {
+      placements[out_indices.back()].owner_tag = 0;
       out_indices.pop_back();
     }
-    while (out_leases.size() > rollback_mark) {
+    while (out_leases.size() > rollback_lease) {
       out_leases.pop_back();
     }
   };
 
   std::array<bool, 5> role_present{};
   bool any_matching = false;
-  for (const TrackedPlacement& p : placements_) {
+  for (const TrackedScratchPlacement& p : placements) {
     if (p.lease.phase == phase && p.lease.target == target &&
-        schedule_references_buffer(schedule, p.lease.buffer_id)) {
+        schedule_references_scratch_buffer(schedule, p.lease.buffer_id)) {
       const auto r_idx = static_cast<std::size_t>(p.lease.role);
       if (r_idx < role_present.size()) {
         role_present[r_idx] = true;
@@ -2805,10 +2814,10 @@ bool HostScheduler::acquire_phase_leases_locked(
     std::uint32_t min_slot = 0;
     std::uint32_t max_slot = 0;
     bool first = true;
-    for (const TrackedPlacement& p : placements_) {
+    for (const TrackedScratchPlacement& p : placements) {
       if (p.lease.phase == phase && p.lease.target == target &&
           p.lease.role == role &&
-          schedule_references_buffer(schedule, p.lease.buffer_id)) {
+          schedule_references_scratch_buffer(schedule, p.lease.buffer_id)) {
         if (first) {
           min_slot = p.lease.slot_index;
           max_slot = p.lease.slot_index;
@@ -2824,13 +2833,15 @@ bool HostScheduler::acquire_phase_leases_locked(
     for (std::uint32_t slot = min_slot; slot <= max_slot; ++slot) {
       bool slot_exists = false;
       bool slot_ok = true;
-      for (std::uint32_t i = 0; i < placements_.size(); ++i) {
-        const TrackedPlacement& p = placements_[i];
+      std::size_t slot_count = 0;
+      for (std::uint32_t i = 0; i < placements.size(); ++i) {
+        const TrackedScratchPlacement& p = placements[i];
         if (p.lease.phase == phase && p.lease.target == target &&
             p.lease.role == role && p.lease.slot_index == slot &&
-            schedule_references_buffer(schedule, p.lease.buffer_id)) {
+            schedule_references_scratch_buffer(schedule, p.lease.buffer_id)) {
           slot_exists = true;
-          if (!placement_range_free_locked(i, filter)) {
+          ++slot_count;
+          if (!placement_range_is_free(placements, i, filter)) {
             slot_ok = false;
             break;
           }
@@ -2839,11 +2850,16 @@ bool HostScheduler::acquire_phase_leases_locked(
       if (!slot_exists || !slot_ok) {
         continue;
       }
-      for (std::uint32_t i = 0; i < placements_.size(); ++i) {
-        TrackedPlacement& p = placements_[i];
+      if (slot_count > out_indices.capacity() - out_indices.size() ||
+          slot_count > out_leases.capacity() - out_leases.size()) {
+        rollback();
+        return false;
+      }
+      for (std::uint32_t i = 0; i < placements.size(); ++i) {
+        TrackedScratchPlacement& p = placements[i];
         if (p.lease.phase == phase && p.lease.target == target &&
             p.lease.role == role && p.lease.slot_index == slot &&
-            schedule_references_buffer(schedule, p.lease.buffer_id)) {
+            schedule_references_scratch_buffer(schedule, p.lease.buffer_id)) {
           p.owner_tag = filter.owner_tag;
           out_indices.push_back(i);
           out_leases.push_back(p.lease);
@@ -2858,6 +2874,36 @@ bool HostScheduler::acquire_phase_leases_locked(
     }
   }
   return true;
+}
+
+// --- Physical Scratch & Handoff Leases -------------------------------------
+
+bool HostScheduler::placement_range_free_locked(
+    std::uint32_t placement_idx, LeaseTagFilter filter) const noexcept {
+  return placement_range_is_free(placements_, placement_idx, filter);
+}
+
+void HostScheduler::release_lease_tag_locked(std::uint64_t owner_tag) noexcept {
+  release_scratch_lease_tag(placements_, owner_tag);
+}
+
+void HostScheduler::retire_turn_handoff_locked(ActiveTurn& turn) noexcept {
+  if (turn.handoff_owner_tag != 0) {
+    release_lease_tag_locked(turn.handoff_owner_tag);
+    turn.handoff_owner_tag = 0;
+  }
+  turn.held_handoff_count = 0;
+  turn.held_output_handoff_placement.reset();
+}
+
+bool HostScheduler::acquire_phase_leases_locked(
+    runtime::ExecutionPhase phase, runtime::ExecutionTarget target,
+    const runtime::PhaseSchedule* schedule, LeaseTagFilter filter,
+    std::vector<std::uint32_t>& out_indices,
+    std::vector<BatchScratchLease>& out_leases, bool optional_if_none) {
+  return acquire_phase_scratch_leases(placements_, phase, target, schedule,
+                                      filter, out_indices, out_leases,
+                                      optional_if_none);
 }
 
 bool HostScheduler::acquire_handoff_leases_locked(

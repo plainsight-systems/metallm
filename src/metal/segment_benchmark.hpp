@@ -31,6 +31,8 @@ enum class BenchmarkSegment : std::uint8_t {
   kQwen3Layer0FusedSwiGluToDown = 7,
   kQwen3Layer0Down = 8,
   kQwen3TiedVocabulary = 9,
+  kLayerAttention = 10,
+  kEmbeddingToLayerAttention = 11,
 };
 
 // Optional kernel family override for comparing vector vs TensorOps around
@@ -50,6 +52,15 @@ struct BenchmarkExecutionOptions {
   std::uint32_t external_input_rows = 0;
   bool use_row_indices = false;
   bool use_handoff_leases = false;
+  // Optional benchmark-only override for GQA queries-per-SIMD-group in decode
+  // (`0` lets configuration choose the planned default/tuned grouping).
+  std::uint32_t attention_queries_per_simd = 0;
+  // Optional benchmark-only override to force prefill tiled vs general kernel
+  // (`0` = default policy, `1` = force general, `2` = force tiled).
+  std::uint32_t attention_prefill_variant = 0;
+  // Optional benchmark-only override for split-KV minimum visible history
+  // threshold (`0` = use planned threshold / mode default).
+  std::uint32_t split_kv_min_context = 0;
 };
 
 struct BenchmarkExecutorOptions {
@@ -73,6 +84,13 @@ make_segment_benchmark_execution(BenchmarkExecutionOptions options);
 
 Result<std::shared_ptr<const inference::BatchExecutor>>
 create_segment_benchmark_executor(
+    std::shared_ptr<const runtime::PreparedModel> prepared_model,
+    BenchmarkExecutorOptions options = {});
+
+// Creates an `AttentionSegmentRunner` backed by the benchmark executor (with
+// GPU timing feedback) using real planned prefill/decode schedules and scratch
+// leases.
+Result<std::shared_ptr<AttentionSegmentRunner>> create_segment_benchmark_runner(
     std::shared_ptr<const runtime::PreparedModel> prepared_model,
     BenchmarkExecutorOptions options = {});
 

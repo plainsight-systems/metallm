@@ -36,12 +36,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -89,6 +91,7 @@ using metallm::metal::benchmark_internal::BenchmarkExecutorOptions;
 using metallm::metal::benchmark_internal::BenchmarkLinearVariant;
 using metallm::metal::benchmark_internal::BenchmarkSegment;
 using metallm::metal::benchmark_internal::create_segment_benchmark_executor;
+using metallm::metal::benchmark_internal::create_segment_benchmark_runner;
 using metallm::metal::benchmark_internal::make_segment_benchmark_execution;
 using metallm::metal::benchmark_internal::write_benchmark_handoff_row;
 
@@ -121,6 +124,28 @@ struct LinearComparisonSpec {
   std::vector<std::uint32_t> row_counts;
 };
 
+struct AttentionBenchCaseSpec {
+  std::string name;
+  std::string kind = "decode";  // "prefill" | "resumed_prefill" | "decode"
+  metallm::metal::ExecutionScope execution_scope =
+      metallm::metal::ExecutionScope::kEmbeddingToAttentionLayer;
+  KernelSelectionMode selection_mode = KernelSelectionMode::kFused;
+  metallm::metal::AttentionDecodeMode decode_mode =
+      metallm::metal::AttentionDecodeMode::kSinglePass;
+  metallm::Encoding kv_encoding = metallm::Encoding::kBF16;
+  metallm::runtime::CacheStorageAccess kv_access =
+      metallm::runtime::CacheStorageAccess::kPrivateGpu;
+  std::uint32_t split_kv_partitions = 0;
+  std::uint32_t queries_per_simd = 0;
+  std::uint32_t prefill_variant = 0;  // 0=default, 1=general, 2=tiled
+  std::uint32_t max_context = 16384;
+  std::uint32_t max_sequences = 8;
+  std::uint32_t max_batch_tokens = 512;
+  std::vector<std::uint32_t> active_rows = {1};
+  std::vector<std::uint32_t> token_counts = {1};
+  std::vector<std::uint32_t> history_lengths = {0};
+};
+
 struct WorkloadConfig {
   std::string name;
   std::string model_family;
@@ -136,6 +161,7 @@ struct WorkloadConfig {
   std::uint32_t command_slots = 2;
   std::vector<LinearCaseSpec> cases;
   std::vector<LinearComparisonSpec> comparisons;
+  std::vector<AttentionBenchCaseSpec> attention_cases;
 };
 
 bool parse_benchmark_segment(std::string_view name, BenchmarkSegment& out) {
@@ -659,6 +685,120 @@ bool load_workload_config(const std::filesystem::path& path,
     return false;
   }
   out.alternate_variant_order_by_block = *alt_b;
+
+  if (out.segment == "attention_suite") {
+    const auto* cases_v = parsed->find("attention_cases");
+    if (cases_v == nullptr || !cases_v->is_array() || cases_v->items.empty()) {
+      err = "attention_suite config requires non-empty attention_cases array";
+      return false;
+    }
+    auto parse_u32_vec_allow_zero =
+        [](const JsonValue* v, std::vector<std::uint32_t>& dst) -> bool {
+      if (v == nullptr || !v->is_array() || v->items.empty()) return false;
+      dst.clear();
+      for (const JsonValue& it : v->items) {
+        const auto n = it.as_uint64();
+        if (!n.has_value() || *n > UINT32_MAX) return false;
+        dst.push_back(static_cast<std::uint32_t>(*n));
+      }
+      return true;
+    };
+    for (const JsonValue& item : cases_v->items) {
+      if (!item.is_object()) {
+        err = "attention_cases item must be an object";
+        return false;
+      }
+      AttentionBenchCaseSpec ac;
+      const auto* nv = item.find("name");
+      if (nv == nullptr || nv->as_string() == nullptr) {
+        err = "attention_cases item missing name";
+        return false;
+      }
+      ac.name = *nv->as_string();
+      if (const auto* kv = item.find("kind");
+          kv != nullptr && kv->as_string() != nullptr) {
+        ac.kind = *kv->as_string();
+      }
+      if (const auto* scv = item.find("execution_scope");
+          scv != nullptr && scv->as_string() != nullptr) {
+        if (*scv->as_string() == "layer-attn") {
+          ac.execution_scope = metallm::metal::ExecutionScope::kAttentionLayer;
+        } else if (*scv->as_string() == "embed-layer-attn") {
+          ac.execution_scope =
+              metallm::metal::ExecutionScope::kEmbeddingToAttentionLayer;
+        } else {
+          err = "invalid attention execution_scope: " + *scv->as_string();
+          return false;
+        }
+      }
+      if (const auto* sv = item.find("selection_mode");
+          sv != nullptr && sv->as_string() != nullptr) {
+        if (*sv->as_string() == "standalone") {
+          ac.selection_mode = KernelSelectionMode::kStandalone;
+        } else if (*sv->as_string() == "fused") {
+          ac.selection_mode = KernelSelectionMode::kFused;
+        } else {
+          ac.selection_mode = KernelSelectionMode::kDefault;
+        }
+      }
+      if (const auto* dv = item.find("decode_mode");
+          dv != nullptr && dv->as_string() != nullptr) {
+        if (*dv->as_string() == "split-kv") {
+          ac.decode_mode = metallm::metal::AttentionDecodeMode::kSplitKv;
+        } else if (*dv->as_string() == "single-pass") {
+          ac.decode_mode = metallm::metal::AttentionDecodeMode::kSinglePass;
+        } else {
+          ac.decode_mode = metallm::metal::AttentionDecodeMode::kDefault;
+        }
+      }
+      if (const auto* ev = item.find("kv_encoding");
+          ev != nullptr && ev->as_string() != nullptr &&
+          *ev->as_string() == "f16") {
+        ac.kv_encoding = metallm::Encoding::kF16;
+        ac.kv_access = metallm::runtime::CacheStorageAccess::kSharedCpuGpu;
+      }
+      if (const auto* sp = item.find("split_kv_partitions"); sp != nullptr) {
+        if (const auto v = sp->as_uint64(); v.has_value()) {
+          ac.split_kv_partitions = static_cast<std::uint32_t>(*v);
+        }
+      }
+      if (const auto* qp = item.find("queries_per_simd"); qp != nullptr) {
+        if (const auto v = qp->as_uint64(); v.has_value()) {
+          ac.queries_per_simd = static_cast<std::uint32_t>(*v);
+        }
+      }
+      if (const auto* pv = item.find("prefill_variant");
+          pv != nullptr && pv->as_string() != nullptr) {
+        if (*pv->as_string() == "general") {
+          ac.prefill_variant = 1U;
+        } else if (*pv->as_string() == "tiled") {
+          ac.prefill_variant = 2U;
+        }
+      }
+      if (const auto* mc = item.find("max_context"); mc != nullptr) {
+        if (const auto v = mc->as_uint64(); v.has_value()) {
+          ac.max_context = static_cast<std::uint32_t>(*v);
+        }
+      }
+      if (const auto* ms = item.find("max_sequences"); ms != nullptr) {
+        if (const auto v = ms->as_uint64(); v.has_value()) {
+          ac.max_sequences = static_cast<std::uint32_t>(*v);
+        }
+      }
+      if (const auto* mb = item.find("max_batch_tokens"); mb != nullptr) {
+        if (const auto v = mb->as_uint64(); v.has_value()) {
+          ac.max_batch_tokens = static_cast<std::uint32_t>(*v);
+        }
+      }
+      (void)parse_u32_vec_allow_zero(item.find("active_rows"), ac.active_rows);
+      (void)parse_u32_vec_allow_zero(item.find("token_counts"),
+                                     ac.token_counts);
+      (void)parse_u32_vec_allow_zero(item.find("history_lengths"),
+                                     ac.history_lengths);
+      out.attention_cases.push_back(std::move(ac));
+    }
+    return true;
+  }
 
   if (out.segment == "linear_suite") {
     if (const auto* cases_v = parsed->find("cases");
@@ -1844,6 +1984,442 @@ int run_main(int argc, char** argv) {
   const std::uint64_t vocab = resolved_model->vocabulary_size;
   std::uint64_t rng_state = cfg.seed;
   std::uint64_t next_submission_id = 1;
+
+  if (cfg.segment == "attention_suite") {
+    struct AttnSamplePoint {
+      std::string case_name;
+      std::string kind;
+      std::string execution_scope;
+      std::string selection_mode;
+      std::string decode_mode;
+      std::string kv_encoding;
+      std::uint32_t split_kv_partitions = 0;
+      std::uint32_t queries_per_simd = 0;
+      std::uint32_t prefill_variant = 0;
+      std::uint32_t active_rows = 1;
+      std::uint32_t token_count = 1;
+      std::uint32_t history_len = 0;
+      std::uint32_t samples = 0;
+      double cold_submit_us = 0.0;
+      double cold_gpu_us = 0.0;
+      double cold_wall_us = 0.0;
+      double submit_p50_us = 0.0;
+      double submit_p95_us = 0.0;
+      double gpu_p50_us = 0.0;
+      double gpu_p95_us = 0.0;
+      double wall_p50_us = 0.0;
+      double wall_p95_us = 0.0;
+    };
+
+    auto pct = [](std::vector<double> v, double p) -> double {
+      if (v.empty()) return 0.0;
+      std::sort(v.begin(), v.end());
+      const double idx = p * static_cast<double>(v.size() - 1U);
+      const auto lo = static_cast<std::size_t>(std::floor(idx));
+      const auto hi = std::min(v.size() - 1U, lo + 1U);
+      const double frac = idx - static_cast<double>(lo);
+      return v[lo] * (1.0 - frac) + v[hi] * frac;
+    };
+
+    std::vector<AttnSamplePoint> points;
+    const std::stop_source stop;
+
+    std::cout << "Metal 4 Attention Suite (" << cfg.name << ", "
+              << live_dev->name << ", " << cfg.blocks << "x"
+              << cfg.submissions_per_block << " samples, "
+              << cfg.warmup_submissions << " warmups):\n";
+    std::cout << std::left << std::setw(28) << "Case" << std::right
+              << std::setw(5) << "Rows" << std::setw(6) << "Toks"
+              << std::setw(7) << "Hist" << std::setw(11) << "Sub p50"
+              << std::setw(11) << "GPU p50" << std::setw(11) << "GPU p95"
+              << std::setw(11) << "Wall p50" << std::setw(11) << "Cold GPU"
+              << "\n";
+
+    for (const AttentionBenchCaseSpec& ac : cfg.attention_cases) {
+      const bool layer_only = (ac.execution_scope ==
+                               metallm::metal::ExecutionScope::kAttentionLayer);
+      BenchmarkExecutionOptions beo{};
+      beo.base.execution_scope = ac.execution_scope;
+      beo.base.attention_layer_index = 0;
+      beo.base.selection_mode = ac.selection_mode;
+      beo.base.attention_decode_mode = ac.decode_mode;
+      beo.base.kv_cache_encoding = ac.kv_encoding;
+      beo.base.kv_cache_access = ac.kv_access;
+      beo.base.split_kv_partitions = ac.split_kv_partitions;
+      beo.base.max_in_flight_submissions = cfg.max_in_flight;
+      beo.base.command_slots = cfg.command_slots;
+      if (layer_only) {
+        beo.base.attention_input_rows = ac.max_batch_tokens;
+        beo.segment = BenchmarkSegment::kLayerAttention;
+      } else {
+        beo.segment = BenchmarkSegment::kEmbeddingToLayerAttention;
+      }
+      beo.attention_queries_per_simd = ac.queries_per_simd;
+      beo.attention_prefill_variant = ac.prefill_variant;
+      if (ac.decode_mode == metallm::metal::AttentionDecodeMode::kSplitKv) {
+        beo.split_kv_min_context = 1U;
+      }
+
+      auto impl = make_segment_benchmark_execution(beo);
+      metallm::runtime::ExecutionRegistry reg;
+      reg.add(impl);
+
+      metallm::runtime::WorkloadSettings ws{};
+      ws.worker_limit = ac.max_sequences;
+      ws.reserved_sessions = ac.max_sequences;
+      ws.max_batch_tokens = ac.max_batch_tokens;
+      ws.max_context_tokens = ac.max_context;
+      ws.cache_budget_bytes = 10ULL << 30U;
+      ws.ane_prefill = metallm::runtime::AnePrefillPolicy::kDisabled;
+
+      auto conf = metallm::runtime::configure_model(
+          *store, *resolved_model, *live_dev, reg, ws, stop.get_token());
+      if (!conf || !conf->plan.has_value()) {
+        std::cerr << "configure failed for " << ac.name << ": "
+                  << (conf ? conf->readiness.detail
+                           : std::string(conf.error().detail.view()))
+                  << "\n";
+        return 1;
+      }
+      metallm::runtime::ReservationLedger ledger(
+          live_dev->unified_memory_bytes,
+          live_dev->recommended_max_working_set);
+      const auto a = metallm::runtime::assess(*conf->plan, *resolved_model,
+                                              *live_dev, reg, ledger);
+      if (a.status != metallm::runtime::Assessment::Status::kEligible ||
+          !a.plan.has_value()) {
+        std::cerr << "assess failed for " << ac.name << "\n";
+        return 1;
+      }
+      auto rsv = ledger.reserve(*a.plan);
+      if (!rsv) {
+        std::cerr << "reserve failed for " << ac.name << "\n";
+        return 1;
+      }
+      auto prep =
+          metallm::runtime::prepare(*resolved_model, *a.plan, std::move(*rsv),
+                                    *impl, *store, stop.get_token());
+      if (!prep) {
+        std::cerr << "prepare failed for " << ac.name << ": "
+                  << prep.error().detail.view() << "\n";
+        return 1;
+      }
+      std::atomic<double> last_gpu_us{-1.0};
+      BenchmarkExecutorOptions bopts{};
+      bopts.max_in_flight_submissions = cfg.max_in_flight;
+      bopts.slot_count = cfg.command_slots;
+      bopts.last_gpu_us = &last_gpu_us;
+      auto runner = create_segment_benchmark_runner(*prep, bopts);
+      if (!runner) {
+        std::cerr << "create benchmark runner failed for " << ac.name << ": "
+                  << runner.error().detail.view() << "\n";
+        return 1;
+      }
+      if (layer_only) {
+        const std::size_t h_dim =
+            static_cast<std::size_t>(resolved_model->hidden_size);
+        std::vector<std::byte> x_rows(
+            static_cast<std::size_t>(ac.max_batch_tokens) * h_dim * 2U);
+        std::uint64_t x_rng = cfg.seed ^ 0xA5A5A5A55A5A5A5AULL;
+        for (std::size_t i = 0; i < x_rows.size() / 2U; ++i) {
+          const std::uint64_t u = splitmix64_next(x_rng);
+          const float val = (static_cast<float>(u >> 40U) /
+                                 static_cast<float>(1U << 24U) * 2.0F -
+                             1.0F) *
+                            0.75F;
+          const std::uint32_t fbits = std::bit_cast<std::uint32_t>(val);
+          const std::uint16_t bf = static_cast<std::uint16_t>(
+              (fbits + 0x7FFFU + ((fbits >> 16U) & 1U)) >> 16U);
+          std::memcpy(x_rows.data() + i * 2U, &bf, sizeof(bf));
+        }
+        if (auto wr = (*runner)->write_input_rows(0, x_rows); !wr) {
+          std::cerr << "write_input_rows failed for " << ac.name << ": "
+                    << wr.error().detail.view() << "\n";
+          return 1;
+        }
+      }
+
+      const std::uint32_t avail_pages =
+          (*prep)->cache_planes().empty()
+              ? 0U
+              : (*prep)->cache_planes().front().page_or_slot_count;
+
+      for (const std::uint32_t n_rows : ac.active_rows) {
+        for (const std::uint32_t tok_cnt : ac.token_counts) {
+          for (const std::uint32_t hist : ac.history_lengths) {
+            const std::uint32_t pages_per_row = (hist + tok_cnt + 15U) / 16U;
+            if (static_cast<std::uint64_t>(n_rows) * pages_per_row >
+                avail_pages) {
+              std::cerr << "ERROR: insufficient KV pages for " << ac.name
+                        << " rows=" << n_rows << " hist=" << hist
+                        << " toks=" << tok_cnt << " (needs "
+                        << static_cast<std::uint64_t>(n_rows) * pages_per_row
+                        << " pages, avail=" << avail_pages
+                        << "); refusing silent skip\n";
+              return 1;
+            }
+            if (hist + tok_cnt > ac.max_context) {
+              std::cerr << "ERROR: hist + tok_cnt (" << (hist + tok_cnt)
+                        << ") exceeds max_context (" << ac.max_context
+                        << ") for " << ac.name << "\n";
+              return 1;
+            }
+
+            std::vector<std::vector<std::uint32_t>> row_tokens(n_rows);
+            std::vector<std::vector<std::uint32_t>> row_pages(n_rows);
+            std::uint32_t next_pg = 0;
+            for (std::uint32_t r = 0; r < n_rows; ++r) {
+              row_tokens[r].resize(tok_cnt);
+              for (std::uint32_t t = 0; t < tok_cnt; ++t) {
+                row_tokens[r][t] = static_cast<std::uint32_t>(
+                    (100U + r * 997U + (hist + t) * 131U) % vocab);
+              }
+              row_pages[r].resize(pages_per_row);
+              for (std::uint32_t p = 0; p < pages_per_row; ++p) {
+                row_pages[r][p] = next_pg++;
+              }
+            }
+
+            // Materialize real KV cache prefixes [0..hist) on GPU via
+            // ExecutionPhase::kPrefill OUTSIDE timing so every decode and
+            // resumed-prefill sample reads real populated K/V cache state.
+            if (hist > 0U) {
+              std::vector<std::uint32_t> chunk_toks;
+              chunk_toks.reserve(ac.max_batch_tokens);
+              for (std::uint32_t r = 0; r < n_rows; ++r) {
+                std::uint64_t pt_ver = 1;
+                for (std::uint32_t pos = 0; pos < hist;
+                     pos += ac.max_batch_tokens) {
+                  const std::uint32_t take =
+                      std::min<std::uint32_t>(ac.max_batch_tokens, hist - pos);
+                  const std::uint32_t need_pages = (pos + take + 15U) / 16U;
+                  chunk_toks.resize(take);
+                  for (std::uint32_t k = 0; k < take; ++k) {
+                    chunk_toks[k] = static_cast<std::uint32_t>(
+                        (100U + r * 997U + (pos + k) * 131U) % vocab);
+                  }
+                  metallm::metal::AttentionSegmentRow pr{};
+                  pr.turn_id = 1000ULL + r;
+                  pr.slot_index = r;
+                  pr.backing_id = 5000ULL + r;
+                  pr.start_position = pos;
+                  pr.valid_tokens = take;
+                  pr.padded_tokens = take;
+                  pr.page_table_version = pt_ver++;
+                  if (!layer_only) {
+                    pr.input_tokens = chunk_toks;
+                  }
+                  pr.page_table = std::span(row_pages[r].data(), need_pages);
+                  metallm::metal::AttentionSegmentRequest preq{};
+                  preq.phase = metallm::runtime::ExecutionPhase::kPrefill;
+                  preq.rows = std::span(&pr, 1);
+                  if (auto pres = (*runner)->execute(preq); !pres) {
+                    std::cerr << "prefix materialization failed (" << ac.name
+                              << " row=" << r << " pos=" << pos
+                              << "): " << pres.error().detail.view() << "\n";
+                    return 1;
+                  }
+                }
+              }
+            }
+
+            const bool is_decode = (ac.kind == "decode");
+            const metallm::runtime::ExecutionPhase run_phase =
+                is_decode ? metallm::runtime::ExecutionPhase::kDecode
+                          : metallm::runtime::ExecutionPhase::kPrefill;
+            std::vector<metallm::metal::AttentionSegmentRow> rows(n_rows);
+            for (std::uint32_t r = 0; r < n_rows; ++r) {
+              rows[r].turn_id = 1000ULL + r;
+              rows[r].slot_index = r;
+              rows[r].backing_id = 5000ULL + r;
+              rows[r].start_position = hist;
+              rows[r].valid_tokens = tok_cnt;
+              rows[r].padded_tokens = tok_cnt;
+              rows[r].page_table_version = 100000ULL;
+              if (!layer_only) {
+                rows[r].input_tokens = row_tokens[r];
+              }
+              rows[r].page_table = row_pages[r];
+            }
+
+            struct TimingSample {
+              double submit_us = 0.0;
+              double gpu_us = 0.0;
+              double wall_us = 0.0;
+            };
+            struct SyncDone {
+              std::mutex mu;
+              std::condition_variable cv;
+              bool done = false;
+              bool ok = false;
+              ErrorCode err_code = ErrorCode::kIo;
+              static void on_done(void* ctx,
+                                  const metallm::Result<void>& st) noexcept {
+                auto* self = static_cast<SyncDone*>(ctx);
+                {
+                  const std::scoped_lock lock(self->mu);
+                  self->ok = st.has_value();
+                  if (!st.has_value()) {
+                    self->err_code = st.error().code;
+                  }
+                  self->done = true;
+                  self->cv.notify_one();
+                }
+              }
+              void wait() {
+                std::unique_lock lock(mu);
+                cv.wait(lock, [&] { return done; });
+              }
+            };
+            auto run_one = [&](TimingSample& out_sample) -> bool {
+              SyncDone done;
+              last_gpu_us.store(-1.0, std::memory_order_release);
+              metallm::metal::AttentionSegmentRequest req{};
+              req.phase = run_phase;
+              req.rows = rows;
+
+              const auto t0 = std::chrono::steady_clock::now();
+              auto sr = (*runner)->submit(req, &SyncDone::on_done, &done);
+              const auto t_sub = std::chrono::steady_clock::now();
+              if (!sr) {
+                std::cerr << "submit failed (" << ac.name
+                          << "): " << sr.error().detail.view() << "\n";
+                return false;
+              }
+              done.wait();
+              const auto t1 = std::chrono::steady_clock::now();
+              if (!done.ok) {
+                std::cerr << "GPU execution failed (" << ac.name
+                          << "), code=" << static_cast<int>(done.err_code)
+                          << "\n";
+                return false;
+              }
+              out_sample.submit_us =
+                  std::chrono::duration<double, std::micro>(t_sub - t0).count();
+              out_sample.wall_us =
+                  std::chrono::duration<double, std::micro>(t1 - t0).count();
+              out_sample.gpu_us = last_gpu_us.load(std::memory_order_acquire);
+              return true;
+            };
+
+            AttnSamplePoint pt;
+            pt.case_name = ac.name;
+            pt.kind = ac.kind;
+            pt.execution_scope = layer_only ? "layer-attn" : "embed-layer-attn";
+            pt.selection_mode = std::string(
+                metallm::metal::kernel_selection_mode_name(ac.selection_mode));
+            pt.decode_mode = std::string(
+                metallm::metal::attention_decode_mode_name(ac.decode_mode));
+            pt.kv_encoding =
+                (ac.kv_encoding == metallm::Encoding::kF16) ? "f16" : "bf16";
+            pt.split_kv_partitions = ac.split_kv_partitions;
+            pt.queries_per_simd = ac.queries_per_simd;
+            pt.prefill_variant = ac.prefill_variant;
+            pt.active_rows = n_rows;
+            pt.token_count = tok_cnt;
+            pt.history_len = hist;
+
+            // Measure first submission after real prefix materialization.
+            TimingSample cold{};
+            if (!run_one(cold)) {
+              return 1;
+            }
+            pt.cold_submit_us = cold.submit_us;
+            pt.cold_gpu_us = cold.gpu_us;
+            pt.cold_wall_us = cold.wall_us;
+            for (std::uint32_t w = 0; w < cfg.warmup_submissions; ++w) {
+              TimingSample ignored{};
+              if (!run_one(ignored)) return 1;
+            }
+            const std::uint32_t total_samples =
+                cfg.blocks * cfg.submissions_per_block;
+            std::vector<double> sub_s;
+            std::vector<double> gpu_s;
+            std::vector<double> wall_s;
+            sub_s.reserve(total_samples);
+            gpu_s.reserve(total_samples);
+            wall_s.reserve(total_samples);
+            for (std::uint32_t i = 0; i < total_samples; ++i) {
+              TimingSample ts{};
+              if (!run_one(ts)) return 1;
+              sub_s.push_back(ts.submit_us);
+              gpu_s.push_back(ts.gpu_us);
+              wall_s.push_back(ts.wall_us);
+            }
+            pt.samples = total_samples;
+            pt.submit_p50_us = pct(sub_s, 0.50);
+            pt.submit_p95_us = pct(sub_s, 0.95);
+            pt.gpu_p50_us = pct(gpu_s, 0.50);
+            pt.gpu_p95_us = pct(gpu_s, 0.95);
+            pt.wall_p50_us = pct(wall_s, 0.50);
+            pt.wall_p95_us = pct(wall_s, 0.95);
+
+            std::cout << std::left << std::setw(28) << pt.case_name
+                      << std::right << std::setw(5) << pt.active_rows
+                      << std::setw(6) << pt.token_count << std::setw(7)
+                      << pt.history_len << std::fixed << std::setprecision(2)
+                      << std::setw(11) << pt.submit_p50_us << std::setw(11)
+                      << pt.gpu_p50_us << std::setw(11) << pt.gpu_p95_us
+                      << std::setw(11) << pt.wall_p50_us << std::setw(11)
+                      << pt.cold_gpu_us << "\n";
+            points.push_back(std::move(pt));
+          }
+        }
+      }
+    }
+
+    std::filesystem::create_directories(cli.output_path.parent_path());
+    std::ofstream out(cli.output_path, std::ios::trunc);
+    if (!out) {
+      std::cerr << "failed to open output: " << cli.output_path << "\n";
+      return 1;
+    }
+    out << "{\n"
+        << "  \"workload\": \"" << cfg.name << "\",\n"
+        << "  \"model_family\": \"" << cfg.model_family << "\",\n"
+        << "  \"device\": \"" << live_dev->name << "\",\n"
+        << "  \"os_build\": \"" << live_dev->os_build << "\",\n"
+        << "  \"build_type\": \"Release\",\n"
+        << "  \"synchronization\": \"single_in_flight_MTL4CommitFeedback\",\n"
+        << "  \"prefix_materialized\": true,\n"
+        << "  \"decode_phase_used\": true,\n"
+        << "  \"warmup_submissions\": " << cfg.warmup_submissions << ",\n"
+        << "  \"blocks\": " << cfg.blocks << ",\n"
+        << "  \"submissions_per_block\": " << cfg.submissions_per_block << ",\n"
+        << "  \"points\": [\n";
+    for (std::size_t i = 0; i < points.size(); ++i) {
+      const AttnSamplePoint& p = points[i];
+      out << "    {"
+          << "\"case\":\"" << p.case_name << "\","
+          << "\"kind\":\"" << p.kind << "\","
+          << "\"execution_scope\":\"" << p.execution_scope << "\","
+          << "\"selection_mode\":\"" << p.selection_mode << "\","
+          << "\"decode_mode\":\"" << p.decode_mode << "\","
+          << "\"kv_encoding\":\"" << p.kv_encoding << "\","
+          << "\"split_kv_partitions\":" << p.split_kv_partitions << ","
+          << "\"queries_per_simd\":" << p.queries_per_simd << ","
+          << "\"prefill_variant\":" << p.prefill_variant << ","
+          << "\"active_rows\":" << p.active_rows << ","
+          << "\"token_count\":" << p.token_count << ","
+          << "\"history_len\":" << p.history_len << ","
+          << "\"samples\":" << p.samples << "," << std::fixed
+          << std::setprecision(3) << "\"cold_submit_us\":" << p.cold_submit_us
+          << ","
+          << "\"cold_gpu_us\":" << p.cold_gpu_us << ","
+          << "\"cold_wall_us\":" << p.cold_wall_us << ","
+          << "\"submit_p50_us\":" << p.submit_p50_us << ","
+          << "\"submit_p95_us\":" << p.submit_p95_us << ","
+          << "\"gpu_p50_us\":" << p.gpu_p50_us << ","
+          << "\"gpu_p95_us\":" << p.gpu_p95_us << ","
+          << "\"wall_p50_us\":" << p.wall_p50_us << ","
+          << "\"wall_p95_us\":" << p.wall_p95_us << "}"
+          << (i + 1 < points.size() ? "," : "") << "\n";
+    }
+    out << "  ]\n}\n";
+    std::cout << "Saved attention benchmark JSON to "
+              << cli.output_path.string() << "\n";
+    return 0;
+  }
 
   if (cfg.segment == "linear_suite") {
     std::vector<LinearCaseResult> case_results;

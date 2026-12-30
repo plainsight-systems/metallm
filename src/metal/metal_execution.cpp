@@ -108,40 +108,72 @@ Result<OwnedMtl<MTL4::ComputePipelineDescriptor>> make_compute_pipeline_desc(
   lib_fn->setName(
       NS::String::string(spec.entry_point.c_str(), NS::UTF8StringEncoding));
 
-  auto constants = own_mtl(MTL::FunctionConstantValues::alloc()->init());
-  if (!constants) {
-    return internal::fail(Stage::kPreparation, ErrorCode::kResourceExhausted,
-                          "failed to allocate MTLFunctionConstantValues");
-  }
-  constants->setConstantValue(&spec.input_dim, MTL::DataTypeUInt, kFcInputDim);
-  constants->setConstantValue(&spec.threads_per_group, MTL::DataTypeUInt,
-                              kFcThreadsPerGroup);
-  if (spec.has_linear_constants) {
-    constants->setConstantValue(&spec.output_dim, MTL::DataTypeUInt,
-                                kFcOutputDim);
-    constants->setConstantValue(&spec.output_f32, MTL::DataTypeBool,
-                                kFcOutputF32);
-    constants->setConstantValue(&spec.round_gate_up_bf16, MTL::DataTypeBool,
-                                kFcRoundGateUpBf16);
-    constants->setConstantValue(&spec.use_row_indices, MTL::DataTypeBool,
-                                kFcUseRowIndices);
-  }
-
-  auto spec_fn = own_mtl(MTL4::SpecializedFunctionDescriptor::alloc()->init());
-  if (!spec_fn) {
-    return internal::fail(
-        Stage::kPreparation, ErrorCode::kResourceExhausted,
-        "failed to allocate MTL4SpecializedFunctionDescriptor");
-  }
-  spec_fn->setFunctionDescriptor(lib_fn.get());
-  spec_fn->setConstantValues(constants.get());
-
   auto pipe_desc = own_mtl(MTL4::ComputePipelineDescriptor::alloc()->init());
   if (!pipe_desc) {
     return internal::fail(Stage::kPreparation, ErrorCode::kResourceExhausted,
                           "failed to allocate MTL4ComputePipelineDescriptor");
   }
-  pipe_desc->setComputeFunctionDescriptor(spec_fn.get());
+  if (spec.has_no_constants) {
+    pipe_desc->setComputeFunctionDescriptor(lib_fn.get());
+  } else {
+    auto constants = own_mtl(MTL::FunctionConstantValues::alloc()->init());
+    if (!constants) {
+      return internal::fail(Stage::kPreparation, ErrorCode::kResourceExhausted,
+                            "failed to allocate MTLFunctionConstantValues");
+    }
+    if (spec.has_attention_constants) {
+      constants->setConstantValue(&spec.attn_num_q_heads, MTL::DataTypeUInt,
+                                  kFcAttnNumQHeads);
+      constants->setConstantValue(&spec.attn_num_kv_heads, MTL::DataTypeUInt,
+                                  kFcAttnNumKvHeads);
+      constants->setConstantValue(&spec.attn_head_dim, MTL::DataTypeUInt,
+                                  kFcAttnHeadDim);
+      constants->setConstantValue(&spec.attn_rope_dim, MTL::DataTypeUInt,
+                                  kFcAttnRopeDim);
+      constants->setConstantValue(&spec.attn_rope_freq_dim, MTL::DataTypeUInt,
+                                  kFcAttnRopeFreqDim);
+      constants->setConstantValue(&spec.attn_q_norm_kind, MTL::DataTypeUInt,
+                                  kFcAttnQNormKind);
+      constants->setConstantValue(&spec.attn_k_norm_kind, MTL::DataTypeUInt,
+                                  kFcAttnKNormKind);
+      constants->setConstantValue(&spec.attn_v_norm_kind, MTL::DataTypeUInt,
+                                  kFcAttnVNormKind);
+      constants->setConstantValue(&spec.attn_kv_encoding, MTL::DataTypeUInt,
+                                  kFcAttnKvEncoding);
+      constants->setConstantValue(&spec.attn_page_tokens, MTL::DataTypeUInt,
+                                  kFcAttnPageTokens);
+      constants->setConstantValue(&spec.threads_per_group, MTL::DataTypeUInt,
+                                  kFcAttnThreadsPerGroup);
+      constants->setConstantValue(&spec.attn_queries_per_simd,
+                                  MTL::DataTypeUInt, kFcAttnQueriesPerSimd);
+    } else {
+      constants->setConstantValue(&spec.input_dim, MTL::DataTypeUInt,
+                                  kFcInputDim);
+      constants->setConstantValue(&spec.threads_per_group, MTL::DataTypeUInt,
+                                  kFcThreadsPerGroup);
+      if (spec.has_linear_constants) {
+        constants->setConstantValue(&spec.output_dim, MTL::DataTypeUInt,
+                                    kFcOutputDim);
+        constants->setConstantValue(&spec.output_f32, MTL::DataTypeBool,
+                                    kFcOutputF32);
+        constants->setConstantValue(&spec.round_gate_up_bf16, MTL::DataTypeBool,
+                                    kFcRoundGateUpBf16);
+        constants->setConstantValue(&spec.use_row_indices, MTL::DataTypeBool,
+                                    kFcUseRowIndices);
+      }
+    }
+
+    auto spec_fn =
+        own_mtl(MTL4::SpecializedFunctionDescriptor::alloc()->init());
+    if (!spec_fn) {
+      return internal::fail(
+          Stage::kPreparation, ErrorCode::kResourceExhausted,
+          "failed to allocate MTL4SpecializedFunctionDescriptor");
+    }
+    spec_fn->setFunctionDescriptor(lib_fn.get());
+    spec_fn->setConstantValues(constants.get());
+    pipe_desc->setComputeFunctionDescriptor(spec_fn.get());
+  }
   pipe_desc->setMaxTotalThreadsPerThreadgroup(spec.threads_per_group);
   pipe_desc->setThreadGroupSizeIsMultipleOfThreadExecutionWidth(
       spec.multiple_of_execution_width);
@@ -187,6 +219,10 @@ std::string_view workload_slug(SegmentWorkloadKind wl) noexcept {
       return "qwen3-down";
     case SegmentWorkloadKind::kQwen3TiedVocabulary:
       return "qwen3-tied-vocab";
+    case SegmentWorkloadKind::kLayerAttention:
+      return "layer-attn";
+    case SegmentWorkloadKind::kEmbeddingToLayerAttention:
+      return "embed-layer-attn";
   }
   return "none";
 }
@@ -205,9 +241,24 @@ std::string_view linear_variant_slug(
 }
 
 std::string build_impl_id(const SegmentConfigOptions& cfg) {
+  if (cfg.segment_mode == SegmentExecutionMode::kScopedAttentionSegment) {
+    std::string id = "metal4-";
+    id += workload_slug(cfg.workload);
+    id += "-l" + std::to_string(cfg.base.attention_layer_index);
+    id += "-";
+    id += kernel_selection_mode_name(cfg.base.selection_mode);
+    id += "-";
+    id += attention_decode_mode_name(cfg.base.attention_decode_mode);
+    return id;
+  }
   if (cfg.segment_mode == SegmentExecutionMode::kBenchmarkSegment) {
     std::string id = "metal4-bench-";
     id += workload_slug(cfg.workload);
+    if (detail::workload_is_attention(cfg.workload)) {
+      id += "-l" + std::to_string(cfg.base.attention_layer_index);
+      id += "-";
+      id += attention_decode_mode_name(cfg.base.attention_decode_mode);
+    }
     if (cfg.use_handoff_leases) {
       id += "-handoff";
     }
@@ -224,6 +275,11 @@ std::string build_impl_id(const SegmentConfigOptions& cfg) {
   if (cfg.segment_mode == SegmentExecutionMode::kDiagnosticSegment) {
     std::string id = "metal4-diag-";
     id += workload_slug(cfg.workload);
+    if (detail::workload_is_attention(cfg.workload)) {
+      id += "-l" + std::to_string(cfg.base.attention_layer_index);
+      id += "-";
+      id += attention_decode_mode_name(cfg.base.attention_decode_mode);
+    }
     if (cfg.use_handoff_leases) {
       id += "-handoff";
     }
@@ -391,6 +447,7 @@ struct SelectionCacheKey {
   std::uint32_t max_sequences = 0;
   std::uint32_t max_batch_tokens = 0;
   std::uint64_t max_context_tokens = 0;
+  std::uint64_t metal_scratch_budget_bytes = 0;
   friend bool operator==(const SelectionCacheKey&,
                          const SelectionCacheKey&) = default;
 };
@@ -511,6 +568,30 @@ class MetalExecutionImplementation final
     key += config_.use_row_indices ? "1" : "0";
     key += ":minb=";
     key += config_.minimal_legal_backing ? "1" : "0";
+    if (detail::workload_is_attention(config_.workload)) {
+      key += ":al=";
+      key += std::to_string(config_.base.attention_layer_index);
+      key += ":adm=";
+      key += attention_decode_mode_name(config_.base.attention_decode_mode);
+      key += ":kvc=";
+      key += std::to_string(
+          static_cast<std::uint32_t>(config_.base.kv_cache_encoding));
+      key += ":kva=";
+      key += std::to_string(
+          static_cast<std::uint32_t>(config_.base.kv_cache_access));
+      key += ":ain=";
+      key += std::to_string(config_.base.attention_input_rows);
+      key += ":ash=";
+      key += config_.base.share_attention_output_buffer ? "1" : "0";
+      key += ":asp=";
+      key += std::to_string(config_.base.split_kv_partitions);
+      key += ":aqps=";
+      key += std::to_string(config_.attention_queries_per_simd_override);
+      key += ":apv=";
+      key += std::to_string(config_.attention_prefill_variant_override);
+      key += ":asmc=";
+      key += std::to_string(config_.split_kv_min_context_override);
+    }
     key += ":shader=";
     key += detail::embedded_metallib_sha256().substr(0, 16);
     key += ":os=";
@@ -529,6 +610,135 @@ class MetalExecutionImplementation final
   Result<runtime::ExecutionRequirements> requirements(
       const models::ResolvedModel& model,
       const runtime::DeviceCapabilities& device) const override {
+    if (detail::workload_is_attention(config_.workload)) {
+      auto facts =
+          detail::validate_attention_layer_model(model, &device, config_);
+      if (!facts) {
+        return std::unexpected(facts.error());
+      }
+      runtime::ExecutionRequirements req;
+      req.weights.reserve(model.bindings.size());
+      for (std::uint32_t i = 0; i < model.bindings.size(); ++i) {
+        req.weights.push_back(runtime::WeightPlacement{
+            .binding = i,
+            .auxiliary_name = std::nullopt,
+            .kind = runtime::WeightPlacement::Kind::kSourceBytes,
+        });
+        for (const models::AuxiliaryTensorRef& aux :
+             model.bindings[i].auxiliaries) {
+          req.weights.push_back(runtime::WeightPlacement{
+              .binding = i,
+              .auxiliary_name = aux.name,
+              .kind = runtime::WeightPlacement::Kind::kSourceBytes,
+          });
+        }
+      }
+
+      std::uint32_t next_tx_id = 1U;
+      const std::string layer_tag =
+          "layer" + std::to_string(facts->layer_index);
+      if (facts->value_reuses_key_projection) {
+        const std::array<std::uint32_t, 2> qk_b = {facts->q_binding_index,
+                                                   facts->k_binding_index};
+        const std::array<std::string_view, 2> qk_names = {"q", "k"};
+        if (auto ok =
+                maybe_add_concat_transform(model, device, qk_b, qk_names,
+                                           layer_tag + "_qk", req, next_tx_id);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+      } else {
+        const std::array<std::uint32_t, 3> qkv_b = {facts->q_binding_index,
+                                                    facts->k_binding_index,
+                                                    facts->v_binding_index};
+        const std::array<std::string_view, 3> qkv_names = {"q", "k", "v"};
+        if (auto ok =
+                maybe_add_concat_transform(model, device, qkv_b, qkv_names,
+                                           layer_tag + "_qkv", req, next_tx_id);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+      }
+      const std::array<std::uint32_t, 1> o_b = {facts->o_binding_index};
+      const std::array<std::string_view, 1> o_names = {"o"};
+      if (auto ok = maybe_add_concat_transform(model, device, o_b, o_names,
+                                               layer_tag + "_o_aligned", req,
+                                               next_tx_id);
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+
+      const Encoding kv_enc = config_.base.kv_cache_encoding;
+      const runtime::CacheStorageAccess kv_acc = config_.base.kv_cache_access;
+      const std::uint64_t kv_elem_bytes = 2ULL;  // BF16 or F16.
+      constexpr std::uint32_t kBlockTokens = runtime::kDefaultCachePageTokens;
+
+      req.state.reserve(model.state.size());
+      for (const models::StateSpec& st : model.state) {
+        runtime::StateRequirement sr;
+        sr.state_id = st.id;
+        sr.owner_id = st.alias_of_state.value_or(st.id);
+        sr.encoding = kv_enc;
+        sr.alignment = 256;
+        sr.fixed_metadata_bytes = 64;
+        sr.alias_of_state_id = st.alias_of_state;
+        sr.storage_access = kv_acc;
+        sr.attention_tile_tokens = 16U;
+        if (const auto* kv =
+                std::get_if<models::FullHistoryKvState>(&st.geometry)) {
+          const std::uint64_t per_tok_elems =
+              static_cast<std::uint64_t>(kv->key_value_heads) *
+              (static_cast<std::uint64_t>(kv->key_dimension) +
+               (kv->distinct_k_and_v
+                    ? static_cast<std::uint64_t>(kv->value_dimension)
+                    : 0ULL));
+          const auto per_block = internal::checked_mul(
+              per_tok_elems * kv_elem_bytes, kBlockTokens);
+          if (!per_block) {
+            return internal::fail(Stage::kPlanning, ErrorCode::kLimitExceeded,
+                                  "KV state block byte calculation overflow");
+          }
+          sr.retention = runtime::FullHistoryStateAllocation{
+              .bytes_per_block = *per_block,
+              .block_tokens = kBlockTokens,
+          };
+        } else if (const auto* sw = std::get_if<models::SlidingWindowKvState>(
+                       &st.geometry)) {
+          const std::uint64_t per_tok_elems =
+              static_cast<std::uint64_t>(sw->key_value_heads) *
+              (static_cast<std::uint64_t>(sw->key_dimension) +
+               (sw->distinct_k_and_v
+                    ? static_cast<std::uint64_t>(sw->value_dimension)
+                    : 0ULL));
+          const auto per_block = internal::checked_mul(
+              per_tok_elems * kv_elem_bytes, kBlockTokens);
+          if (!per_block) {
+            return internal::fail(
+                Stage::kPlanning, ErrorCode::kLimitExceeded,
+                "sliding-window KV block byte calculation overflow");
+          }
+          sr.retention = runtime::WindowBoundedStateAllocation{
+              .bytes_per_block = *per_block,
+              .block_tokens = kBlockTokens,
+              .window_tokens = sw->window_tokens,
+              .overlap_tokens = 0ULL,
+          };
+        } else {
+          return internal::fail(
+              Stage::kPlanning, ErrorCode::kUnsupported,
+              "Metal 4 paged attention covers full-history and sliding-window "
+              "KV state only; compressed-index or fixed recurrent state is not "
+              "supported");
+        }
+        req.state.push_back(sr);
+      }
+
+      req.host_overhead_bytes = 0;
+      req.transient_preparation_bytes = 0;
+      req.costs_complete = true;
+      return req;
+    }
+
     auto facts = detail::validate_qwen3_segment_model(model, &device, config_);
     if (!facts) {
       return std::unexpected(facts.error());
@@ -649,6 +859,8 @@ class MetalExecutionImplementation final
       }
       case SegmentWorkloadKind::kNone:
       case SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm:
+      case SegmentWorkloadKind::kLayerAttention:
+      case SegmentWorkloadKind::kEmbeddingToLayerAttention:
         break;
     }
 
@@ -864,6 +1076,17 @@ class MetalExecutionImplementation final
     }
     auto prog = detail::finalize_dispatch_program_layout(**selected, device,
                                                          scratch_layout);
+    if (!prog && shape.metal_scratch_budget_bytes == 0ULL &&
+        scratch_layout.total_metal_bytes > 0ULL) {
+      runtime::ShapeEnvelope bounded_shape = shape;
+      bounded_shape.metal_scratch_budget_bytes =
+          scratch_layout.total_metal_bytes;
+      auto retry_sel = select_once(model, device, bounded_shape);
+      if (retry_sel) {
+        prog = detail::finalize_dispatch_program_layout(**retry_sel, device,
+                                                        scratch_layout);
+      }
+    }
     if (!prog) {
       return std::unexpected(prog.error());
     }
@@ -1117,23 +1340,47 @@ class MetalExecutionImplementation final
     SegmentConfigOptions verify_cfg = config_;
     verify_cfg.segment_mode = prog->segment_mode;
     verify_cfg.workload = prog->workload;
-    auto model_facts =
-        detail::validate_qwen3_segment_model(model, nullptr, verify_cfg);
-    if (!model_facts) {
-      return std::unexpected(
-          internal::restage(model_facts.error(), Stage::kPreparation));
-    }
-    if (prog->hidden_size != model_facts->hidden_size ||
-        prog->vocab_size != model_facts->vocab_size ||
-        prog->embed_binding_index != model_facts->embed_binding_index ||
-        prog->norm_binding_index != model_facts->norm_binding_index ||
-        std::bit_cast<std::uint32_t>(prog->epsilon) !=
-            std::bit_cast<std::uint32_t>(model_facts->epsilon)) {
-      return internal::fail(
-          Stage::kPreparation, ErrorCode::kInconsistent,
-          "persisted Metal dispatch program model facts (geometry, epsilon, or "
-          "weight bindings) do not match resolved model",
-          manifest_path.string());
+    if (detail::workload_is_attention(prog->workload)) {
+      verify_cfg.base.attention_layer_index = prog->attention.layer_index;
+      verify_cfg.base.kv_cache_encoding = prog->attention.kv_encoding;
+      verify_cfg.base.kv_cache_access = prog->attention.kv_access;
+      auto af =
+          detail::validate_attention_layer_model(model, nullptr, verify_cfg);
+      if (!af) {
+        return std::unexpected(
+            internal::restage(af.error(), Stage::kPreparation));
+      }
+      if (!prog->attention.enabled || prog->hidden_size != af->hidden_size ||
+          prog->attention.num_q_heads != af->num_q_heads ||
+          prog->attention.num_kv_heads != af->num_kv_heads ||
+          prog->attention.head_dim != af->head_dim ||
+          prog->attention.rope_dim != af->rope_dim ||
+          prog->attention.kv_owner_id != af->kv_owner_id) {
+        return internal::fail(
+            Stage::kPreparation, ErrorCode::kInconsistent,
+            "persisted Metal attention program facts do not match resolved "
+            "model",
+            manifest_path.string());
+      }
+    } else {
+      auto model_facts =
+          detail::validate_qwen3_segment_model(model, nullptr, verify_cfg);
+      if (!model_facts) {
+        return std::unexpected(
+            internal::restage(model_facts.error(), Stage::kPreparation));
+      }
+      if (prog->hidden_size != model_facts->hidden_size ||
+          prog->vocab_size != model_facts->vocab_size ||
+          prog->embed_binding_index != model_facts->embed_binding_index ||
+          prog->norm_binding_index != model_facts->norm_binding_index ||
+          std::bit_cast<std::uint32_t>(prog->epsilon) !=
+              std::bit_cast<std::uint32_t>(model_facts->epsilon)) {
+        return internal::fail(
+            Stage::kPreparation, ErrorCode::kInconsistent,
+            "persisted Metal dispatch program model facts (geometry, epsilon, "
+            "or weight bindings) do not match resolved model",
+            manifest_path.string());
+      }
     }
     if (!internal::is_safe_relative_path(prog->archive_relpath)) {
       return internal::fail(Stage::kPreparation, ErrorCode::kIntegrity,
@@ -1234,6 +1481,7 @@ class MetalExecutionImplementation final
         .max_sequences = shape.max_sequences,
         .max_batch_tokens = shape.max_batch_tokens,
         .max_context_tokens = shape.max_context_tokens,
+        .metal_scratch_budget_bytes = shape.metal_scratch_budget_bytes,
     };
     {
       const std::scoped_lock lock(cache_mutex_);
@@ -1290,6 +1538,10 @@ SegmentWorkloadKind map_diagnostic_segment(DiagnosticSegment seg) noexcept {
       return SegmentWorkloadKind::kQwen3Layer0Down;
     case DiagnosticSegment::kQwen3TiedVocabulary:
       return SegmentWorkloadKind::kQwen3TiedVocabulary;
+    case DiagnosticSegment::kLayerAttention:
+      return SegmentWorkloadKind::kLayerAttention;
+    case DiagnosticSegment::kEmbeddingToLayerAttention:
+      return SegmentWorkloadKind::kEmbeddingToLayerAttention;
   }
   return SegmentWorkloadKind::kNone;
 }
@@ -1319,6 +1571,10 @@ SegmentWorkloadKind map_benchmark_segment(
       return SegmentWorkloadKind::kQwen3Layer0Down;
     case benchmark_internal::BenchmarkSegment::kQwen3TiedVocabulary:
       return SegmentWorkloadKind::kQwen3TiedVocabulary;
+    case benchmark_internal::BenchmarkSegment::kLayerAttention:
+      return SegmentWorkloadKind::kLayerAttention;
+    case benchmark_internal::BenchmarkSegment::kEmbeddingToLayerAttention:
+      return SegmentWorkloadKind::kEmbeddingToLayerAttention;
   }
   return SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm;
 }
@@ -1331,13 +1587,24 @@ std::shared_ptr<const runtime::ExecutionImplementation> make_metal_execution(
   cfg.base = options;
   cfg.segment_mode = SegmentExecutionMode::kProduction;
   cfg.workload = SegmentWorkloadKind::kNone;
+  if (options.execution_scope == ExecutionScope::kAttentionLayer) {
+    cfg.segment_mode = SegmentExecutionMode::kScopedAttentionSegment;
+    cfg.workload = SegmentWorkloadKind::kLayerAttention;
+    cfg.external_input_rows = options.attention_input_rows;
+  } else if (options.execution_scope ==
+             ExecutionScope::kEmbeddingToAttentionLayer) {
+    cfg.segment_mode = SegmentExecutionMode::kScopedAttentionSegment;
+    cfg.workload = SegmentWorkloadKind::kEmbeddingToLayerAttention;
+  }
 #ifdef METALLM_DIAGNOSTICS
   const SegmentWorkloadKind diag_wl =
       map_diagnostic_segment(options.diagnostic_segment);
   if (diag_wl != SegmentWorkloadKind::kNone) {
     cfg.segment_mode = SegmentExecutionMode::kDiagnosticSegment;
     cfg.workload = diag_wl;
-    cfg.external_input_rows = options.external_input_rows;
+    cfg.external_input_rows = options.external_input_rows > 0U
+                                  ? options.external_input_rows
+                                  : options.attention_input_rows;
     cfg.use_row_indices = options.use_row_indices;
     cfg.use_handoff_leases = options.use_handoff_leases;
     cfg.minimal_legal_backing = options.minimal_legal_backing;
@@ -1363,9 +1630,14 @@ make_segment_benchmark_execution(BenchmarkExecutionOptions options) {
   cfg.segment_mode = SegmentExecutionMode::kBenchmarkSegment;
   cfg.workload = map_benchmark_segment(options.segment);
   cfg.linear_variant = options.linear_variant;
-  cfg.external_input_rows = options.external_input_rows;
+  cfg.external_input_rows = options.external_input_rows > 0U
+                                ? options.external_input_rows
+                                : options.base.attention_input_rows;
   cfg.use_row_indices = options.use_row_indices;
   cfg.use_handoff_leases = options.use_handoff_leases;
+  cfg.attention_queries_per_simd_override = options.attention_queries_per_simd;
+  cfg.attention_prefill_variant_override = options.attention_prefill_variant;
+  cfg.split_kv_min_context_override = options.split_kv_min_context;
   return std::make_shared<MetalExecutionImplementation>(cfg);
 }
 

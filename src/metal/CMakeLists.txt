@@ -5,6 +5,7 @@ metallm_add_embedded_metal_library(
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/embedding_rmsnorm.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear_bf16.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/cache_memory.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/attention.metal"
     STD metal4.0
     MIN_OS 26.1
     FLAGS -O3 -fno-fast-math

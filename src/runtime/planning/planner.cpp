@@ -1235,10 +1235,12 @@ void normalize_scratch_schedule_lifetimes(ScratchScheduleSpec& schedule,
     return;
   }
   bool has_explicit_prefill_steps = false;
+  bool has_explicit_decode_steps = false;
   for (const ScratchBufferSpec& buf : schedule.buffers) {
     if (buf.phase == ExecutionPhase::kPrefill && buf.last_step > 0) {
       has_explicit_prefill_steps = true;
-      break;
+    } else if (buf.phase == ExecutionPhase::kDecode && buf.last_step > 0) {
+      has_explicit_decode_steps = true;
     }
   }
   for (ScratchBufferSpec& buf : schedule.buffers) {
@@ -1251,9 +1253,11 @@ void normalize_scratch_schedule_lifetimes(ScratchScheduleSpec& schedule,
                buf.last_step == 0) {
       buf.first_step = bounds.handoff_producer_step;
       buf.last_step = bounds.last_projection_step;
-    } else if (!has_explicit_prefill_steps &&
-               buf.phase == ExecutionPhase::kPrefill && buf.first_step == 0 &&
-               buf.last_step == 0) {
+    } else if (((!has_explicit_prefill_steps &&
+                 buf.phase == ExecutionPhase::kPrefill) ||
+                (!has_explicit_decode_steps &&
+                 buf.phase == ExecutionPhase::kDecode)) &&
+               buf.first_step == 0 && buf.last_step == 0) {
       buf.first_step = bounds.first_body_step;
       buf.last_step = bounds.handoff_producer_step;
     }
@@ -1601,8 +1605,8 @@ Result<ExecutionPlan> build_plan_for_implementation(
     const std::optional<tokenizer::TokenizerResourceRequirements>&
         tokenizer_resources,
     const LogicalGraph& graph,
-    const ExecutionPlan* active_plan_for_reload_check,
-    bool* is_incomplete_out) {
+    const ExecutionPlan* active_plan_for_reload_check, bool* is_incomplete_out,
+    const ReservationLedger* live_ledger = nullptr) {
   if (is_incomplete_out != nullptr) {
     *is_incomplete_out = false;
   }
@@ -2091,30 +2095,55 @@ Result<ExecutionPlan> build_plan_for_implementation(
     }
   }
 
-  const ShapeEnvelope shape{.max_sequences = effective_sequences,
-                            .max_batch_tokens = settings.max_batch_tokens,
-                            .max_context_tokens = settings.max_context_tokens};
+  std::uint64_t metal_ws_cap = device.recommended_max_working_set;
+  std::uint64_t unified_cap = device.unified_memory_bytes;
+  if (live_ledger != nullptr) {
+    const std::uint64_t ledger_metal_rem =
+        live_ledger->metal_working_set_capacity() -
+        live_ledger->metal_working_set_reserved();
+    const std::uint64_t ledger_uni_rem =
+        live_ledger->unified_capacity() - live_ledger->unified_reserved();
+    metal_ws_cap = (metal_ws_cap == 0)
+                       ? ledger_metal_rem
+                       : std::min(metal_ws_cap, ledger_metal_rem);
+    unified_cap = (unified_cap == 0) ? ledger_uni_rem
+                                     : std::min(unified_cap, ledger_uni_rem);
+  }
+  const std::uint64_t non_scratch_metal =
+      mapped_weights->total_mapped_bytes + *derived + planned_state_bytes;
+  std::uint64_t initial_scratch_budget = 0;
+  if (metal_ws_cap > 0) {
+    initial_scratch_budget = (metal_ws_cap > non_scratch_metal)
+                                 ? (metal_ws_cap - non_scratch_metal)
+                                 : 1ULL;
+  }
+  if (unified_cap > 0) {
+    const std::uint64_t uni_rem = (unified_cap > non_scratch_metal)
+                                      ? (unified_cap - non_scratch_metal)
+                                      : 1ULL;
+    initial_scratch_budget = (initial_scratch_budget == 0)
+                                 ? uni_rem
+                                 : std::min(initial_scratch_budget, uni_rem);
+  }
 
-  // 6. Query shape- and concurrency-dependent backend costs and derive Round 1
-  // host & session storage requirements once against the real ShapeEnvelope.
+  ShapeEnvelope shape{.max_sequences = effective_sequences,
+                      .max_batch_tokens = settings.max_batch_tokens,
+                      .max_context_tokens = settings.max_context_tokens,
+                      .metal_scratch_budget_bytes = initial_scratch_budget};
+
+  // 6 & 7. Query shape costs and Metal baseline scratch schedule. If the full
+  // working-set estimate (weights + state + cache transfers + overhead +
+  // multi-slot scratch) exceeds device or live ledger working set, tighten
+  // `metal_scratch_budget_bytes` by the exact excess and retry once so default
+  // split-KV falls back cleanly to single-pass decode wherever single-pass
+  // fits.
   auto shape_cost =
       implementation.shape_costs(model, device, shape, ExecutionTarget::kMetal);
   if (!shape_cost) {
     return std::unexpected(shape_cost.error());
   }
-  const auto backend_host_overhead = checked_add(
-      requirements->host_overhead_bytes, shape_cost->host_overhead_bytes);
-  const auto unified_metal_overhead =
-      backend_host_overhead ? checked_add(*backend_host_overhead,
-                                          shape_cost->metal_overhead_bytes)
-                            : std::nullopt;
-  const auto transient_metal_prep =
-      checked_add(requirements->transient_preparation_bytes,
-                  shape_cost->transient_preparation_bytes);
-  if (!unified_metal_overhead || !transient_metal_prep) {
-    return fail(ErrorCode::kLimitExceeded, "byte accounting overflows");
-  }
-
+  std::optional<std::uint64_t> unified_metal_overhead;
+  std::optional<std::uint64_t> transient_metal_prep;
   inference::HostStorageSpec host_spec = derive_host_storage_spec(
       model, settings, effective_sequences, tokenizer_resources);
   for (const StateOwnerRange& r : state_owner_ranges) {
@@ -2150,47 +2179,103 @@ Result<ExecutionPlan> build_plan_for_implementation(
     return sum && total_session_bytes ? checked_add(*sum, *total_session_bytes)
                                       : std::nullopt;
   };
-  std::optional<std::uint64_t> host_overhead = compute_host_overhead(host_req);
-  if (!host_overhead) {
-    return fail(ErrorCode::kLimitExceeded, "byte accounting overflows");
-  }
 
-  EstimateInputs base_inputs{
-      .source_weight_bytes = mapped_weights->total_mapped_bytes,
-      .derived_weight_bytes = *derived,
-      .state_bytes = planned_state_bytes,
-      .host_overhead_bytes = *host_overhead,
-      .metal_overhead_bytes = shape_cost->metal_overhead_bytes,
-      .transient_metal_prep_bytes = *transient_metal_prep,
-  };
+  EstimateInputs base_inputs{};
+  Result<ScratchScheduleSpec> metal_schedule =
+      fail(ErrorCode::kInconsistent, "uninitialized metal schedule");
+  Result<ScratchLayoutPlan> metal_scratch_layout =
+      fail(ErrorCode::kInconsistent, "uninitialized metal scratch layout");
+  Result<CacheTransferResourceSpec> metal_transfer_spec =
+      fail(ErrorCode::kInconsistent, "uninitialized metal transfer spec");
+  Result<MemoryEstimate> metal_baseline_est =
+      fail(ErrorCode::kInconsistent, "uninitialized metal estimate");
 
-  // 7. Compute Metal-only baseline at identical limits for preview deltas.
-  auto metal_schedule = implementation.scratch_schedule(
-      model, device, shape, ExecutionTarget::kMetal);
-  if (!metal_schedule) {
-    return std::unexpected(metal_schedule.error());
-  }
-  normalize_scratch_schedule_lifetimes(*metal_schedule, graph);
-  ScratchScheduleSpec metal_baseline_schedule = *metal_schedule;
-  ensure_final_row_handoff_buffers(metal_baseline_schedule, graph, model);
-  auto metal_scratch_layout =
-      plan_scratch_layout(metal_baseline_schedule, device.max_buffer_length);
-  if (!metal_scratch_layout) {
-    return std::unexpected(metal_scratch_layout.error());
-  }
-  auto metal_transfer_spec = plan_cache_transfer_resources(
-      cache_geometry, *metal_scratch_layout, settings, effective_sequences,
-      std::nullopt, device.max_buffer_length);
-  if (!metal_transfer_spec) {
-    return std::unexpected(metal_transfer_spec.error());
-  }
-  base_inputs.cache_transfer_bytes =
-      metal_transfer_spec->dedicated_buffer_bytes;
-  auto metal_baseline_est =
-      compute_target_estimate(base_inputs, *metal_scratch_layout, std::nullopt,
-                              ExecutionTarget::kMetal, ExecutionTarget::kMetal);
-  if (!metal_baseline_est) {
-    return std::unexpected(metal_baseline_est.error());
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (attempt > 0) {
+      shape_cost = implementation.shape_costs(model, device, shape,
+                                              ExecutionTarget::kMetal);
+      if (!shape_cost) {
+        return std::unexpected(shape_cost.error());
+      }
+    }
+    const auto backend_host_overhead = checked_add(
+        requirements->host_overhead_bytes, shape_cost->host_overhead_bytes);
+    unified_metal_overhead = backend_host_overhead
+                                 ? checked_add(*backend_host_overhead,
+                                               shape_cost->metal_overhead_bytes)
+                                 : std::nullopt;
+    transient_metal_prep =
+        checked_add(requirements->transient_preparation_bytes,
+                    shape_cost->transient_preparation_bytes);
+    if (!unified_metal_overhead || !transient_metal_prep) {
+      return fail(ErrorCode::kLimitExceeded, "byte accounting overflows");
+    }
+    std::optional<std::uint64_t> host_overhead =
+        compute_host_overhead(host_req);
+    if (!host_overhead) {
+      return fail(ErrorCode::kLimitExceeded, "byte accounting overflows");
+    }
+    base_inputs = EstimateInputs{
+        .source_weight_bytes = mapped_weights->total_mapped_bytes,
+        .derived_weight_bytes = *derived,
+        .state_bytes = planned_state_bytes,
+        .host_overhead_bytes = *host_overhead,
+        .metal_overhead_bytes = shape_cost->metal_overhead_bytes,
+        .transient_metal_prep_bytes = *transient_metal_prep,
+    };
+
+    metal_schedule = implementation.scratch_schedule(model, device, shape,
+                                                     ExecutionTarget::kMetal);
+    if (!metal_schedule) {
+      return std::unexpected(metal_schedule.error());
+    }
+    normalize_scratch_schedule_lifetimes(*metal_schedule, graph);
+    ScratchScheduleSpec metal_baseline_schedule = *metal_schedule;
+    ensure_final_row_handoff_buffers(metal_baseline_schedule, graph, model);
+    metal_scratch_layout =
+        plan_scratch_layout(metal_baseline_schedule, device.max_buffer_length);
+    if (!metal_scratch_layout) {
+      return std::unexpected(metal_scratch_layout.error());
+    }
+    metal_transfer_spec = plan_cache_transfer_resources(
+        cache_geometry, *metal_scratch_layout, settings, effective_sequences,
+        std::nullopt, device.max_buffer_length);
+    if (!metal_transfer_spec) {
+      return std::unexpected(metal_transfer_spec.error());
+    }
+    base_inputs.cache_transfer_bytes =
+        metal_transfer_spec->dedicated_buffer_bytes;
+    metal_baseline_est = compute_target_estimate(
+        base_inputs, *metal_scratch_layout, std::nullopt,
+        ExecutionTarget::kMetal, ExecutionTarget::kMetal);
+    if (!metal_baseline_est) {
+      return std::unexpected(metal_baseline_est.error());
+    }
+
+    if (attempt == 0) {
+      std::uint64_t excess = 0;
+      if (metal_ws_cap > 0 &&
+          metal_baseline_est->metal_peak_bytes > metal_ws_cap) {
+        excess = std::max(excess,
+                          metal_baseline_est->metal_peak_bytes - metal_ws_cap);
+      }
+      if (unified_cap > 0 && metal_baseline_est->peak_bytes() > unified_cap) {
+        excess =
+            std::max(excess, metal_baseline_est->peak_bytes() - unified_cap);
+      }
+      if (excess > 0 && metal_scratch_layout->total_metal_bytes > 0) {
+        const std::uint64_t tight_budget =
+            metal_scratch_layout->total_metal_bytes > excess
+                ? (metal_scratch_layout->total_metal_bytes - excess)
+                : 1ULL;
+        if (shape.metal_scratch_budget_bytes == 0 ||
+            tight_budget < shape.metal_scratch_budget_bytes) {
+          shape.metal_scratch_budget_bytes = tight_budget;
+          continue;
+        }
+      }
+    }
+    break;
   }
 
   // 8. Evaluate ANE prefill policy, recommendations, and eligibility.
@@ -3840,7 +3925,7 @@ Assessment assess(const models::ResolvedModel& model,
     bool impl_incomplete = false;
     auto built = build_plan_for_implementation(
         *implementation, model, device, settings, tokenizer_resources,
-        *compiled_graph, nullptr, &impl_incomplete);
+        *compiled_graph, nullptr, &impl_incomplete, &ledger);
     if (!built) {
       if (impl_incomplete ||
           built.error().code == ErrorCode::kIncompleteAssessment) {

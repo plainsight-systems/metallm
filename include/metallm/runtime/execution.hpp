@@ -379,6 +379,10 @@ struct ShapeEnvelope {
   std::uint32_t max_sequences;
   std::uint32_t max_batch_tokens;
   std::uint64_t max_context_tokens;
+  // Optional Metal scratch budget ceiling (bytes) derived from remaining
+  // device/ledger working set after weights and state. Zero means unbounded
+  // beyond `DeviceCapabilities` limits.
+  std::uint64_t metal_scratch_budget_bytes = 0;
 };
 
 // Optional persistent retained-logits storage requirement declared by an

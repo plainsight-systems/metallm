@@ -14,6 +14,7 @@ Prefill and decode share the same persistent K and V planes.
 | `MetalDispatchProgram` | Execution planner and Metal backend | Map admitted workload ranges to ordered dispatches, pipelines and resource bindings. |
 | `PreparedModel` | Load runtime | Bind weights, pipelines, cache planes and scratch pools for the lifetime of their device uses. |
 | `BatchRow` and `BatchPhysicalGroupBinding` | Scheduler | Supply absolute start, valid token count, pinned reads, private destinations, page table and logical base for each sequence. |
+| `AttentionSegmentRunner` | Metal runtime | Run a scoped prefill or decode request on the prepared schedule and return the projected rows to the caller. |
 | `MetalBatchExecutor` | Metal runtime | Encode dependencies and dispatches, then report confirmed state progress through `BatchCompletion`. |
 
 ## Layer semantics
@@ -77,6 +78,11 @@ and the layer's value at the [physical addresses](cache-memory-layout.md#physica
 for `p`. Adjacent SIMD lanes access adjacent channels. Each KV head has
 one writer regardless of how many query heads share it.
 
+For Qwen3 BF16, evaluate RMS normalization in FP32 and round the result
+to BF16. Round the rotated key to BF16 before converting it to the cache
+encoding. Standalone and fused preparation therefore write identical keys
+and values for both BF16 and FP16 storage.
+
 A fused preparation kernel can keep intermediate values in registers and
 write directly to the same destinations. Fusion into the QKV projection
 requires the whole normalization reduction and the specified rounding
@@ -135,6 +141,16 @@ sum. Empty partitions contribute zero. The plan budgets
 through reduction and includes the extra dispatch in its timing decision.
 
 ## Completion and verification
+
+The scheduler and scoped runner acquire scratch from the schedule for
+the requested phase. The runner validates caller-supplied token IDs and
+changed page tables. The scheduler supplies trusted bindings. The caller
+owns the mapped pages through completion and gives overlapping submissions
+disjoint write destinations.
+
+Scoped completion returns projected rows while the output lease is live.
+When the inference engine reaches the end of a partial program it reports
+`kUnsupported` and leaves the session's committed state unchanged.
 
 Metal orders private tail copies, new writes and dependent reads inside
 the submission. Device completion confirms a contiguous interval of valid
