@@ -92,6 +92,9 @@ the selected consumers share it and the measured workload benefits.
   and compute `SiLU(gate) * up` before storing the down projection's input.
   Preserve required rounding at the gate and up boundary. Separate variants
   retain intermediate values for other consumers.
+- **Attention output and down projections.** A projection can add the
+  [residual](metal-decoder.md#residuals-and-fusion) in its final write when
+  the selected path preserves rounding and every consumer of the projection.
 - **Vocabulary.** Project the final hidden row for each sequence needing
   a prediction. The GPU consumes the logits for sampling. A request with
   reusable logits can skip projection.

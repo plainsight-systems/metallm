@@ -203,6 +203,12 @@ A view extends the backing's lifetime through its
 own last consumer. Independent queues can overlap even when the CPU
 submits their work in order.
 
+Within a [decoder stack](metal-decoder.md#layer-chaining-and-storage),
+charge activation scratch by peak live bytes across the ordered layers.
+Keep each residual through its skip connection and count per-layer state
+and command records separately. A slot holds its command records until
+the GPU completes every buffer that references them.
+
 For [split-KV decode](metal-attention.md#decode), each live partition
 needs an FP32 maximum, normalization sum and weighted value vector per
 query head. Reserve disjoint ranges for concurrent rows and submissions

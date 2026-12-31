@@ -68,6 +68,10 @@ also uses the visible history and active sequence count. The
 [general kernel registry](metal-execution-runtime.md#default-kernel-coverage)
 supplies compatible defaults for untuned ranges. Layers with the same
 dimensions and arithmetic can reuse pipelines with separate weight bindings.
+The [decoder program](metal-decoder.md#layer-chaining-and-storage) binds
+each layer's state owners and accounts for command capacity across the
+entire scheduled stack. Fusion may span adjacent layers before the planner
+calculates activation lifetimes.
 
 ## ANE prefill policy
 

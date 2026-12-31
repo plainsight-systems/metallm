@@ -118,7 +118,9 @@ The planner applies three rules when choosing a kernel.
 2. Preserve every live output and state update. A fused residual add and
    RMSNorm must also write the sum when the next residual connection reads
    it. Preserve cache writes, valid lengths and per-turn sampling state.
-   Fusion stays within one submission and one accelerator.
+   Fusion stays within one submission and one accelerator. It can cross
+   [decoder layer boundaries](metal-decoder.md#residuals-and-fusion)
+   when both layers' arithmetic and live outputs are preserved.
 3. Choose among eligible implementations using measured performance for
    the device and workload when available. Extra registers or threadgroup
    storage can make a fusion slower. Without measurements, use the
@@ -161,8 +163,9 @@ After reservation, `bind_program_asset` resolves archive entries to live
 pipeline states. The runtime binds weight, scratch and sequence storage
 and attaches committed residency sets to the queue for GPU access.
 The engine creates one persistent Metal 4 queue and a bounded pool of
-submission slots. Each owns a command allocator, reusable command buffer,
-argument tables and shared input and result records.
+submission slots. Each owns a command allocator, reusable command buffers,
+argument tables and shared input and result records. The prepared program
+sets their capacities from the largest legal dispatch sequence for the slot.
 
 ```mermaid
 sequenceDiagram
@@ -172,7 +175,7 @@ sequenceDiagram
     participant W as Stream worker
     C->>M: Submit rows, schedule, leases and completion
     M->>M: Select prepared variant and fill slot bindings
-    M->>G: Commit one command buffer with dispatches and barriers
+    M->>G: Commit the prepared command buffers and GPU dependencies
     M-->>C: Accepted
     par Independent work
         C->>C: Schedule other ready rows using free slots
@@ -190,7 +193,9 @@ sequenceDiagram
 
 The scheduler leases ranges for a compatible phase and batch shape.
 The executor looks up the corresponding prepared program, fills the row
-records and encodes one command buffer per submission.
+records and encodes one command buffer by default. A
+[grouped decoder program](metal-decoder.md#submission-and-completion)
+keeps one scheduler submission and completion across all its buffers.
 The [sequence cache](sequence-cache.md#execution-and-retirement) supplies
 the starting position and pinned reads. Metal uses the bound block table,
 fixed-state slots and private write ranges directly. The row map keeps

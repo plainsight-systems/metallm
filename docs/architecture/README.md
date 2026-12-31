@@ -44,6 +44,9 @@ weight layouts, fusion and row-count selection for each model and device.
 See [metal-attention](metal-attention.md) for head normalization, rotary
 encoding, paged prefill and decode, and split-KV reduction.
 
+See [metal-decoder](metal-decoder.md) for residual connections, cross-layer
+fusion, activation reuse and submission of the decoder stack.
+
 | Boundary | Responsibility |
 | --- | --- |
 | `include/metallm/`, `src/` | Native C++23 library interface, inference, and execution |
