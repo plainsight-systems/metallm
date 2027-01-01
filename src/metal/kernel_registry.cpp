@@ -31,8 +31,24 @@ std::string_view execution_scope_name(ExecutionScope scope) noexcept {
       return "attention-layer";
     case ExecutionScope::kEmbeddingToAttentionLayer:
       return "embedding-to-attention-layer";
+    case ExecutionScope::kDecoderStack:
+      return "decoder-stack";
   }
   return "full-model";
+}
+
+std::string_view decoder_residual_mode_name(DecoderResidualMode mode) noexcept {
+  switch (mode) {
+    case DecoderResidualMode::kDefault:
+      return "default";
+    case DecoderResidualMode::kStandalone:
+      return "standalone";
+    case DecoderResidualMode::kFusedResidualRmsNorm:
+      return "fused-residual-rmsnorm";
+    case DecoderResidualMode::kFusedProjectionResidual:
+      return "fused-projection-residual";
+  }
+  return "default";
 }
 
 std::string_view attention_decode_mode_name(AttentionDecodeMode mode) noexcept {
@@ -714,6 +730,44 @@ constexpr auto kRegistryEntries = std::to_array<KernelEntry>({
         .supports_row_indices = false,
         .uses_tensor_ops = false,
     },
+
+    // Dense decoder residual addition and fused residual + RMSNorm kernels.
+    KernelEntry{
+        .entry_point = "decoder_residual_add_bf16",
+        .pattern = KernelOpPattern::kDecoderResidualAdd,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 65536,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 256,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "decoder_fused_residual_rmsnorm_bf16",
+        .pattern = KernelOpPattern::kFusedResidualRmsNorm,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 4096,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 256,
+        .required_threadgroup_memory_bytes = kRmsNormThreadgroupMemoryBytes,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
 });
 
 struct PolicyBand {
@@ -809,8 +863,9 @@ std::uint32_t choose_threads_per_group(
   if (tg < 32U) {
     tg = 32U;
   }
-  if (entry.pattern ==
-          KernelOpPattern::kFusedTokenEmbeddingAndPreAttentionRmsNorm &&
+  if ((entry.pattern ==
+           KernelOpPattern::kFusedTokenEmbeddingAndPreAttentionRmsNorm ||
+       entry.pattern == KernelOpPattern::kFusedResidualRmsNorm) &&
       hidden_size > static_cast<std::uint64_t>(tg) * 16ULL) {
     return 0;
   }

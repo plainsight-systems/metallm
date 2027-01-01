@@ -119,6 +119,7 @@ enum class GraphOpKind : std::uint8_t {
   kHyperConnection,
   kOutputProjection,
   kCustom,
+  kResidualAdd,
 };
 
 struct GraphTensorView {

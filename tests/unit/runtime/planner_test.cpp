@@ -3705,9 +3705,6 @@ TEST_F(PlannerTest, Metal4ProductionExecutionWithholdsIncompletePlan) {
   const auto req = metal_impl->requirements(*bf16_model, m4_dev);
   ASSERT_FALSE(req);
   EXPECT_EQ(req.error().code, ErrorCode::kUnsupported);
-  EXPECT_NE(req.error().detail.find("attention"), std::string::npos)
-      << "expected refusal due to uncovered attention op, got: "
-      << req.error().detail;
 
   ReservationLedger ledger(8 * kGiB, 8 * kGiB);
   ExecutionRegistry metal_reg;

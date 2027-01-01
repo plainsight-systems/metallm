@@ -64,6 +64,16 @@ struct SyntheticAttentionModelSpec {
   bool quantized_q_weight = false;
   bool f32_weights = false;
   bool include_tokenizer = false;
+  std::optional<double> embedding_scale = std::nullopt;
+  bool post_mixer_norm = false;
+  bool post_feed_forward_norm = false;
+  bool has_layer_scalar = false;
+  bool hyper_connection_residual = false;
+  bool auxiliary_embedding = false;
+  bool moe_ffn = false;
+  models::ActivationKind ffn_activation = models::ActivationKind::kSilu;
+  bool ffn_gated = true;
+  models::NormSpec::Kind ffn_norm_kind = models::NormSpec::Kind::kRmsNorm;
   std::uint32_t seed = 1337;
 };
 
@@ -312,6 +322,7 @@ inline SyntheticAttentionFixture build_synthetic_attention_fixture(
   model.vocabulary_size = s.vocab;
   model.max_context = s.context;
   model.output.tied_embedding = false;
+  model.output.embedding_scale = s.embedding_scale;
   model.output.final_norm = make_norm(models::NormSpec::Kind::kRmsNorm);
 
   if (s.include_tokenizer) {
@@ -365,16 +376,59 @@ inline SyntheticAttentionFixture build_synthetic_attention_fixture(
   for (std::uint32_t l = 0; l < s.layers; ++l) {
     models::LayerSpec layer;
     layer.index = l;
-    models::StandardResidualSpec res{};
-    res.pre_mixer_norm = make_norm(s.input_norm_kind);
-    res.pre_feed_forward_norm = make_norm(models::NormSpec::Kind::kRmsNorm);
-    layer.residual = res;
+    if (s.auxiliary_embedding && l == 0) {
+      models::NgramPleLayerSpec aux{};
+      aux.ngram_size = 2;
+      aux.heads_per_ngram = 2;
+      aux.num_heads = 2;
+      aux.head_dimension = 16;
+      aux.embed_dimension = 32;
+      aux.num_shards = 1;
+      aux.conv_kernel_size = 3;
+      aux.conv_dilation = 1;
+      aux.key_norm = make_norm(models::NormSpec::Kind::kRmsNorm);
+      aux.query_norm = make_norm(models::NormSpec::Kind::kRmsNorm);
+      aux.conv_norm = make_norm(models::NormSpec::Kind::kRmsNorm);
+      layer.auxiliary_embedding = aux;
+    }
+    if (s.hyper_connection_residual && l == 0) {
+      models::HyperConnectionResidualSpec hc{};
+      hc.stream_count = 4;
+      hc.low_rank = 16;
+      hc.expanded_hidden_size = s.hidden * 4ULL;
+      hc.stream_norm = make_norm(s.input_norm_kind);
+      layer.residual = hc;
+    } else {
+      models::StandardResidualSpec res{};
+      res.pre_mixer_norm = make_norm(s.input_norm_kind);
+      res.pre_feed_forward_norm = make_norm(s.ffn_norm_kind);
+      if (s.post_mixer_norm && l == 0) {
+        res.post_mixer_norm = make_norm(models::NormSpec::Kind::kRmsNorm);
+      }
+      if (s.post_feed_forward_norm && l == 0) {
+        res.post_feed_forward_norm =
+            make_norm(models::NormSpec::Kind::kRmsNorm);
+      }
+      if (s.has_layer_scalar && l == 0) {
+        res.has_layer_scalar = true;
+      }
+      layer.residual = res;
+    }
 
-    models::DenseMlpSpec mlp{};
-    mlp.intermediate_size = s.ffn;
-    mlp.activation = models::ActivationKind::kSilu;
-    mlp.gated = true;
-    layer.feed_forward = mlp;
+    if (s.moe_ffn && l == 0) {
+      models::MoeSpec moe{};
+      moe.num_experts = 8;
+      moe.active_experts = 2;
+      moe.expert_intermediate_size = s.ffn;
+      moe.activation = models::ActivationKind::kSilu;
+      layer.feed_forward = moe;
+    } else {
+      models::DenseMlpSpec mlp{};
+      mlp.intermediate_size = s.ffn;
+      mlp.activation = s.ffn_activation;
+      mlp.gated = s.ffn_gated;
+      layer.feed_forward = mlp;
+    }
 
     if (s.gated_deltanet && l == 0) {
       models::GatedDeltaNetMixerSpec gdn{};

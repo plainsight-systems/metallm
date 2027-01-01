@@ -28,7 +28,7 @@ using internal::JsonValue;
 namespace {
 
 constexpr Stage kStage = Stage::kPlanning;
-constexpr std::uint32_t kGraphFormatVersion = 2;
+constexpr std::uint32_t kGraphFormatVersion = 3;
 constexpr std::uint64_t kMaxGraphJsonBytes = 64U << 20U;
 constexpr std::uint64_t kMaxGraphIndexJsonBytes = 64U << 10U;
 
@@ -710,6 +710,48 @@ Result<LogicalGraph> compile_logical_graph(const models::ResolvedModel& model) {
     grouped_bindings[key].push_back(b);
   }
 
+  // Emit explicit residual-add ops for StandardResidualSpec layers so the
+  // logical graph preserves skip-connection dependencies around both the mixer
+  // and feed-forward branches (distinct from Qwen4 HyperConnection ops).
+  for (std::uint32_t l = 0; l < model.layers.size(); ++l) {
+    if (!std::holds_alternative<models::StandardResidualSpec>(
+            model.layers[l].residual)) {
+      continue;
+    }
+    bool has_mixer = false;
+    bool has_ffn = false;
+    for (const auto& [k, _] : grouped_bindings) {
+      if (k.stage_bucket != 1 || k.layer != l) {
+        continue;
+      }
+      if (k.kind == GraphOpKind::kAttention ||
+          k.kind == GraphOpKind::kLinearAttention) {
+        has_mixer = true;
+      } else if (k.kind == GraphOpKind::kFeedForward ||
+                 k.kind == GraphOpKind::kMixtureOfExperts) {
+        has_ffn = true;
+      }
+    }
+    if (has_mixer) {
+      grouped_bindings[OpBucketKey{
+          .stage_bucket = 1,
+          .layer = l,
+          .sub_rank = 48,
+          .kind = GraphOpKind::kResidualAdd,
+          .suffix = "attention_residual_add",
+      }] = {};
+    }
+    if (has_ffn) {
+      grouped_bindings[OpBucketKey{
+          .stage_bucket = 1,
+          .layer = l,
+          .sub_rank = 84,
+          .kind = GraphOpKind::kResidualAdd,
+          .suffix = "feed_forward_residual_add",
+      }] = {};
+    }
+  }
+
   // Partition states per layer into mixer states vs PLE states so each op
   // declares only the state IDs it actually reads/writes.
   std::map<std::uint32_t, std::vector<std::uint32_t>> mixer_states_by_layer;
@@ -736,8 +778,17 @@ Result<LogicalGraph> compile_logical_graph(const models::ResolvedModel& model) {
 
   std::uint32_t next_op_id = 0;
   std::optional<std::uint32_t> prev_op_id;
+  std::optional<std::uint32_t> residual_stream_op;
   std::map<std::uint32_t, bool> layer_mixer_states_attached;
   std::map<std::uint32_t, bool> layer_ple_states_attached;
+
+  const auto add_unique_dep = [](GraphOp& op, std::uint32_t dep_id) {
+    if (dep_id != op.id &&
+        std::find(op.dependencies.begin(), op.dependencies.end(), dep_id) ==
+            op.dependencies.end()) {
+      op.dependencies.push_back(dep_id);
+    }
+  };
 
   const auto attach_state_dependencies = [&](GraphOp& op) {
     for (const std::uint32_t sid : op.state_ids) {
@@ -745,10 +796,8 @@ Result<LogicalGraph> compile_logical_graph(const models::ResolvedModel& model) {
       const auto prod_it = owner_producer_op.find(oid);
       if (prod_it == owner_producer_op.end()) {
         owner_producer_op[oid] = op.id;
-      } else if (prod_it->second != op.id &&
-                 std::find(op.dependencies.begin(), op.dependencies.end(),
-                           prod_it->second) == op.dependencies.end()) {
-        op.dependencies.push_back(prod_it->second);
+      } else {
+        add_unique_dep(op, prod_it->second);
       }
     }
   };
@@ -766,7 +815,12 @@ Result<LogicalGraph> compile_logical_graph(const models::ResolvedModel& model) {
     op.weight_bindings = std::move(binding_ids);
 
     if (prev_op_id.has_value()) {
-      op.dependencies.push_back(*prev_op_id);
+      add_unique_dep(op, *prev_op_id);
+    }
+    if (op.kind == GraphOpKind::kResidualAdd &&
+        residual_stream_op.has_value()) {
+      // Explicit skip-connection dependency from the live residual row.
+      add_unique_dep(op, *residual_stream_op);
     }
 
     if (op.layer.has_value() && !layer_mixer_states_attached[*op.layer] &&
@@ -787,6 +841,10 @@ Result<LogicalGraph> compile_logical_graph(const models::ResolvedModel& model) {
     }
 
     attach_state_dependencies(op);
+    if (op.kind == GraphOpKind::kTokenEmbedding ||
+        op.kind == GraphOpKind::kResidualAdd || key.suffix == "layer_scalar") {
+      residual_stream_op = op.id;
+    }
     prev_op_id = op.id;
     graph.ops.push_back(std::move(op));
   }

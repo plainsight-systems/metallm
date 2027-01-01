@@ -160,6 +160,8 @@ Result<OwnedMtl<MTL4::ComputePipelineDescriptor>> make_compute_pipeline_desc(
                                     kFcRoundGateUpBf16);
         constants->setConstantValue(&spec.use_row_indices, MTL::DataTypeBool,
                                     kFcUseRowIndices);
+        constants->setConstantValue(&spec.add_residual, MTL::DataTypeBool,
+                                    kFcAddResidual);
       }
     }
 
@@ -223,6 +225,8 @@ std::string_view workload_slug(SegmentWorkloadKind wl) noexcept {
       return "layer-attn";
     case SegmentWorkloadKind::kEmbeddingToLayerAttention:
       return "embed-layer-attn";
+    case SegmentWorkloadKind::kDecoderStack:
+      return "decoder-stack";
   }
   return "none";
 }
@@ -241,6 +245,20 @@ std::string_view linear_variant_slug(
 }
 
 std::string build_impl_id(const SegmentConfigOptions& cfg) {
+  if (cfg.segment_mode == SegmentExecutionMode::kScopedDecoderStack) {
+    std::string id =
+        "metal4-decoder-k" + std::to_string(cfg.base.decoder_layer_count);
+    id += "-";
+    id += kernel_selection_mode_name(cfg.base.selection_mode);
+    id += "-";
+    id += decoder_residual_mode_name(cfg.base.decoder_residual_mode);
+    id += "-";
+    id += attention_decode_mode_name(cfg.base.attention_decode_mode);
+    if (cfg.base.decoder_layers_per_command_buffer > 0U) {
+      id += "-cb" + std::to_string(cfg.base.decoder_layers_per_command_buffer);
+    }
+    return id;
+  }
   if (cfg.segment_mode == SegmentExecutionMode::kScopedAttentionSegment) {
     std::string id = "metal4-";
     id += workload_slug(cfg.workload);
@@ -258,6 +276,16 @@ std::string build_impl_id(const SegmentConfigOptions& cfg) {
       id += "-l" + std::to_string(cfg.base.attention_layer_index);
       id += "-";
       id += attention_decode_mode_name(cfg.base.attention_decode_mode);
+    } else if (detail::workload_is_decoder(cfg.workload)) {
+      id += "-k" + std::to_string(cfg.base.decoder_layer_count);
+      id += "-";
+      id += decoder_residual_mode_name(cfg.base.decoder_residual_mode);
+      id += "-";
+      id += attention_decode_mode_name(cfg.base.attention_decode_mode);
+      if (cfg.base.decoder_layers_per_command_buffer > 0U) {
+        id +=
+            "-cb" + std::to_string(cfg.base.decoder_layers_per_command_buffer);
+      }
     }
     if (cfg.use_handoff_leases) {
       id += "-handoff";
@@ -279,6 +307,16 @@ std::string build_impl_id(const SegmentConfigOptions& cfg) {
       id += "-l" + std::to_string(cfg.base.attention_layer_index);
       id += "-";
       id += attention_decode_mode_name(cfg.base.attention_decode_mode);
+    } else if (detail::workload_is_decoder(cfg.workload)) {
+      id += "-k" + std::to_string(cfg.base.decoder_layer_count);
+      id += "-";
+      id += decoder_residual_mode_name(cfg.base.decoder_residual_mode);
+      id += "-";
+      id += attention_decode_mode_name(cfg.base.attention_decode_mode);
+      if (cfg.base.decoder_layers_per_command_buffer > 0U) {
+        id +=
+            "-cb" + std::to_string(cfg.base.decoder_layers_per_command_buffer);
+      }
     }
     if (cfg.use_handoff_leases) {
       id += "-handoff";
@@ -404,7 +442,7 @@ bool manifest_matches_program(const std::filesystem::path& manifest_path,
   if (!std::filesystem::is_regular_file(manifest_path, ec) || ec) {
     return false;
   }
-  auto text = internal::read_file(manifest_path, 4U << 20U, Stage::kPlanning);
+  auto text = internal::read_file(manifest_path, 16U << 20U, Stage::kPlanning);
   if (!text) {
     return false;
   }
@@ -591,6 +629,37 @@ class MetalExecutionImplementation final
       key += std::to_string(config_.attention_prefill_variant_override);
       key += ":asmc=";
       key += std::to_string(config_.split_kv_min_context_override);
+    } else if (detail::workload_is_decoder(config_.workload)) {
+      key += ":dl=";
+      key += std::to_string(config_.base.decoder_layer_count);
+      key += ":drm=";
+      key += decoder_residual_mode_name(config_.base.decoder_residual_mode);
+      key += ":dcb=";
+      key += std::to_string(config_.base.decoder_layers_per_command_buffer);
+      key += ":dsh=";
+      key += config_.base.share_decoder_output_buffer ? "1" : "0";
+      key += ":adm=";
+      key += attention_decode_mode_name(config_.base.attention_decode_mode);
+      key += ":kvc=";
+      key += std::to_string(
+          static_cast<std::uint32_t>(config_.base.kv_cache_encoding));
+      key += ":kva=";
+      key += std::to_string(
+          static_cast<std::uint32_t>(config_.base.kv_cache_access));
+      key += ":asp=";
+      key += std::to_string(config_.base.split_kv_partitions);
+      key += ":aqps=";
+      key += std::to_string(config_.attention_queries_per_simd_override);
+      key += ":apv=";
+      key += std::to_string(config_.attention_prefill_variant_override);
+      key += ":asmc=";
+      key += std::to_string(config_.split_kv_min_context_override);
+#ifdef METALLM_DIAGNOSTICS
+      if (config_.base.diagnostic_capture_layer != UINT32_MAX) {
+        key += ":dcap=";
+        key += std::to_string(config_.base.diagnostic_capture_layer);
+      }
+#endif
     }
     key += ":shader=";
     key += detail::embedded_metallib_sha256().substr(0, 16);
@@ -610,6 +679,153 @@ class MetalExecutionImplementation final
   Result<runtime::ExecutionRequirements> requirements(
       const models::ResolvedModel& model,
       const runtime::DeviceCapabilities& device) const override {
+    if (detail::workload_is_decoder(config_.workload)) {
+      auto facts =
+          detail::validate_decoder_stack_model(model, &device, config_);
+      if (!facts) {
+        return std::unexpected(facts.error());
+      }
+      runtime::ExecutionRequirements req;
+      req.weights.reserve(model.bindings.size());
+      for (std::uint32_t i = 0; i < model.bindings.size(); ++i) {
+        req.weights.push_back(runtime::WeightPlacement{
+            .binding = i,
+            .auxiliary_name = std::nullopt,
+            .kind = runtime::WeightPlacement::Kind::kSourceBytes,
+        });
+        for (const models::AuxiliaryTensorRef& aux :
+             model.bindings[i].auxiliaries) {
+          req.weights.push_back(runtime::WeightPlacement{
+              .binding = i,
+              .auxiliary_name = aux.name,
+              .kind = runtime::WeightPlacement::Kind::kSourceBytes,
+          });
+        }
+      }
+
+      std::uint32_t next_tx_id = 1U;
+      for (const detail::DecoderLayerFacts& lf : facts->layers) {
+        const std::string ltag =
+            "layer" + std::to_string(lf.attention.layer_index);
+        if (lf.attention.value_reuses_key_projection) {
+          const std::array<std::uint32_t, 2> qk_b = {
+              lf.attention.q_binding_index, lf.attention.k_binding_index};
+          const std::array<std::string_view, 2> qk_names = {"q", "k"};
+          if (auto ok = maybe_add_concat_transform(
+                  model, device, qk_b, qk_names, ltag + "_qk", req, next_tx_id);
+              !ok) {
+            return std::unexpected(ok.error());
+          }
+        } else {
+          const std::array<std::uint32_t, 3> qkv_b = {
+              lf.attention.q_binding_index, lf.attention.k_binding_index,
+              lf.attention.v_binding_index};
+          const std::array<std::string_view, 3> qkv_names = {"q", "k", "v"};
+          if (auto ok =
+                  maybe_add_concat_transform(model, device, qkv_b, qkv_names,
+                                             ltag + "_qkv", req, next_tx_id);
+              !ok) {
+            return std::unexpected(ok.error());
+          }
+        }
+        const std::array<std::uint32_t, 1> o_b = {lf.attention.o_binding_index};
+        const std::array<std::string_view, 1> o_names = {"o"};
+        if (auto ok = maybe_add_concat_transform(model, device, o_b, o_names,
+                                                 ltag + "_o_aligned", req,
+                                                 next_tx_id);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+        const std::array<std::uint32_t, 2> gu_b = {lf.gate_binding_index,
+                                                   lf.up_binding_index};
+        const std::array<std::string_view, 2> gu_names = {"gate", "up"};
+        if (auto ok =
+                maybe_add_concat_transform(model, device, gu_b, gu_names,
+                                           ltag + "_gate_up", req, next_tx_id);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+        const std::array<std::uint32_t, 1> d_b = {lf.down_binding_index};
+        const std::array<std::string_view, 1> d_names = {"down"};
+        if (auto ok = maybe_add_concat_transform(model, device, d_b, d_names,
+                                                 ltag + "_down_aligned", req,
+                                                 next_tx_id);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+      }
+
+      const Encoding kv_enc = config_.base.kv_cache_encoding;
+      const runtime::CacheStorageAccess kv_acc = config_.base.kv_cache_access;
+      const std::uint64_t kv_elem_bytes = 2ULL;
+      constexpr std::uint32_t kBlockTokens = runtime::kDefaultCachePageTokens;
+
+      req.state.reserve(model.state.size());
+      for (const models::StateSpec& st : model.state) {
+        runtime::StateRequirement sr;
+        sr.state_id = st.id;
+        sr.owner_id = st.alias_of_state.value_or(st.id);
+        sr.encoding = kv_enc;
+        sr.alignment = 256;
+        sr.fixed_metadata_bytes = 64;
+        sr.alias_of_state_id = st.alias_of_state;
+        sr.storage_access = kv_acc;
+        sr.attention_tile_tokens = 16U;
+        if (const auto* kv =
+                std::get_if<models::FullHistoryKvState>(&st.geometry)) {
+          const std::uint64_t per_tok_elems =
+              static_cast<std::uint64_t>(kv->key_value_heads) *
+              (static_cast<std::uint64_t>(kv->key_dimension) +
+               (kv->distinct_k_and_v
+                    ? static_cast<std::uint64_t>(kv->value_dimension)
+                    : 0ULL));
+          const auto per_block = internal::checked_mul(
+              per_tok_elems * kv_elem_bytes, kBlockTokens);
+          if (!per_block) {
+            return internal::fail(Stage::kPlanning, ErrorCode::kLimitExceeded,
+                                  "KV state block byte calculation overflow");
+          }
+          sr.retention = runtime::FullHistoryStateAllocation{
+              .bytes_per_block = *per_block,
+              .block_tokens = kBlockTokens,
+          };
+        } else if (const auto* sw = std::get_if<models::SlidingWindowKvState>(
+                       &st.geometry)) {
+          const std::uint64_t per_tok_elems =
+              static_cast<std::uint64_t>(sw->key_value_heads) *
+              (static_cast<std::uint64_t>(sw->key_dimension) +
+               (sw->distinct_k_and_v
+                    ? static_cast<std::uint64_t>(sw->value_dimension)
+                    : 0ULL));
+          const auto per_block = internal::checked_mul(
+              per_tok_elems * kv_elem_bytes, kBlockTokens);
+          if (!per_block) {
+            return internal::fail(
+                Stage::kPlanning, ErrorCode::kLimitExceeded,
+                "sliding-window KV block byte calculation overflow");
+          }
+          sr.retention = runtime::WindowBoundedStateAllocation{
+              .bytes_per_block = *per_block,
+              .block_tokens = kBlockTokens,
+              .window_tokens = sw->window_tokens,
+              .overlap_tokens = 0ULL,
+          };
+        } else {
+          return internal::fail(
+              Stage::kPlanning, ErrorCode::kUnsupported,
+              "Metal 4 dense decoder covers full-history and sliding-window "
+              "KV state only; compressed-index or fixed recurrent state is not "
+              "supported");
+        }
+        req.state.push_back(sr);
+      }
+
+      req.host_overhead_bytes = 0;
+      req.transient_preparation_bytes = 0;
+      req.costs_complete = true;
+      return req;
+    }
+
     if (detail::workload_is_attention(config_.workload)) {
       auto facts =
           detail::validate_attention_layer_model(model, &device, config_);
@@ -861,6 +1077,7 @@ class MetalExecutionImplementation final
       case SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm:
       case SegmentWorkloadKind::kLayerAttention:
       case SegmentWorkloadKind::kEmbeddingToLayerAttention:
+      case SegmentWorkloadKind::kDecoderStack:
         break;
     }
 
@@ -983,7 +1200,8 @@ class MetalExecutionImplementation final
     if (!manifest_stat.has_value()) {
       return false;
     }
-    auto text = internal::read_file(manifest_path, 4U << 20U, Stage::kPlanning);
+    auto text =
+        internal::read_file(manifest_path, 16U << 20U, Stage::kPlanning);
     if (!text) {
       return false;
     }
@@ -1314,7 +1532,7 @@ class MetalExecutionImplementation final
     }
 
     auto text =
-        internal::read_file(manifest_path, 4U << 20U, Stage::kPreparation);
+        internal::read_file(manifest_path, 16U << 20U, Stage::kPreparation);
     if (!text) {
       return std::unexpected(text.error());
     }
@@ -1340,7 +1558,44 @@ class MetalExecutionImplementation final
     SegmentConfigOptions verify_cfg = config_;
     verify_cfg.segment_mode = prog->segment_mode;
     verify_cfg.workload = prog->workload;
-    if (detail::workload_is_attention(prog->workload)) {
+    if (detail::workload_is_decoder(prog->workload)) {
+      verify_cfg.base.decoder_layer_count = prog->decoder.layer_count;
+      verify_cfg.base.kv_cache_encoding = prog->decoder.kv_encoding;
+      verify_cfg.base.kv_cache_access = prog->decoder.kv_access;
+      auto df =
+          detail::validate_decoder_stack_model(model, nullptr, verify_cfg);
+      if (!df) {
+        return std::unexpected(
+            internal::restage(df.error(), Stage::kPreparation));
+      }
+      if (!prog->decoder.enabled || prog->hidden_size != df->hidden_size ||
+          prog->vocab_size != df->vocab_size ||
+          prog->embed_binding_index != df->embed_binding_index ||
+          prog->decoder.layer_count != df->layer_count ||
+          prog->decoder.layers.size() != df->layers.size()) {
+        return internal::fail(
+            Stage::kPreparation, ErrorCode::kInconsistent,
+            "persisted Metal decoder program facts do not match resolved model",
+            manifest_path.string());
+      }
+      for (std::size_t i = 0; i < df->layers.size(); ++i) {
+        const auto& pl = prog->decoder.layers[i];
+        const auto& fl = df->layers[i];
+        if (pl.layer_index != fl.attention.layer_index ||
+            pl.num_q_heads != fl.attention.num_q_heads ||
+            pl.num_kv_heads != fl.attention.num_kv_heads ||
+            pl.head_dim != fl.attention.head_dim ||
+            pl.kv_owner_id != fl.attention.kv_owner_id ||
+            pl.ffn_dim != fl.ffn_dim ||
+            pl.input_norm_binding_index != fl.input_norm_binding_index ||
+            pl.ffn_norm_binding_index != fl.ffn_norm_binding_index) {
+          return internal::fail(
+              Stage::kPreparation, ErrorCode::kInconsistent,
+              "persisted Metal decoder layer facts do not match resolved model",
+              manifest_path.string());
+        }
+      }
+    } else if (detail::workload_is_attention(prog->workload)) {
       verify_cfg.base.attention_layer_index = prog->attention.layer_index;
       verify_cfg.base.kv_cache_encoding = prog->attention.kv_encoding;
       verify_cfg.base.kv_cache_access = prog->attention.kv_access;
@@ -1542,6 +1797,8 @@ SegmentWorkloadKind map_diagnostic_segment(DiagnosticSegment seg) noexcept {
       return SegmentWorkloadKind::kLayerAttention;
     case DiagnosticSegment::kEmbeddingToLayerAttention:
       return SegmentWorkloadKind::kEmbeddingToLayerAttention;
+    case DiagnosticSegment::kDecoderStack:
+      return SegmentWorkloadKind::kDecoderStack;
   }
   return SegmentWorkloadKind::kNone;
 }
@@ -1575,6 +1832,8 @@ SegmentWorkloadKind map_benchmark_segment(
       return SegmentWorkloadKind::kLayerAttention;
     case benchmark_internal::BenchmarkSegment::kEmbeddingToLayerAttention:
       return SegmentWorkloadKind::kEmbeddingToLayerAttention;
+    case benchmark_internal::BenchmarkSegment::kDecoderStack:
+      return SegmentWorkloadKind::kDecoderStack;
   }
   return SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm;
 }
@@ -1595,6 +1854,9 @@ std::shared_ptr<const runtime::ExecutionImplementation> make_metal_execution(
              ExecutionScope::kEmbeddingToAttentionLayer) {
     cfg.segment_mode = SegmentExecutionMode::kScopedAttentionSegment;
     cfg.workload = SegmentWorkloadKind::kEmbeddingToLayerAttention;
+  } else if (options.execution_scope == ExecutionScope::kDecoderStack) {
+    cfg.segment_mode = SegmentExecutionMode::kScopedDecoderStack;
+    cfg.workload = SegmentWorkloadKind::kDecoderStack;
   }
 #ifdef METALLM_DIAGNOSTICS
   const SegmentWorkloadKind diag_wl =

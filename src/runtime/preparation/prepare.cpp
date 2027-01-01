@@ -616,7 +616,8 @@ Result<void> allocate_state_pool(PreparedModel::State& state,
       dev_buf = device_buffer_by_pool_index.at(plane.buffer_index);
       MTL::Buffer* mbuf = state.buffers[dev_buf];
       gpu_addr = mbuf->gpuAddress() + plane.base_offset;
-      cpu_vis = (mbuf->contents() != nullptr);
+      cpu_vis = (mbuf->storageMode() == MTL::StorageModeShared &&
+                 mbuf->contents() != nullptr);
     }
     state.cache_planes.push_back(PreparedCachePlane{
         .plane_index = plane.plane_index,

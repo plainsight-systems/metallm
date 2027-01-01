@@ -56,10 +56,10 @@ inline OwnedMtl<MTL::Buffer> alloc_mtl_buffer(
   return own_mtl(device.newBuffer(bytes, options));
 }
 
-// Bumped to v6 for phase-scoped prefill/decode attention scratch bindings.
-inline constexpr std::uint32_t kBindingAbiVersion = 5;
-inline constexpr std::uint32_t kDispatchProgramFormatVersion = 6;
-inline constexpr std::uint32_t kImplementationVersion = 6;
+// Bumped to v8 for dynamically sized decoder CoW capacity and metadata.
+inline constexpr std::uint32_t kBindingAbiVersion = 6;
+inline constexpr std::uint32_t kDispatchProgramFormatVersion = 8;
+inline constexpr std::uint32_t kImplementationVersion = 8;
 inline constexpr std::uint32_t kMaxHandoffBatchRows = 1024;
 inline constexpr std::uint32_t kMaxAttentionBatchRows = 256;
 inline constexpr std::uint32_t kMaxCowCopiesPerSubmission = 64;
@@ -72,6 +72,7 @@ inline constexpr std::uint32_t kFcThreadsPerGroup = 2;
 inline constexpr std::uint32_t kFcOutputF32 = 3;
 inline constexpr std::uint32_t kFcRoundGateUpBf16 = 4;
 inline constexpr std::uint32_t kFcUseRowIndices = 5;
+inline constexpr std::uint32_t kFcAddResidual = 6;
 
 // Function constant indices for `src/metal/kernels/attention.metal`.
 inline constexpr std::uint32_t kFcAttnNumQHeads = 0;
@@ -87,10 +88,13 @@ inline constexpr std::uint32_t kFcAttnPageTokens = 9;
 inline constexpr std::uint32_t kFcAttnThreadsPerGroup = 10;
 inline constexpr std::uint32_t kFcAttnQueriesPerSimd = 11;
 
-// Argument-table buffer binding indices for `embedding_rmsnorm.metal`.
+// Argument-table buffer binding indices for `embedding_rmsnorm.metal` and
+// `decoder_residual.metal`.
 inline constexpr std::uint32_t kBindingParams = 0;
 inline constexpr std::uint32_t kBindingTokenIds = 1;
+inline constexpr std::uint32_t kBindingSkipIn = 1;
 inline constexpr std::uint32_t kBindingEmbedWeight = 2;
+inline constexpr std::uint32_t kBindingBranchIn = 2;
 inline constexpr std::uint32_t kBindingNormWeight = 3;
 inline constexpr std::uint32_t kBindingResidualOut = 4;
 inline constexpr std::uint32_t kBindingNormOut = 5;
@@ -101,17 +105,17 @@ inline constexpr std::uint32_t kLinearBindingWeight = 1;
 inline constexpr std::uint32_t kLinearBindingOutput = 2;
 inline constexpr std::uint32_t kLinearBindingParams = 3;
 inline constexpr std::uint32_t kLinearBindingRowIndices = 4;
+inline constexpr std::uint32_t kLinearBindingResidual = 5;
 
 inline constexpr std::uint32_t kMaxBufferBindings = 12;
 inline constexpr std::uint32_t kParamsSliceBytes = 256;
-inline constexpr std::uint32_t kMaxDispatchesPerSubmission = 16;
-inline constexpr std::uint32_t kCommandSlotParamsBytes =
-    kParamsSliceBytes * kMaxDispatchesPerSubmission;
 
 // Documented per-object Metal 4 driver/host memory allowances derived from
-// planned concurrency, dispatch count, and unique specialized pipeline count.
+// planned concurrency, dispatch count, command buffer count, and unique
+// specialized pipeline count.
 inline constexpr std::uint64_t kPerCommandSlotMetalBytes = 576ULL << 10U;
 inline constexpr std::uint64_t kPerDispatchCommandHeapBytes = 16ULL << 10U;
+inline constexpr std::uint64_t kPerExtraCommandBufferMetalBytes = 384ULL << 10U;
 inline constexpr std::uint64_t kPerHandoffCopyCommandHeapBytes = 1024ULL;
 inline constexpr std::uint64_t kPerCommandSlotHostBytes = 8ULL << 10U;
 inline constexpr std::uint64_t kPerPipelineMetalBytes = 128ULL << 10U;
@@ -123,6 +127,7 @@ inline constexpr std::uint64_t kExecutorBaseMetalBytes = 256ULL << 10U;
 struct CommandSlotBudgetInput {
   std::size_t dispatch_count = 0;
   std::uint32_t handoff_copy_rows = 0;
+  std::uint32_t command_buffers_per_slot = 1;
 };
 
 inline std::uint64_t planned_command_slot_metal_bytes(
@@ -131,13 +136,18 @@ inline std::uint64_t planned_command_slot_metal_bytes(
       input.dispatch_count > 1U
           ? static_cast<std::uint64_t>(input.dispatch_count - 1U)
           : 0ULL;
+  const std::uint64_t extra_cbs =
+      input.command_buffers_per_slot > 1U
+          ? static_cast<std::uint64_t>(input.command_buffers_per_slot - 1U)
+          : 0ULL;
   const std::uint64_t handoff_bytes =
       input.handoff_copy_rows > 1U
           ? (static_cast<std::uint64_t>(input.handoff_copy_rows) *
              kPerHandoffCopyCommandHeapBytes)
           : 0ULL;
   return kPerCommandSlotMetalBytes +
-         extra_dispatches * kPerDispatchCommandHeapBytes + handoff_bytes;
+         extra_dispatches * kPerDispatchCommandHeapBytes +
+         extra_cbs * kPerExtraCommandBufferMetalBytes + handoff_bytes;
 }
 
 // Exact host mirror of `SegmentDispatchParams` in `embedding_rmsnorm.metal`.
@@ -213,6 +223,7 @@ enum class SegmentExecutionMode : std::uint8_t {
   kDiagnosticSegment = 1,
   kBenchmarkSegment = 2,
   kScopedAttentionSegment = 3,
+  kScopedDecoderStack = 4,
 };
 
 enum class SegmentWorkloadKind : std::uint8_t {
@@ -229,11 +240,16 @@ enum class SegmentWorkloadKind : std::uint8_t {
   kQwen3TiedVocabulary = 10,
   kLayerAttention = 11,
   kEmbeddingToLayerAttention = 12,
+  kDecoderStack = 13,
 };
 
 inline bool workload_is_attention(SegmentWorkloadKind kind) noexcept {
   return kind == SegmentWorkloadKind::kLayerAttention ||
          kind == SegmentWorkloadKind::kEmbeddingToLayerAttention;
+}
+
+inline bool workload_is_decoder(SegmentWorkloadKind kind) noexcept {
+  return kind == SegmentWorkloadKind::kDecoderStack;
 }
 
 inline bool workload_uses_external_input(SegmentWorkloadKind kind) noexcept {
@@ -252,6 +268,7 @@ inline bool workload_uses_external_input(SegmentWorkloadKind kind) noexcept {
     case SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm:
     case SegmentWorkloadKind::kQwen3EmbeddingToLayer0Qkv:
     case SegmentWorkloadKind::kEmbeddingToLayerAttention:
+    case SegmentWorkloadKind::kDecoderStack:
       return false;
   }
   return false;
@@ -260,7 +277,8 @@ inline bool workload_uses_external_input(SegmentWorkloadKind kind) noexcept {
 inline bool workload_produces_embed_norm(SegmentWorkloadKind kind) noexcept {
   return kind == SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm ||
          kind == SegmentWorkloadKind::kQwen3EmbeddingToLayer0Qkv ||
-         kind == SegmentWorkloadKind::kEmbeddingToLayerAttention;
+         kind == SegmentWorkloadKind::kEmbeddingToLayerAttention ||
+         kind == SegmentWorkloadKind::kDecoderStack;
 }
 
 struct SegmentConfigOptions {
@@ -302,6 +320,8 @@ enum class KernelOpPattern : std::uint8_t {
   kAttentionDecodeSplitKvGrouped,
   kAttentionDecodeSplitMerge,
   kCachePartialPageCopy,
+  kDecoderResidualAdd,
+  kFusedResidualRmsNorm,
 };
 
 enum class ProjectionRole : std::uint8_t {
@@ -475,6 +495,41 @@ Result<AttentionKernelChoice> select_attention_kernels(
     const AttentionLayerFacts& facts, const runtime::DeviceCapabilities& device,
     const runtime::ShapeEnvelope& shape, const SegmentConfigOptions& config);
 
+struct DecoderLayerFacts {
+  AttentionLayerFacts attention;
+  float input_norm_eps = 0.0F;
+  std::uint32_t input_norm_binding_index = UINT32_MAX;
+  std::uint32_t input_norm_op_id = 0;
+  std::uint32_t attn_residual_add_op_id = 0;
+  float ffn_norm_eps = 0.0F;
+  std::uint32_t ffn_norm_binding_index = UINT32_MAX;
+  std::uint32_t ffn_norm_op_id = 0;
+  std::uint32_t ffn_dim = 0;
+  std::uint32_t gate_binding_index = UINT32_MAX;
+  std::uint32_t up_binding_index = UINT32_MAX;
+  std::uint32_t down_binding_index = UINT32_MAX;
+  std::uint32_t ffn_op_id = 0;
+  std::uint32_t ffn_residual_add_op_id = 0;
+};
+
+struct DecoderStackFacts {
+  std::uint32_t hidden_size = 0;
+  std::uint32_t vocab_size = 0;
+  std::uint32_t layer_count = 0;
+  std::uint32_t embed_binding_index = UINT32_MAX;
+  std::uint32_t embed_op_id = 0;
+  std::vector<DecoderLayerFacts> layers;
+};
+
+// Family-agnostic validation of a dense BF16 Metal 4 decoder stack prefix
+// `[0, layer_count)` from resolved model semantics (refusing unsupported
+// residual topologies, post-norms, unit-offset norms, layer scalars, embedding
+// scaling, PLE, DeltaNet, MoE, non-SiLU gated FFN, or quantized weights).
+Result<DecoderStackFacts> validate_decoder_stack_model(
+    const models::ResolvedModel& model,
+    const runtime::DeviceCapabilities* device,
+    const SegmentConfigOptions& config);
+
 // Validates hardware support, Qwen3 BF16 model facts, logical graph op
 // provenance, and production full-coverage honesty WITHOUT fabricating any
 // shape envelope. Used by `requirements()` and `bind_program_asset()`.
@@ -529,6 +584,7 @@ struct PipelineSpec {
   bool output_f32 = false;
   bool round_gate_up_bf16 = true;
   bool use_row_indices = false;
+  bool add_residual = false;
   // Attention specialization constants (when `has_attention_constants` is
   // true):
   std::uint32_t attn_num_q_heads = 0;
@@ -554,6 +610,8 @@ enum class DispatchStepKind : std::uint8_t {
   kSwiGluActivation = 4,
   kAttentionPrep = 5,
   kAttentionCore = 6,
+  kResidualAdd = 7,
+  kFusedResidualRmsNorm = 8,
 };
 
 enum class StepBufferSlot : std::uint8_t {
@@ -567,6 +625,12 @@ enum class StepBufferSlot : std::uint8_t {
   kAttnQkvScratch = 7,
   kAttnQScratch = 8,
   kAttnOutScratch = 9,
+  kResidualA = 10,
+  kResidualB = 11,
+  kAttnBranchOut = 12,
+  kFfnBranchOut = 13,
+  kGateUpScratch = 14,
+  kFfnActScratch = 15,
 };
 
 struct AttentionProgramMeta {
@@ -646,6 +710,131 @@ struct AttentionProgramMeta {
   std::uint32_t page_table_buffer_id = 0;
 };
 
+struct DecoderLayerProgramMeta {
+  std::uint32_t layer_index = 0;
+  std::uint32_t num_q_heads = 0;
+  std::uint32_t num_kv_heads = 0;
+  std::uint32_t head_dim = 0;
+  std::uint32_t rope_dim = 0;
+  std::uint32_t rope_freq_dim = 0;
+  std::uint32_t q_norm_kind = kAttnNormNone;
+  std::uint32_t k_norm_kind = kAttnNormNone;
+  std::uint32_t v_norm_kind = kAttnNormNone;
+  float attention_scale = 0.0F;
+  float q_norm_eps = 0.0F;
+  float k_norm_eps = 0.0F;
+  float v_norm_eps = 0.0F;
+  float rope_theta = 0.0F;
+  std::uint32_t sliding_window = 0;
+  bool value_reuses_key_projection = false;
+  bool is_kv_producer = true;
+  std::uint32_t kv_state_id = 0;
+  std::uint32_t kv_owner_id = 0;
+  std::uint32_t q_norm_binding_index = UINT32_MAX;
+  std::uint32_t k_norm_binding_index = UINT32_MAX;
+  std::uint32_t input_norm_binding_index = UINT32_MAX;
+  float input_norm_eps = 0.0F;
+  std::uint32_t ffn_norm_binding_index = UINT32_MAX;
+  float ffn_norm_eps = 0.0F;
+  std::uint32_t ffn_dim = 0;
+  std::uint32_t decode_queries_per_simd = 1;
+  std::uint32_t max_split_kv_partitions = 1;
+  std::uint32_t split_kv_min_context = 0;
+  std::uint32_t split_kv_max_active_rows = 0;
+  std::uint32_t prep_fused_pipeline_id = UINT32_MAX;
+  std::uint32_t prep_norm_pipeline_id = UINT32_MAX;
+  std::uint32_t prep_rope_pipeline_id = UINT32_MAX;
+  std::uint32_t prep_kv_write_pipeline_id = UINT32_MAX;
+  std::uint32_t prefill_pipeline_id = UINT32_MAX;
+  std::uint32_t prefill_tile_q = 4;
+  std::uint32_t decode_single_pipeline_id = UINT32_MAX;
+  std::uint32_t decode_split_pipeline_id = UINT32_MAX;
+  std::uint32_t decode_merge_pipeline_id = UINT32_MAX;
+};
+
+struct DecoderProgramMeta {
+  bool enabled = false;
+  std::uint32_t layer_count = 0;
+  DecoderResidualMode requested_residual_mode = DecoderResidualMode::kDefault;
+  DecoderResidualMode resolved_residual_mode = DecoderResidualMode::kStandalone;
+  std::uint32_t layers_per_command_buffer = 0;
+  std::uint32_t command_buffers_per_slot = 1;
+  std::uint32_t page_tokens = 16;
+  Encoding kv_encoding = Encoding::kBF16;
+  runtime::CacheStorageAccess kv_access =
+      runtime::CacheStorageAccess::kPrivateGpu;
+  std::uint32_t max_sequences = 1;
+  std::uint32_t max_decode_tokens = 1;
+  std::uint32_t max_context_tokens = 0;
+  std::uint32_t max_pages_per_seq = 0;
+  std::uint32_t physical_group_count = 1;
+  AttentionDecodeMode decode_mode = AttentionDecodeMode::kDefault;
+  bool share_output_buffer = false;
+  bool separate_primary_output_buffer = false;
+  std::uint32_t cow_copy_pipeline_id = UINT32_MAX;
+  std::uint32_t max_qkv_dim = 0;
+  std::uint32_t max_q_dim = 0;
+  std::uint32_t max_kv_dim = 0;
+  std::uint32_t max_ffn_dim = 0;
+  std::uint32_t diagnostic_capture_layer = UINT32_MAX;
+
+  std::vector<DecoderLayerProgramMeta> layers;
+
+  // Reusable per-slot prefill working buffers (shared across all layers;
+  // `residual_a` = `program.residual_buffer_ids`, `norm_out` =
+  // `program.norm_out_buffer_ids`, `primary_out` =
+  // `program.primary_out_buffer_ids`).
+  std::vector<std::uint32_t> residual_b_buffer_ids;
+  std::vector<std::uint32_t> qkv_scratch_buffer_ids;
+  std::vector<std::uint32_t> q_scratch_buffer_ids;
+  std::vector<std::uint32_t> k_tmp_buffer_ids;
+  std::vector<std::uint32_t> v_tmp_buffer_ids;
+  std::vector<std::uint32_t> attn_out_buffer_ids;
+  std::vector<std::uint32_t> attn_branch_out_buffer_ids;
+  std::vector<std::uint32_t> gate_up_scratch_buffer_ids;
+  std::vector<std::uint32_t> ffn_act_scratch_buffer_ids;
+  std::vector<std::uint32_t> ffn_branch_out_buffer_ids;
+  std::vector<std::uint32_t> attn_meta_buffer_ids;
+
+  // Reusable per-slot decode working, split-KV, and staging buffers.
+  std::vector<std::uint32_t> decode_residual_a_buffer_ids;
+  std::vector<std::uint32_t> decode_residual_b_buffer_ids;
+  std::vector<std::uint32_t> decode_norm_out_buffer_ids;
+  std::vector<std::uint32_t> decode_primary_out_buffer_ids;
+  std::vector<std::uint32_t> decode_qkv_scratch_buffer_ids;
+  std::vector<std::uint32_t> decode_q_scratch_buffer_ids;
+  std::vector<std::uint32_t> decode_k_tmp_buffer_ids;
+  std::vector<std::uint32_t> decode_v_tmp_buffer_ids;
+  std::vector<std::uint32_t> decode_attn_out_buffer_ids;
+  std::vector<std::uint32_t> decode_attn_branch_out_buffer_ids;
+  std::vector<std::uint32_t> decode_gate_up_scratch_buffer_ids;
+  std::vector<std::uint32_t> decode_ffn_act_scratch_buffer_ids;
+  std::vector<std::uint32_t> decode_ffn_branch_out_buffer_ids;
+  std::vector<std::uint32_t> split_ms_buffer_ids;
+  std::vector<std::uint32_t> split_v_buffer_ids;
+  std::vector<std::uint32_t> decode_params_buffer_ids;
+  std::vector<std::uint32_t> decode_token_ids_buffer_ids;
+  std::vector<std::uint32_t> decode_attn_meta_buffer_ids;
+
+  // Optional diagnostic-only per-slot probe capture buffers (CPU-visible,
+  // budgeted in `ScratchLayoutPlan`, populated ONLY when
+  // `diagnostic_capture_layer < layer_count` in `METALLM_DIAGNOSTICS` builds).
+  std::vector<std::uint32_t> diag_layer_in_buffer_ids;
+  std::vector<std::uint32_t> diag_layer_in_norm_buffer_ids;
+  std::vector<std::uint32_t> diag_layer_post_attn_res_buffer_ids;
+  std::vector<std::uint32_t> diag_layer_ffn_norm_buffer_ids;
+  std::vector<std::uint32_t> diag_layer_out_buffer_ids;
+  std::vector<std::uint32_t> diag_next_in_norm_buffer_ids;
+  std::vector<std::uint32_t> decode_diag_layer_in_buffer_ids;
+  std::vector<std::uint32_t> decode_diag_layer_in_norm_buffer_ids;
+  std::vector<std::uint32_t> decode_diag_layer_post_attn_res_buffer_ids;
+  std::vector<std::uint32_t> decode_diag_layer_ffn_norm_buffer_ids;
+  std::vector<std::uint32_t> decode_diag_layer_out_buffer_ids;
+  std::vector<std::uint32_t> decode_diag_next_in_norm_buffer_ids;
+
+  std::uint32_t page_table_buffer_id = 0;
+};
+
 struct RowRangeVariant {
   std::uint32_t min_rows = 1;
   std::uint32_t max_rows = 1;
@@ -682,6 +871,15 @@ struct DispatchStepSpec {
   // Optional gather pipeline used before TensorOps when `supports_row_indices`
   // is true (`UINT32_MAX` when unused).
   std::uint32_t gather_pipeline_id = UINT32_MAX;
+
+  // Multi-layer decoder step metadata:
+  std::uint32_t layer_index = 0;
+  std::uint32_t norm_binding_index = UINT32_MAX;
+  float norm_epsilon = 0.0F;
+  StepBufferSlot residual_slot = StepBufferSlot::kNone;
+  StepBufferSlot secondary_output_slot = StepBufferSlot::kNone;
+  bool add_residual = false;
+  std::uint32_t command_buffer_group = 0;
 };
 
 struct MetalDispatchProgram {
@@ -739,7 +937,24 @@ struct MetalDispatchProgram {
   std::vector<PipelineSpec> pipelines;
   std::vector<DispatchStepSpec> dispatches;
   AttentionProgramMeta attention;
+  DecoderProgramMeta decoder;
 };
+
+// Exact dispatch, parameter-slice, command-buffer, and CoW metadata capacities
+// derived from a prepared `MetalDispatchProgram` (replaces any fixed magic
+// dispatch cap).
+struct ProgramDispatchCapacities {
+  std::uint32_t max_encoded_dispatches = 1;
+  std::uint32_t max_params_slices = 1;
+  std::uint64_t params_buffer_bytes = kParamsSliceBytes;
+  std::uint32_t command_buffers_per_slot = 1;
+  std::uint32_t max_cow_copies = 0;
+  std::uint32_t cow_planes_per_copy = 0;
+  std::uint64_t cow_meta_bytes = 0;
+};
+
+Result<ProgramDispatchCapacities> compute_program_dispatch_capacities(
+    const MetalDispatchProgram& program);
 
 // Selects kernels ONCE for `(model, device, shape, config)` and builds physical
 // buffers with physical dispatch lifetimes and reusable archive identity.
@@ -813,6 +1028,9 @@ std::vector<std::uint64_t> query_metal_executor_allocator_sizes(
 
 std::vector<std::uint64_t> query_attention_runner_allocator_sizes(
     const AttentionSegmentRunner& runner);
+
+std::vector<std::uint64_t> query_decoder_runner_allocator_sizes(
+    const DecoderStackRunner& runner);
 
 struct BoundLeaseTraceEntry {
   std::uint64_t submission_id = 0;

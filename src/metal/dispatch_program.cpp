@@ -23,7 +23,7 @@ namespace metallm::metal::detail {
 namespace {
 
 constexpr Stage kStage = Stage::kPlanning;
-constexpr std::uint64_t kMaxProgramJsonBytes = 4U << 20U;
+constexpr std::uint64_t kMaxProgramJsonBytes = 16U << 20U;
 
 std::uint64_t encoding_elem_bytes(Encoding enc) noexcept {
   return enc == Encoding::kF32 ? 4ULL : 2ULL;
@@ -75,6 +75,8 @@ std::string compute_pipeline_key(const PipelineSpec& spec,
   material += spec.round_gate_up_bf16 ? "1" : "0";
   material += "|ridx=";
   material += spec.use_row_indices ? "1" : "0";
+  material += "|ares=";
+  material += spec.add_residual ? "1" : "0";
   if (spec.has_attention_constants) {
     material += "|hq=";
     material += std::to_string(spec.attn_num_q_heads);
@@ -224,6 +226,21 @@ std::string compute_program_key(const MetalDispatchProgram& program,
     material += std::to_string(d.output_dim);
     material += ':';
     material += std::to_string(d.gather_pipeline_id);
+    material += ":L=";
+    material += std::to_string(d.layer_index);
+    material += ":nb=";
+    material += std::to_string(d.norm_binding_index);
+    material += ":ne=";
+    material += std::to_string(std::bit_cast<std::uint32_t>(d.norm_epsilon));
+    material += ":rs=";
+    material += std::to_string(static_cast<std::uint32_t>(d.residual_slot));
+    material += ":so=";
+    material +=
+        std::to_string(static_cast<std::uint32_t>(d.secondary_output_slot));
+    material += ":ar=";
+    material += d.add_residual ? "1" : "0";
+    material += ":cbg=";
+    material += std::to_string(d.command_buffer_group);
     for (const std::uint32_t wb : d.weight_binding_indices) {
       material += ",wb=";
       material += std::to_string(wb);
@@ -319,6 +336,104 @@ std::string compute_program_key(const MetalDispatchProgram& program,
                 std::to_string(a.decode_single_pipeline_id) + "," +
                 std::to_string(a.decode_split_pipeline_id) + "," +
                 std::to_string(a.decode_merge_pipeline_id);
+  }
+  if (program.decoder.enabled) {
+    const DecoderProgramMeta& dm = program.decoder;
+    material += "|DEC:K=";
+    material += std::to_string(dm.layer_count);
+    material += ",rqrm=";
+    material +=
+        std::to_string(static_cast<std::uint32_t>(dm.requested_residual_mode));
+    material += ",rsrm=";
+    material +=
+        std::to_string(static_cast<std::uint32_t>(dm.resolved_residual_mode));
+    material += ",lpcb=";
+    material += std::to_string(dm.layers_per_command_buffer);
+    material += ",cbs=";
+    material += std::to_string(dm.command_buffers_per_slot);
+    material += ",pg=";
+    material += std::to_string(dm.page_tokens);
+    material += ",kvc=";
+    material += std::to_string(static_cast<std::uint32_t>(dm.kv_encoding));
+    material += ",kva=";
+    material += std::to_string(static_cast<std::uint32_t>(dm.kv_access));
+    material += ",ms=";
+    material += std::to_string(dm.max_sequences);
+    material += ",mdt=";
+    material += std::to_string(dm.max_decode_tokens);
+    material += ",mc=";
+    material += std::to_string(dm.max_context_tokens);
+    material += ",mp=";
+    material += std::to_string(dm.max_pages_per_seq);
+    material += ",pgc=";
+    material += std::to_string(dm.physical_group_count);
+    material += ",dm=";
+    material += std::to_string(static_cast<std::uint32_t>(dm.decode_mode));
+    material += ",sh=";
+    material += dm.share_output_buffer ? "1" : "0";
+    material += ",sep=";
+    material += dm.separate_primary_output_buffer ? "1" : "0";
+    material += ",cow=";
+    material += std::to_string(dm.cow_copy_pipeline_id);
+    material += ",dcap=";
+    material += std::to_string(dm.diagnostic_capture_layer);
+    for (const DecoderLayerProgramMeta& lm : dm.layers) {
+      material += "|DL:";
+      material += std::to_string(lm.layer_index);
+      material += ",hq=";
+      material += std::to_string(lm.num_q_heads);
+      material += ",hkv=";
+      material += std::to_string(lm.num_kv_heads);
+      material += ",hd=";
+      material += std::to_string(lm.head_dim);
+      material += ",rd=";
+      material += std::to_string(lm.rope_dim);
+      material += ",rfd=";
+      material += std::to_string(lm.rope_freq_dim);
+      material += ",qn=";
+      material += std::to_string(lm.q_norm_kind);
+      material += ",kn=";
+      material += std::to_string(lm.k_norm_kind);
+      material += ",vn=";
+      material += std::to_string(lm.v_norm_kind);
+      material += ",sc=";
+      material +=
+          std::to_string(std::bit_cast<std::uint32_t>(lm.attention_scale));
+      material += ",th=";
+      material += std::to_string(std::bit_cast<std::uint32_t>(lm.rope_theta));
+      material += ",win=";
+      material += std::to_string(lm.sliding_window);
+      material += ",keqv=";
+      material += lm.value_reuses_key_projection ? "1" : "0";
+      material += ",prod=";
+      material += lm.is_kv_producer ? "1" : "0";
+      material += ",own=";
+      material += std::to_string(lm.kv_owner_id);
+      material += ",inb=";
+      material += std::to_string(lm.input_norm_binding_index);
+      material += ",ine=";
+      material +=
+          std::to_string(std::bit_cast<std::uint32_t>(lm.input_norm_eps));
+      material += ",fnb=";
+      material += std::to_string(lm.ffn_norm_binding_index);
+      material += ",fne=";
+      material += std::to_string(std::bit_cast<std::uint32_t>(lm.ffn_norm_eps));
+      material += ",fd=";
+      material += std::to_string(lm.ffn_dim);
+      material += ",qps=";
+      material += std::to_string(lm.decode_queries_per_simd);
+      material += ",sp=";
+      material += std::to_string(lm.max_split_kv_partitions);
+      material += ",pids=";
+      material += std::to_string(lm.prep_fused_pipeline_id) + "," +
+                  std::to_string(lm.prep_norm_pipeline_id) + "," +
+                  std::to_string(lm.prep_rope_pipeline_id) + "," +
+                  std::to_string(lm.prep_kv_write_pipeline_id) + "," +
+                  std::to_string(lm.prefill_pipeline_id) + "," +
+                  std::to_string(lm.decode_single_pipeline_id) + "," +
+                  std::to_string(lm.decode_split_pipeline_id) + "," +
+                  std::to_string(lm.decode_merge_pipeline_id);
+    }
   }
   return sha256_str(material);
 }
@@ -655,24 +770,9 @@ bool bindings_are_contiguous_aligned_source(
   return true;
 }
 
-Result<AttentionLayerFacts> validate_attention_layer_model(
-    const models::ResolvedModel& model,
-    const runtime::DeviceCapabilities* device,
-    const SegmentConfigOptions& config) {
-  if (device != nullptr) {
-    if (auto ok = check_metal4_device_support(*device); !ok) {
-      return std::unexpected(ok.error());
-    }
-  }
-  if (!model.artifact.tensors.has_value()) {
-    return internal::fail(kStage, ErrorCode::kInvalidArgument,
-                          "resolved model has no tensor inventory");
-  }
-  if (model.layers.empty()) {
-    return internal::fail(kStage, ErrorCode::kInvalidArgument,
-                          "resolved model has no layers");
-  }
-  const std::uint32_t layer_idx = config.base.attention_layer_index;
+Result<AttentionLayerFacts> validate_attention_layer_at(
+    const models::ResolvedModel& model, const runtime::LogicalGraph& graph,
+    std::uint32_t layer_idx, Encoding kv_cache_encoding, bool need_embed_norm) {
   if (layer_idx >= model.layers.size()) {
     return internal::fail(kStage, ErrorCode::kInvalidArgument,
                           "attention_layer_index (" +
@@ -680,8 +780,6 @@ Result<AttentionLayerFacts> validate_attention_layer_model(
                               ") exceeds model layer count (" +
                               std::to_string(model.layers.size()) + ")");
   }
-  const bool need_embed_norm =
-      (config.workload == SegmentWorkloadKind::kEmbeddingToLayerAttention);
   if (need_embed_norm && layer_idx != 0U) {
     return internal::fail(
         kStage, ErrorCode::kInvalidArgument,
@@ -694,8 +792,8 @@ Result<AttentionLayerFacts> validate_attention_layer_model(
                           "model hidden or vocabulary size exceeds supported "
                           "Metal 4 kernel range");
   }
-  if (config.base.kv_cache_encoding != Encoding::kBF16 &&
-      config.base.kv_cache_encoding != Encoding::kF16) {
+  if (kv_cache_encoding != Encoding::kBF16 &&
+      kv_cache_encoding != Encoding::kF16) {
     return internal::fail(
         kStage, ErrorCode::kUnsupported,
         "Metal 4 paged attention supports BF16 and F16 KV cache encodings "
@@ -1015,14 +1113,10 @@ Result<AttentionLayerFacts> validate_attention_layer_model(
     }
   }
 
-  auto graph = runtime::compile_logical_graph(model);
-  if (!graph) {
-    return std::unexpected(graph.error());
-  }
   std::optional<std::uint32_t> embed_op_id;
   std::optional<std::uint32_t> norm_op_id;
   std::optional<std::uint32_t> attn_op_id;
-  for (const runtime::GraphOp& op : graph->ops) {
+  for (const runtime::GraphOp& op : graph.ops) {
     if (op.kind == runtime::GraphOpKind::kTokenEmbedding &&
         !op.layer.has_value()) {
       embed_op_id = op.id;
@@ -1081,6 +1175,385 @@ Result<AttentionLayerFacts> validate_attention_layer_model(
       .k_norm_binding_index = k_norm_binding.value_or(UINT32_MAX),
       .attn_op_id = *attn_op_id,
   };
+}
+
+Result<AttentionLayerFacts> validate_attention_layer_model(
+    const models::ResolvedModel& model,
+    const runtime::DeviceCapabilities* device,
+    const SegmentConfigOptions& config) {
+  if (device != nullptr) {
+    if (auto ok = check_metal4_device_support(*device); !ok) {
+      return std::unexpected(ok.error());
+    }
+  }
+  if (!model.artifact.tensors.has_value()) {
+    return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                          "resolved model has no tensor inventory");
+  }
+  if (model.layers.empty()) {
+    return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                          "resolved model has no layers");
+  }
+  auto graph = runtime::compile_logical_graph(model);
+  if (!graph) {
+    return std::unexpected(graph.error());
+  }
+  const bool need_embed_norm =
+      (config.workload == SegmentWorkloadKind::kEmbeddingToLayerAttention);
+  return validate_attention_layer_at(
+      model, *graph, config.base.attention_layer_index,
+      config.base.kv_cache_encoding, need_embed_norm);
+}
+
+Result<void> validate_standard_block_norm(const models::NormSpec& norm,
+                                          std::string_view label) {
+  if (norm.group_size.has_value()) {
+    return internal::fail(
+        kStage, ErrorCode::kUnsupported,
+        "grouped normalization is not covered by Metal 4 decoder for " +
+            std::string(label));
+  }
+  if (norm.gate_activation.has_value()) {
+    return internal::fail(
+        kStage, ErrorCode::kUnsupported,
+        "gated normalization is not covered by Metal 4 decoder for " +
+            std::string(label));
+  }
+  if (!(norm.epsilon > 0.0) || !std::isfinite(norm.epsilon)) {
+    return internal::fail(
+        kStage, ErrorCode::kInvalidArgument,
+        "normalization epsilon must be positive and finite for " +
+            std::string(label));
+  }
+  switch (norm.kind) {
+    case models::NormSpec::Kind::kRmsNorm:
+      return {};
+    case models::NormSpec::Kind::kRmsNormUnitOffset:
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          "unit-offset (1 + w) Gemma-style RMSNorm is not covered by Metal 4 "
+          "decoder for " +
+              std::string(label));
+    case models::NormSpec::Kind::kRmsNormGated:
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          "gated RMSNorm is not covered by Metal 4 decoder for " +
+              std::string(label));
+    case models::NormSpec::Kind::kRmsNormUnscaled:
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          "unscaled RMSNorm is not covered by Metal 4 decoder block norm for " +
+              std::string(label));
+  }
+  return internal::fail(
+      kStage, ErrorCode::kUnsupported,
+      "unsupported normalization kind for " + std::string(label));
+}
+
+Result<DecoderStackFacts> validate_decoder_stack_model(
+    const models::ResolvedModel& model,
+    const runtime::DeviceCapabilities* device,
+    const SegmentConfigOptions& config) {
+  if (device != nullptr) {
+    if (auto ok = check_metal4_device_support(*device); !ok) {
+      return std::unexpected(ok.error());
+    }
+  }
+  if (!model.artifact.tensors.has_value()) {
+    return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                          "resolved model has no tensor inventory");
+  }
+  if (model.layers.empty()) {
+    return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                          "resolved model has no layers");
+  }
+  if (model.hidden_size == 0 || model.hidden_size > UINT32_MAX ||
+      model.vocabulary_size == 0 || model.vocabulary_size > UINT32_MAX) {
+    return internal::fail(kStage, ErrorCode::kUnsupported,
+                          "model hidden or vocabulary size exceeds supported "
+                          "Metal 4 decoder range");
+  }
+  if (config.base.kv_cache_encoding != Encoding::kBF16 &&
+      config.base.kv_cache_encoding != Encoding::kF16) {
+    return internal::fail(
+        kStage, ErrorCode::kUnsupported,
+        "Metal 4 decoder stack supports BF16 and F16 KV cache encodings only");
+  }
+  const std::uint32_t resolved_layers =
+      config.base.decoder_layer_count == 0U
+          ? static_cast<std::uint32_t>(model.layers.size())
+          : config.base.decoder_layer_count;
+  if (resolved_layers == 0U || resolved_layers > model.layers.size()) {
+    return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                          "decoder_layer_count (" +
+                              std::to_string(config.base.decoder_layer_count) +
+                              ") must be in [0, " +
+                              std::to_string(model.layers.size()) + "]");
+  }
+  if (model.output.embedding_scale.has_value()) {
+    const double scale = *model.output.embedding_scale;
+    if (!std::isfinite(scale) || scale != 1.0) {
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          "Metal 4 decoder stack does not cover scaled token embeddings "
+          "(embedding_scale != 1.0)");
+    }
+  }
+
+  std::optional<std::uint32_t> embed_binding;
+  for (std::uint32_t i = 0; i < model.bindings.size(); ++i) {
+    const models::TensorBinding& b = model.bindings[i];
+    if (!b.layer.has_value() && b.role == models::TensorRole::kTokenEmbedding) {
+      embed_binding = i;
+      break;
+    }
+  }
+  if (!embed_binding.has_value()) {
+    return internal::fail(kStage, ErrorCode::kInconsistent,
+                          "resolved model is missing kTokenEmbedding binding");
+  }
+  if (auto ok = check_bf16_matrix_binding(
+          model, {*embed_binding, model.vocabulary_size, model.hidden_size,
+                  "token_embedding"});
+      !ok) {
+    return std::unexpected(ok.error());
+  }
+
+  auto graph = runtime::compile_logical_graph(model);
+  if (!graph) {
+    return std::unexpected(graph.error());
+  }
+
+  std::optional<std::uint32_t> embed_op_id;
+  for (const runtime::GraphOp& op : graph->ops) {
+    if (op.kind == runtime::GraphOpKind::kTokenEmbedding &&
+        !op.layer.has_value()) {
+      embed_op_id = op.id;
+      break;
+    }
+  }
+  if (!embed_op_id.has_value()) {
+    return internal::fail(kStage, ErrorCode::kInconsistent,
+                          "logical graph is missing kTokenEmbedding op");
+  }
+
+  DecoderStackFacts out;
+  out.hidden_size = static_cast<std::uint32_t>(model.hidden_size);
+  out.vocab_size = static_cast<std::uint32_t>(model.vocabulary_size);
+  out.layer_count = resolved_layers;
+  out.embed_binding_index = *embed_binding;
+  out.embed_op_id = *embed_op_id;
+  out.layers.reserve(resolved_layers);
+
+  for (std::uint32_t l = 0; l < resolved_layers; ++l) {
+    const models::LayerSpec& layer = model.layers[l];
+    const std::string ltag = "layer " + std::to_string(l);
+    if (layer.auxiliary_embedding.has_value()) {
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          ltag +
+              " declares auxiliary/PLE per-layer embeddings, which are not "
+              "covered by Metal 4 dense decoder stack");
+    }
+    if (std::holds_alternative<models::HyperConnectionResidualSpec>(
+            layer.residual)) {
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          ltag +
+              " uses multi-stream hyper-connection residuals, which are not "
+              "covered by Metal 4 standard-residual decoder stack");
+    }
+    const auto* res =
+        std::get_if<models::StandardResidualSpec>(&layer.residual);
+    if (res == nullptr) {
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          ltag + " does not declare StandardResidualSpec semantics");
+    }
+    if (res->post_mixer_norm.has_value()) {
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          ltag +
+              " declares post-attention normalization, which is not covered "
+              "by Metal 4 pre-norm dense decoder stack");
+    }
+    if (res->post_feed_forward_norm.has_value()) {
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          ltag +
+              " declares post-feed-forward normalization, which is not "
+              "covered by Metal 4 pre-norm dense decoder stack");
+    }
+    if (res->has_layer_scalar) {
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          ltag +
+              " declares a per-layer residual scalar, which is not covered "
+              "by Metal 4 dense decoder stack");
+    }
+    if (auto ok = validate_standard_block_norm(res->pre_mixer_norm,
+                                               ltag + " pre_mixer_norm");
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+    if (!res->pre_feed_forward_norm.has_value()) {
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          ltag + " does not declare pre_feed_forward_norm RMSNorm");
+    }
+    if (auto ok = validate_standard_block_norm(*res->pre_feed_forward_norm,
+                                               ltag + " pre_feed_forward_norm");
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+
+    auto attn_facts = validate_attention_layer_at(
+        model, *graph, l, config.base.kv_cache_encoding, false);
+    if (!attn_facts) {
+      return std::unexpected(attn_facts.error());
+    }
+
+    if (std::holds_alternative<models::MoeSpec>(layer.feed_forward)) {
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          ltag +
+              " uses Mixture-of-Experts FFN, which is not covered by "
+              "Metal 4 dense decoder stack");
+    }
+    const auto* ffn = std::get_if<models::DenseMlpSpec>(&layer.feed_forward);
+    if (ffn == nullptr) {
+      return internal::fail(kStage, ErrorCode::kUnsupported,
+                            ltag + " does not declare DenseMlpSpec FFN");
+    }
+    if (!ffn->gated || ffn->activation != models::ActivationKind::kSilu) {
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          ltag +
+              " feed-forward must be gated SiLU (SwiGLU); non-gated or "
+              "non-SiLU activations (such as GELU) are not covered");
+    }
+    if (ffn->intermediate_size == 0 || ffn->intermediate_size > UINT32_MAX) {
+      return internal::fail(kStage, ErrorCode::kUnsupported,
+                            ltag + " FFN intermediate_size out of range");
+    }
+
+    std::optional<std::uint32_t> in_norm_b;
+    std::optional<std::uint32_t> ffn_norm_b;
+    std::optional<std::uint32_t> gate_b;
+    std::optional<std::uint32_t> up_b;
+    std::optional<std::uint32_t> down_b;
+    for (std::uint32_t i = 0; i < model.bindings.size(); ++i) {
+      const models::TensorBinding& b = model.bindings[i];
+      if (!b.layer.has_value() || *b.layer != l) {
+        continue;
+      }
+      switch (b.role) {
+        case models::TensorRole::kAttentionNorm:
+          in_norm_b = i;
+          break;
+        case models::TensorRole::kFeedForwardNorm:
+          ffn_norm_b = i;
+          break;
+        case models::TensorRole::kGateProjection:
+          gate_b = i;
+          break;
+        case models::TensorRole::kUpProjection:
+          up_b = i;
+          break;
+        case models::TensorRole::kDownProjection:
+          down_b = i;
+          break;
+        default:
+          break;
+      }
+    }
+    if (!in_norm_b.has_value() || !ffn_norm_b.has_value() ||
+        !gate_b.has_value() || !up_b.has_value() || !down_b.has_value()) {
+      return internal::fail(
+          kStage, ErrorCode::kInconsistent,
+          ltag + " is missing required norm or dense FFN weight bindings");
+    }
+    if (auto ok = check_bf16_vector_binding(
+            model, {*in_norm_b, model.hidden_size, ltag + " attention_norm"});
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+    if (auto ok = check_bf16_vector_binding(
+            model, {*ffn_norm_b, model.hidden_size, ltag + " ffn_norm"});
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+    if (auto ok = check_bf16_matrix_binding(
+            model, {*gate_b, ffn->intermediate_size, model.hidden_size,
+                    ltag + " gate_proj"});
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+    if (auto ok = check_bf16_matrix_binding(
+            model, {*up_b, ffn->intermediate_size, model.hidden_size,
+                    ltag + " up_proj"});
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+    if (auto ok = check_bf16_matrix_binding(
+            model, {*down_b, model.hidden_size, ffn->intermediate_size,
+                    ltag + " down_proj"});
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+
+    std::optional<std::uint32_t> in_norm_op;
+    std::optional<std::uint32_t> attn_add_op;
+    std::optional<std::uint32_t> ffn_norm_op;
+    std::optional<std::uint32_t> ffn_op;
+    std::optional<std::uint32_t> ffn_add_op;
+    for (const runtime::GraphOp& op : graph->ops) {
+      if (!op.layer.has_value() || *op.layer != l) {
+        continue;
+      }
+      if (op.kind == runtime::GraphOpKind::kNorm &&
+          op.name.find("attention_norm") != std::string::npos) {
+        in_norm_op = op.id;
+      } else if (op.kind == runtime::GraphOpKind::kNorm &&
+                 op.name.find("feed_forward_norm") != std::string::npos) {
+        ffn_norm_op = op.id;
+      } else if (op.kind == runtime::GraphOpKind::kFeedForward) {
+        ffn_op = op.id;
+      } else if (op.kind == runtime::GraphOpKind::kResidualAdd &&
+                 op.name.find("attention_residual_add") != std::string::npos) {
+        attn_add_op = op.id;
+      } else if (op.kind == runtime::GraphOpKind::kResidualAdd &&
+                 op.name.find("feed_forward_residual_add") !=
+                     std::string::npos) {
+        ffn_add_op = op.id;
+      }
+    }
+    if (!in_norm_op || !attn_add_op || !ffn_norm_op || !ffn_op || !ffn_add_op) {
+      return internal::fail(
+          kStage, ErrorCode::kInconsistent,
+          ltag +
+              " logical graph is missing required norm, FFN, or "
+              "residual-add ops");
+    }
+
+    out.layers.push_back(DecoderLayerFacts{
+        .attention = *attn_facts,
+        .input_norm_eps = static_cast<float>(res->pre_mixer_norm.epsilon),
+        .input_norm_binding_index = *in_norm_b,
+        .input_norm_op_id = *in_norm_op,
+        .attn_residual_add_op_id = *attn_add_op,
+        .ffn_norm_eps = static_cast<float>(res->pre_feed_forward_norm->epsilon),
+        .ffn_norm_binding_index = *ffn_norm_b,
+        .ffn_norm_op_id = *ffn_norm_op,
+        .ffn_dim = static_cast<std::uint32_t>(ffn->intermediate_size),
+        .gate_binding_index = *gate_b,
+        .up_binding_index = *up_b,
+        .down_binding_index = *down_b,
+        .ffn_op_id = *ffn_op,
+        .ffn_residual_add_op_id = *ffn_add_op,
+    });
+  }
+  return out;
 }
 
 Result<Qwen3ModelFacts> validate_qwen3_segment_model(
@@ -1312,16 +1785,22 @@ Result<Qwen3ModelFacts> validate_qwen3_segment_model(
   }
 #endif
   if (!allow_segment) {
-    const std::string missing = first_uncovered_op.empty()
-                                    ? "remaining model layers"
-                                    : first_uncovered_op;
+    std::string missing = "final_norm / output_projection";
+    for (const runtime::GraphOp& op : graph->ops) {
+      if ((op.kind == runtime::GraphOpKind::kNorm && !op.layer.has_value()) ||
+          op.kind == runtime::GraphOpKind::kOutputProjection) {
+        missing = op.name;
+        break;
+      }
+    }
     return internal::fail(
         kStage, ErrorCode::kUnsupported,
-        "Metal 4 backend covers embedding, input RMSNorm, and dense BF16 "
-        "projections only; uncovered operation '" +
+        "Metal 4 backend currently scopes dense BF16 execution to "
+        "ExecutionScope::kDecoderStack (through the final decoder residual); "
+        "uncovered full-model operation '" +
             missing +
-            "' (attention, KV cache, sampling) prevents a runnable "
-            "full-model inference plan");
+            "' (final model RMSNorm, output projection, sampling) prevents a "
+            "runnable full-model inference plan");
   }
 
   // Validate BF16 projection weights consumed by the selected segment workload.
@@ -1401,6 +1880,7 @@ Result<Qwen3ModelFacts> validate_qwen3_segment_model(
     case SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm:
     case SegmentWorkloadKind::kLayerAttention:
     case SegmentWorkloadKind::kEmbeddingToLayerAttention:
+    case SegmentWorkloadKind::kDecoderStack:
       break;
   }
 
@@ -1881,8 +2361,8 @@ Result<MetalDispatchProgram> select_attention_dispatch_program(
       base_per_out_slot += (*kv_tmp_bytes + *dec_kv_tmp_bytes) * 2ULL;
     }
     const std::uint64_t base_per_stg_slot =
-        (kCommandSlotParamsBytes + *tok_al + attn_meta_total) +
-        (kCommandSlotParamsBytes + *dec_tok_al + dec_attn_meta_total);
+        (kParamsSliceBytes * 16ULL + *tok_al + attn_meta_total) +
+        (kParamsSliceBytes * 16ULL + *dec_tok_al + dec_attn_meta_total);
     const std::uint64_t total_non_split_scratch =
         static_cast<std::uint64_t>(max_in_flight) * base_per_out_slot +
         static_cast<std::uint64_t>(command_slots) * base_per_stg_slot + pt_al +
@@ -2311,7 +2791,7 @@ Result<MetalDispatchProgram> select_attention_dispatch_program(
         .phase = runtime::ExecutionPhase::kPrefill,
         .role = runtime::ScratchBufferRole::kStaging,
         .slot_index = s,
-        .size_bytes = kCommandSlotParamsBytes,
+        .size_bytes = kParamsSliceBytes * 16ULL,
         .alignment = 256,
         .first_dispatch = 0,
         .last_dispatch = final_dispatch,
@@ -2354,7 +2834,7 @@ Result<MetalDispatchProgram> select_attention_dispatch_program(
         .phase = runtime::ExecutionPhase::kDecode,
         .role = runtime::ScratchBufferRole::kStaging,
         .slot_index = s,
-        .size_bytes = kCommandSlotParamsBytes,
+        .size_bytes = kParamsSliceBytes * 16ULL,
         .alignment = 256,
         .first_dispatch = 0,
         .last_dispatch = final_dispatch,
@@ -2642,10 +3122,1882 @@ Result<MetalDispatchProgram> select_attention_dispatch_program(
   return program;
 }
 
+std::uint32_t count_model_kv_physical_groups(
+    const models::ResolvedModel& model) {
+  std::vector<std::pair<std::uint32_t, std::uint64_t>> phys_group_keys;
+  for (const models::StateSpec& st : model.state) {
+    if (st.alias_of_state.has_value()) {
+      continue;
+    }
+    std::pair<std::uint32_t, std::uint64_t> gk{0U, 0ULL};
+    if (const auto* sw =
+            std::get_if<models::SlidingWindowKvState>(&st.geometry)) {
+      gk = {1U, sw->window_tokens};
+    } else if (std::holds_alternative<models::FullHistoryKvState>(
+                   st.geometry)) {
+      gk = {0U, 0ULL};
+    } else {
+      continue;
+    }
+    if (std::find(phys_group_keys.begin(), phys_group_keys.end(), gk) ==
+        phys_group_keys.end()) {
+      phys_group_keys.push_back(gk);
+    }
+  }
+  return std::max<std::uint32_t>(
+      1U, static_cast<std::uint32_t>(phys_group_keys.size()));
+}
+
+Result<ProgramDispatchCapacities> compute_program_dispatch_capacities(
+    const MetalDispatchProgram& program) {
+  ProgramDispatchCapacities cap{};
+  std::uint64_t encoded = 0ULL;
+  std::uint64_t slices = 0ULL;
+  for (const DispatchStepSpec& d : program.dispatches) {
+    ++encoded;
+    ++slices;
+    if (d.gather_pipeline_id != UINT32_MAX) {
+      ++encoded;
+      ++slices;
+    }
+    if (d.kind == DispatchStepKind::kAttentionPrep) {
+      bool standalone_prep = false;
+      if (program.decoder.enabled &&
+          d.layer_index < program.decoder.layers.size()) {
+        standalone_prep =
+            program.decoder.layers[d.layer_index].prep_fused_pipeline_id ==
+            UINT32_MAX;
+      } else if (program.attention.enabled) {
+        standalone_prep =
+            program.attention.prep_fused_pipeline_id == UINT32_MAX;
+      }
+      if (standalone_prep) {
+        encoded += 2ULL;
+        slices += 2ULL;
+      }
+    } else if (d.kind == DispatchStepKind::kAttentionCore) {
+      bool has_split = false;
+      if (program.decoder.enabled &&
+          d.layer_index < program.decoder.layers.size()) {
+        has_split =
+            program.decoder.layers[d.layer_index].decode_split_pipeline_id !=
+            UINT32_MAX;
+      } else if (program.attention.enabled) {
+        has_split = program.attention.decode_split_pipeline_id != UINT32_MAX;
+      }
+      if (has_split) {
+        ++encoded;
+        ++slices;
+      }
+    }
+  }
+
+  if (program.decoder.enabled) {
+    const DecoderProgramMeta& dm = program.decoder;
+    cap.command_buffers_per_slot =
+        std::max<std::uint32_t>(1U, dm.command_buffers_per_slot);
+    std::uint32_t producers = 0U;
+    for (const DecoderLayerProgramMeta& lm : dm.layers) {
+      if (lm.is_kv_producer) {
+        ++producers;
+      }
+    }
+    const auto planes_raw =
+        internal::checked_mul(static_cast<std::uint64_t>(producers), 2ULL);
+    if (!planes_raw || *planes_raw > UINT32_MAX) {
+      return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                            "decoder CoW plane count overflow");
+    }
+    cap.cow_planes_per_copy =
+        std::max<std::uint32_t>(2U, static_cast<std::uint32_t>(*planes_raw));
+    const std::uint32_t admitted_rows = std::max<std::uint32_t>(
+        1U, std::min(std::max<std::uint32_t>(1U, dm.max_sequences),
+                     std::max<std::uint32_t>(1U, program.max_batch_tokens)));
+    const std::uint32_t pg_count =
+        std::max<std::uint32_t>(1U, dm.physical_group_count);
+    const auto max_cow_raw =
+        internal::checked_mul(static_cast<std::uint64_t>(admitted_rows),
+                              static_cast<std::uint64_t>(pg_count));
+    if (!max_cow_raw || *max_cow_raw > UINT32_MAX) {
+      return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                            "decoder CoW copy capacity overflow");
+    }
+    cap.max_cow_copies = static_cast<std::uint32_t>(*max_cow_raw);
+    const auto enc_with_cow = internal::checked_add(encoded, *max_cow_raw);
+    if (!enc_with_cow) {
+      return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                            "decoder encoded dispatch count overflow");
+    }
+    encoded = *enc_with_cow;
+    if (dm.diagnostic_capture_layer < dm.layer_count) {
+      const auto enc_diag = internal::checked_add(encoded, 6ULL);
+      if (!enc_diag) {
+        return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                              "decoder diagnostic dispatch count overflow");
+      }
+      encoded = *enc_diag;
+    }
+    const auto desc_bytes = internal::checked_mul(
+        static_cast<std::uint64_t>(cap.cow_planes_per_copy), 48ULL);
+    const auto per_copy_raw =
+        desc_bytes ? internal::checked_add(64ULL, *desc_bytes) : std::nullopt;
+    const auto per_copy_bytes =
+        per_copy_raw ? internal::align_up(*per_copy_raw, 256ULL) : std::nullopt;
+    const auto cow_meta =
+        per_copy_bytes ? internal::checked_mul(*max_cow_raw, *per_copy_bytes)
+                       : std::nullopt;
+    if (!cow_meta) {
+      return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                            "decoder CoW metadata size overflow");
+    }
+    cap.cow_meta_bytes = *cow_meta;
+  } else if (program.attention.enabled) {
+    cap.command_buffers_per_slot = 1U;
+    cap.cow_planes_per_copy = 2U;
+    cap.max_cow_copies = std::min<std::uint32_t>(
+        std::max<std::uint32_t>(1U, program.attention.max_sequences),
+        kMaxCowCopiesPerSubmission);
+    encoded += cap.max_cow_copies;
+    cap.cow_meta_bytes =
+        static_cast<std::uint64_t>(kMaxCowCopiesPerSubmission) * 256ULL;
+  } else {
+    cap.command_buffers_per_slot = 1U;
+    cap.cow_planes_per_copy = 0U;
+    cap.max_cow_copies = 0U;
+    cap.cow_meta_bytes = 0ULL;
+  }
+
+  if (encoded > UINT32_MAX || slices > UINT32_MAX) {
+    return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                          "Metal dispatch program capacity overflow");
+  }
+  cap.max_encoded_dispatches =
+      std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(encoded));
+  cap.max_params_slices =
+      std::max<std::uint32_t>(16U, static_cast<std::uint32_t>(slices));
+  const auto params_raw =
+      internal::checked_mul(static_cast<std::uint64_t>(cap.max_params_slices),
+                            static_cast<std::uint64_t>(kParamsSliceBytes));
+  const auto params_al =
+      params_raw ? internal::align_up(*params_raw, 256ULL) : std::nullopt;
+  if (!params_al) {
+    return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                          "Metal params buffer size overflow");
+  }
+  cap.params_buffer_bytes = *params_al;
+  return cap;
+}
+
+struct DecoderBufferSizes {
+  std::uint64_t hidden = 0;
+  std::uint64_t qkv = 0;
+  std::uint64_t q = 0;
+  std::uint64_t kv_tmp = 0;
+  std::uint64_t gu = 0;
+  std::uint64_t ffn_act = 0;
+  std::uint64_t dec_hidden = 0;
+  std::uint64_t dec_qkv = 0;
+  std::uint64_t dec_q = 0;
+  std::uint64_t dec_kv_tmp = 0;
+  std::uint64_t dec_gu = 0;
+  std::uint64_t dec_ffn_act = 0;
+  std::uint64_t max_split_ms = 0;
+  std::uint64_t max_split_v = 0;
+  std::uint64_t pt_al = 0;
+};
+
+struct DecoderBufferFlags {
+  std::uint32_t max_in_flight = 1;
+  std::uint32_t layer_count = 0;
+  std::uint32_t diag_capture_layer = UINT32_MAX;
+  bool any_standalone_prep = false;
+  bool needs_branch_scratch = false;
+  bool use_fused_swiglu = false;
+  bool any_split_kv = false;
+  bool separate_primary = false;
+};
+
+std::uint32_t add_decoder_program_buffer(
+    MetalDispatchProgram& program, std::uint32_t& next_buf_id, std::string name,
+    runtime::ExecutionPhase phase, runtime::ScratchBufferRole role,
+    std::uint32_t slot, std::uint64_t size, std::int32_t first_s,
+    std::int32_t last_s, bool cpu_vis, bool live_out) {
+  const std::uint32_t id = next_buf_id++;
+  program.buffers.push_back(ProgramBufferSpec{
+      .buffer_id = id,
+      .name = std::move(name),
+      .phase = phase,
+      .role = role,
+      .slot_index = slot,
+      .size_bytes = size,
+      .alignment = 256,
+      .first_dispatch = first_s,
+      .last_dispatch = last_s,
+      .whole_buffer_required = false,
+      .cpu_visible = cpu_vis,
+      .is_live_output = live_out,
+  });
+  return id;
+}
+
+void allocate_decoder_activation_buffers(MetalDispatchProgram& program,
+                                         std::uint32_t& next_buf_id,
+                                         const DecoderBufferSizes& sz,
+                                         const DecoderBufferFlags& fl) {
+  DecoderProgramMeta& dm = program.decoder;
+  auto add_buf = [&](std::string name, runtime::ExecutionPhase phase,
+                     runtime::ScratchBufferRole role, std::uint32_t slot,
+                     std::uint64_t size, std::int32_t first_s,
+                     std::int32_t last_s, bool cpu_vis,
+                     bool live_out) -> std::uint32_t {
+    return add_decoder_program_buffer(program, next_buf_id, std::move(name),
+                                      phase, role, slot, size, first_s, last_s,
+                                      cpu_vis, live_out);
+  };
+
+  for (std::uint32_t p = 0; p < fl.max_in_flight; ++p) {
+    const std::string sp = "_slot_" + std::to_string(p);
+    const std::uint32_t res_a =
+        add_buf("dec_residual_a" + sp, runtime::ExecutionPhase::kPrefill,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.hidden, 0, 6,
+                false, !fl.separate_primary);
+    const std::uint32_t res_b =
+        add_buf("dec_residual_b" + sp, runtime::ExecutionPhase::kPrefill,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.hidden, 3, 6,
+                false, false);
+    const std::uint32_t norm_b =
+        add_buf("dec_norm_out" + sp, runtime::ExecutionPhase::kPrefill,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.hidden, 0, 6,
+                false, false);
+    const std::uint32_t qkv_b =
+        add_buf("dec_qkv_scratch" + sp, runtime::ExecutionPhase::kPrefill,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.qkv, 1, 2,
+                false, false);
+    const std::uint32_t q_b =
+        add_buf("dec_q_scratch" + sp, runtime::ExecutionPhase::kPrefill,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.q, 2, 3,
+                false, false);
+    const std::uint32_t aout_b =
+        add_buf("dec_attn_out" + sp, runtime::ExecutionPhase::kPrefill,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.q, 3, 4,
+                false, false);
+    const std::uint32_t ffn_act_b =
+        add_buf("dec_ffn_act" + sp, runtime::ExecutionPhase::kPrefill,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.ffn_act, 5, 6,
+                false, false);
+    program.residual_buffer_ids.push_back(res_a);
+    dm.residual_b_buffer_ids.push_back(res_b);
+    program.norm_out_buffer_ids.push_back(norm_b);
+    dm.qkv_scratch_buffer_ids.push_back(qkv_b);
+    dm.q_scratch_buffer_ids.push_back(q_b);
+    dm.attn_out_buffer_ids.push_back(aout_b);
+    dm.ffn_act_scratch_buffer_ids.push_back(ffn_act_b);
+
+    if (fl.any_standalone_prep) {
+      dm.k_tmp_buffer_ids.push_back(
+          add_buf("dec_k_tmp" + sp, runtime::ExecutionPhase::kPrefill,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.kv_tmp, 2,
+                  2, false, false));
+      dm.v_tmp_buffer_ids.push_back(
+          add_buf("dec_v_tmp" + sp, runtime::ExecutionPhase::kPrefill,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.kv_tmp, 2,
+                  2, false, false));
+    }
+    if (fl.needs_branch_scratch) {
+      dm.attn_branch_out_buffer_ids.push_back(
+          add_buf("dec_attn_branch" + sp, runtime::ExecutionPhase::kPrefill,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.hidden, 4,
+                  4, false, false));
+      dm.ffn_branch_out_buffer_ids.push_back(
+          add_buf("dec_ffn_branch" + sp, runtime::ExecutionPhase::kPrefill,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.hidden, 6,
+                  6, false, false));
+    }
+    if (!fl.use_fused_swiglu) {
+      dm.gate_up_scratch_buffer_ids.push_back(
+          add_buf("dec_gate_up" + sp, runtime::ExecutionPhase::kPrefill,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.gu, 5, 5,
+                  false, false));
+    }
+    if (fl.separate_primary) {
+      program.primary_out_buffer_ids.push_back(
+          add_buf("dec_primary_out" + sp, runtime::ExecutionPhase::kPrefill,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.hidden, 6,
+                  6, true, true));
+    } else {
+      program.primary_out_buffer_ids.push_back(res_a);
+    }
+
+    const std::uint32_t dres_a =
+        add_buf("dec_decode_residual_a" + sp, runtime::ExecutionPhase::kDecode,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0,
+                6, false, !fl.separate_primary);
+    const std::uint32_t dres_b =
+        add_buf("dec_decode_residual_b" + sp, runtime::ExecutionPhase::kDecode,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 3,
+                6, false, false);
+    const std::uint32_t dnorm_b =
+        add_buf("dec_decode_norm_out" + sp, runtime::ExecutionPhase::kDecode,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0,
+                6, false, false);
+    const std::uint32_t dqkv_b =
+        add_buf("dec_decode_qkv_scratch" + sp, runtime::ExecutionPhase::kDecode,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_qkv, 1, 2,
+                false, false);
+    const std::uint32_t dq_b =
+        add_buf("dec_decode_q_scratch" + sp, runtime::ExecutionPhase::kDecode,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_q, 2, 3,
+                false, false);
+    const std::uint32_t daout_b =
+        add_buf("dec_decode_attn_out" + sp, runtime::ExecutionPhase::kDecode,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_q, 3, 4,
+                false, false);
+    const std::uint32_t dffn_act_b =
+        add_buf("dec_decode_ffn_act" + sp, runtime::ExecutionPhase::kDecode,
+                runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_ffn_act,
+                5, 6, false, false);
+    dm.decode_residual_a_buffer_ids.push_back(dres_a);
+    dm.decode_residual_b_buffer_ids.push_back(dres_b);
+    dm.decode_norm_out_buffer_ids.push_back(dnorm_b);
+    dm.decode_qkv_scratch_buffer_ids.push_back(dqkv_b);
+    dm.decode_q_scratch_buffer_ids.push_back(dq_b);
+    dm.decode_attn_out_buffer_ids.push_back(daout_b);
+    dm.decode_ffn_act_scratch_buffer_ids.push_back(dffn_act_b);
+
+    if (fl.any_standalone_prep) {
+      dm.decode_k_tmp_buffer_ids.push_back(
+          add_buf("dec_decode_k_tmp" + sp, runtime::ExecutionPhase::kDecode,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_kv_tmp,
+                  2, 2, false, false));
+      dm.decode_v_tmp_buffer_ids.push_back(
+          add_buf("dec_decode_v_tmp" + sp, runtime::ExecutionPhase::kDecode,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_kv_tmp,
+                  2, 2, false, false));
+    }
+    if (fl.needs_branch_scratch) {
+      dm.decode_attn_branch_out_buffer_ids.push_back(add_buf(
+          "dec_decode_attn_branch" + sp, runtime::ExecutionPhase::kDecode,
+          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 4, 4,
+          false, false));
+      dm.decode_ffn_branch_out_buffer_ids.push_back(add_buf(
+          "dec_decode_ffn_branch" + sp, runtime::ExecutionPhase::kDecode,
+          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 6, 6,
+          false, false));
+    }
+    if (!fl.use_fused_swiglu) {
+      dm.decode_gate_up_scratch_buffer_ids.push_back(
+          add_buf("dec_decode_gate_up" + sp, runtime::ExecutionPhase::kDecode,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_gu, 5,
+                  5, false, false));
+    }
+    if (fl.any_split_kv) {
+      dm.split_ms_buffer_ids.push_back(
+          add_buf("dec_decode_split_ms" + sp, runtime::ExecutionPhase::kDecode,
+                  runtime::ScratchBufferRole::kOutputHandoff, p,
+                  sz.max_split_ms, 3, 3, false, false));
+      dm.split_v_buffer_ids.push_back(
+          add_buf("dec_decode_split_v" + sp, runtime::ExecutionPhase::kDecode,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.max_split_v,
+                  3, 3, false, false));
+    }
+    if (fl.separate_primary) {
+      dm.decode_primary_out_buffer_ids.push_back(add_buf(
+          "dec_decode_primary_out" + sp, runtime::ExecutionPhase::kDecode,
+          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 6, 6,
+          true, true));
+    } else {
+      dm.decode_primary_out_buffer_ids.push_back(dres_a);
+    }
+
+    if (fl.diag_capture_layer < fl.layer_count) {
+      dm.diag_layer_in_buffer_ids.push_back(
+          add_buf("dec_diag_in" + sp, runtime::ExecutionPhase::kPrefill,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.hidden, 0,
+                  6, true, true));
+      dm.diag_layer_in_norm_buffer_ids.push_back(
+          add_buf("dec_diag_in_norm" + sp, runtime::ExecutionPhase::kPrefill,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.hidden, 0,
+                  6, true, true));
+      dm.diag_layer_post_attn_res_buffer_ids.push_back(
+          add_buf("dec_diag_post_attn" + sp, runtime::ExecutionPhase::kPrefill,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.hidden, 0,
+                  6, true, true));
+      dm.diag_layer_ffn_norm_buffer_ids.push_back(
+          add_buf("dec_diag_ffn_norm" + sp, runtime::ExecutionPhase::kPrefill,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.hidden, 0,
+                  6, true, true));
+      dm.diag_layer_out_buffer_ids.push_back(
+          add_buf("dec_diag_out" + sp, runtime::ExecutionPhase::kPrefill,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.hidden, 0,
+                  6, true, true));
+      dm.diag_next_in_norm_buffer_ids.push_back(
+          add_buf("dec_diag_next_norm" + sp, runtime::ExecutionPhase::kPrefill,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.hidden, 0,
+                  6, true, true));
+
+      dm.decode_diag_layer_in_buffer_ids.push_back(
+          add_buf("dec_decode_diag_in" + sp, runtime::ExecutionPhase::kDecode,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden,
+                  0, 6, true, true));
+      dm.decode_diag_layer_in_norm_buffer_ids.push_back(add_buf(
+          "dec_decode_diag_in_norm" + sp, runtime::ExecutionPhase::kDecode,
+          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0, 6,
+          true, true));
+      dm.decode_diag_layer_post_attn_res_buffer_ids.push_back(add_buf(
+          "dec_decode_diag_post_attn" + sp, runtime::ExecutionPhase::kDecode,
+          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0, 6,
+          true, true));
+      dm.decode_diag_layer_ffn_norm_buffer_ids.push_back(add_buf(
+          "dec_decode_diag_ffn_norm" + sp, runtime::ExecutionPhase::kDecode,
+          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0, 6,
+          true, true));
+      dm.decode_diag_layer_out_buffer_ids.push_back(
+          add_buf("dec_decode_diag_out" + sp, runtime::ExecutionPhase::kDecode,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden,
+                  0, 6, true, true));
+      dm.decode_diag_next_in_norm_buffer_ids.push_back(add_buf(
+          "dec_decode_diag_next_norm" + sp, runtime::ExecutionPhase::kDecode,
+          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0, 6,
+          true, true));
+    }
+  }
+
+  dm.page_table_buffer_id =
+      add_buf("decoder_device_page_tables", runtime::ExecutionPhase::kHandoff,
+              runtime::ScratchBufferRole::kStateTransfer, 0, sz.pt_al, 0, 6,
+              true, false);
+}
+
+struct DecoderDispatchEmitContext {
+  const DecoderStackFacts& facts;
+  const runtime::DeviceCapabilities& device;
+  const SegmentConfigOptions& config;
+  DecoderResidualMode resolved_residual_mode = DecoderResidualMode::kStandalone;
+  std::uint32_t max_tokens = 1;
+  std::uint32_t command_buffers_per_slot = 1;
+  std::uint32_t layers_per_cb = 0;
+  bool use_fused_embed_norm = false;
+  bool use_fused_swiglu = false;
+  bool needs_branch_scratch = false;
+  bool separate_primary = false;
+  const KernelEntry* embed_fused = nullptr;
+  const KernelEntry* embed_gather = nullptr;
+  const KernelEntry* rmsnorm_k = nullptr;
+  const KernelEntry* residual_add_k = nullptr;
+  const KernelEntry* fused_res_norm_k = nullptr;
+};
+
+Result<void> emit_decoder_stack_dispatches(
+    MetalDispatchProgram& program, const DecoderDispatchEmitContext& ctx) {
+  DecoderProgramMeta& dm = program.decoder;
+  auto add_pipeline = [&](PipelineSpec spec) -> std::uint32_t {
+    spec.pipeline_key =
+        compute_pipeline_key(spec, program.shader_library_sha256, ctx.device);
+    for (const PipelineSpec& existing : program.pipelines) {
+      if (existing.pipeline_key == spec.pipeline_key) {
+        return existing.pipeline_id;
+      }
+    }
+    spec.pipeline_id = static_cast<std::uint32_t>(program.pipelines.size());
+    const std::uint32_t id = spec.pipeline_id;
+    program.pipelines.push_back(std::move(spec));
+    return id;
+  };
+  auto add_hidden_pipeline = [&](const KernelEntry& entry) -> std::uint32_t {
+    const std::uint32_t tg =
+        choose_threads_per_group(entry, ctx.facts.hidden_size, ctx.device);
+    PipelineSpec spec{};
+    spec.entry_point = std::string(entry.entry_point);
+    spec.input_dim = ctx.facts.hidden_size;
+    spec.output_dim = 0;
+    spec.threads_per_group = tg;
+    spec.has_linear_constants = false;
+    spec.required_threadgroup_memory_bytes =
+        entry.required_threadgroup_memory_bytes;
+    spec.multiple_of_execution_width = (tg % 32U) == 0U;
+    return add_pipeline(std::move(spec));
+  };
+  struct LinearPipeParams {
+    std::uint32_t k_dim = 0;
+    std::uint32_t n_dim = 0;
+    bool round_gu_bf16 = false;
+    bool add_res = false;
+  };
+  auto add_linear_pipeline = [&](const KernelEntry& entry,
+                                 const LinearPipeParams& lp) -> std::uint32_t {
+    const std::uint32_t tg =
+        choose_threads_per_group(entry, lp.k_dim, ctx.device);
+    PipelineSpec spec{};
+    spec.entry_point = std::string(entry.entry_point);
+    spec.input_dim = lp.k_dim;
+    spec.output_dim = lp.n_dim;
+    spec.threads_per_group = tg;
+    spec.has_linear_constants = true;
+    spec.output_f32 = false;
+    spec.round_gate_up_bf16 = lp.round_gu_bf16;
+    spec.use_row_indices = false;
+    spec.add_residual = lp.add_res;
+    spec.required_threadgroup_memory_bytes =
+        entry.required_threadgroup_memory_bytes;
+    spec.multiple_of_execution_width = (tg % 32U) == 0U;
+    return add_pipeline(std::move(spec));
+  };
+
+  const std::uint32_t res_a0 = program.residual_buffer_ids[0];
+  const std::uint32_t res_b0 = dm.residual_b_buffer_ids[0];
+  const std::uint32_t norm0 = program.norm_out_buffer_ids[0];
+  const std::uint32_t pri0 = program.primary_out_buffer_ids[0];
+  const std::uint32_t qkv0 = dm.qkv_scratch_buffer_ids[0];
+  const std::uint32_t q0 = dm.q_scratch_buffer_ids[0];
+  const std::uint32_t aout0 = dm.attn_out_buffer_ids[0];
+  const std::uint32_t ffn_act0 = dm.ffn_act_scratch_buffer_ids[0];
+  const std::uint32_t attn_br0 =
+      ctx.needs_branch_scratch ? dm.attn_branch_out_buffer_ids[0] : 0U;
+  const std::uint32_t ffn_br0 =
+      ctx.needs_branch_scratch ? dm.ffn_branch_out_buffer_ids[0] : 0U;
+  const std::uint32_t gu0 =
+      !ctx.use_fused_swiglu ? dm.gate_up_scratch_buffer_ids[0] : 0U;
+
+  const std::uint32_t rmsnorm_pid = add_hidden_pipeline(*ctx.rmsnorm_k);
+  const std::uint32_t res_add_pid = add_hidden_pipeline(*ctx.residual_add_k);
+  const std::uint32_t fused_res_norm_pid =
+      (ctx.resolved_residual_mode == DecoderResidualMode::kFusedResidualRmsNorm)
+          ? add_hidden_pipeline(*ctx.fused_res_norm_k)
+          : UINT32_MAX;
+
+  auto cb_group_of = [&](std::uint32_t layer_idx) -> std::uint32_t {
+    if (ctx.command_buffers_per_slot <= 1U || ctx.layers_per_cb == 0U) {
+      return 0U;
+    }
+    return layer_idx / ctx.layers_per_cb;
+  };
+
+  std::uint32_t next_disp = 0U;
+  if (ctx.use_fused_embed_norm) {
+    const std::uint32_t pid = add_hidden_pipeline(*ctx.embed_fused);
+    DispatchStepSpec st{};
+    st.dispatch_index = next_disp++;
+    st.kind = DispatchStepKind::kFusedEmbeddingRmsNorm;
+    st.pipeline_id = pid;
+    st.source_op_ids = {ctx.facts.embed_op_id,
+                        ctx.facts.layers[0].input_norm_op_id};
+    st.write_buffer_ids = {res_a0, norm0};
+    st.threads_per_group = program.pipelines[pid].threads_per_group;
+    st.layer_index = 0U;
+    st.norm_binding_index = ctx.facts.layers[0].input_norm_binding_index;
+    st.norm_epsilon = ctx.facts.layers[0].input_norm_eps;
+    st.output_slot = StepBufferSlot::kResidualA;
+    st.secondary_output_slot = StepBufferSlot::kNormOut;
+    st.command_buffer_group = 0U;
+    program.dispatches.push_back(std::move(st));
+  } else {
+    const std::uint32_t gpid = add_hidden_pipeline(*ctx.embed_gather);
+    DispatchStepSpec gst{};
+    gst.dispatch_index = next_disp++;
+    gst.kind = DispatchStepKind::kEmbeddingGather;
+    gst.pipeline_id = gpid;
+    gst.source_op_ids = {ctx.facts.embed_op_id};
+    gst.write_buffer_ids = {res_a0};
+    gst.threads_per_group = program.pipelines[gpid].threads_per_group;
+    gst.layer_index = 0U;
+    gst.output_slot = StepBufferSlot::kResidualA;
+    gst.command_buffer_group = 0U;
+    program.dispatches.push_back(std::move(gst));
+
+    DispatchStepSpec nst{};
+    nst.dispatch_index = next_disp++;
+    nst.kind = DispatchStepKind::kRmsNorm;
+    nst.pipeline_id = rmsnorm_pid;
+    nst.source_op_ids = {ctx.facts.layers[0].input_norm_op_id};
+    nst.read_buffer_ids = {res_a0};
+    nst.write_buffer_ids = {norm0};
+    nst.threads_per_group = program.pipelines[rmsnorm_pid].threads_per_group;
+    nst.layer_index = 0U;
+    nst.norm_binding_index = ctx.facts.layers[0].input_norm_binding_index;
+    nst.norm_epsilon = ctx.facts.layers[0].input_norm_eps;
+    nst.input_slot = StepBufferSlot::kResidualA;
+    nst.output_slot = StepBufferSlot::kNormOut;
+    nst.command_buffer_group = 0U;
+    program.dispatches.push_back(std::move(nst));
+  }
+
+  struct DecoderLinearReq {
+    std::uint32_t layer_index = 0;
+    ProjectionRole role = ProjectionRole::kQkv;
+    std::uint32_t k_dim = 0;
+    std::uint32_t n_dim = 0;
+    bool fused_swiglu = false;
+    bool round_gu_bf16 = false;
+    bool add_residual = false;
+    std::vector<std::uint32_t> weight_bindings;
+    std::vector<std::uint32_t> source_ops;
+    StepBufferSlot in_slot = StepBufferSlot::kNone;
+    StepBufferSlot res_slot = StepBufferSlot::kNone;
+    StepBufferSlot out_slot = StepBufferSlot::kNone;
+    std::vector<std::uint32_t> reads;
+    std::vector<std::uint32_t> writes;
+    std::uint32_t cb_group = 0;
+  };
+  auto emit_linear = [&](DecoderLinearReq req) -> Result<void> {
+    auto selected = select_linear_row_ranges(
+        req.role, req.k_dim, req.n_dim, ctx.max_tokens, Encoding::kBF16, false,
+        ctx.device, ctx.config.linear_variant);
+    if (!selected) return std::unexpected(selected.error());
+    DispatchStepSpec step{};
+    step.dispatch_index = next_disp++;
+    step.kind = DispatchStepKind::kDenseLinear;
+    step.source_op_ids = std::move(req.source_ops);
+    step.read_buffer_ids = std::move(req.reads);
+    step.write_buffer_ids = std::move(req.writes);
+    step.projection_role = req.role;
+    step.input_dim = req.k_dim;
+    step.output_dim = req.n_dim;
+    step.output_encoding = Encoding::kBF16;
+    step.fused_swiglu = req.fused_swiglu;
+    step.round_gate_up_bf16 = req.round_gu_bf16;
+    step.supports_row_indices = false;
+    step.weight_binding_indices = std::move(req.weight_bindings);
+    step.input_slot = req.in_slot;
+    step.residual_slot = req.res_slot;
+    step.output_slot = req.out_slot;
+    step.layer_index = req.layer_index;
+    step.add_residual = req.add_residual;
+    step.command_buffer_group = req.cb_group;
+    for (const SelectedLinearRange& sr : *selected) {
+      const std::uint32_t pid =
+          add_linear_pipeline(*sr.kernel, {.k_dim = req.k_dim,
+                                           .n_dim = req.n_dim,
+                                           .round_gu_bf16 = req.round_gu_bf16,
+                                           .add_res = req.add_residual});
+      step.row_ranges.push_back(RowRangeVariant{
+          .min_rows = sr.min_rows,
+          .max_rows = sr.max_rows,
+          .pipeline_id = pid,
+          .tile_m = sr.kernel->tile_m,
+          .tile_n = sr.kernel->tile_n,
+          .threads_per_group = program.pipelines[pid].threads_per_group,
+          .uses_tensor_ops = sr.kernel->uses_tensor_ops,
+          .uses_row_indices = false,
+      });
+    }
+    step.pipeline_id = step.row_ranges.front().pipeline_id;
+    step.threads_per_group = step.row_ranges.front().threads_per_group;
+    program.dispatches.push_back(std::move(step));
+    return {};
+  };
+
+  for (std::uint32_t l = 0; l < ctx.facts.layer_count; ++l) {
+    const DecoderLayerFacts& lf = ctx.facts.layers[l];
+    const AttentionLayerFacts& af = lf.attention;
+    const DecoderLayerProgramMeta& lm = dm.layers[l];
+    const bool is_last = (l + 1U == ctx.facts.layer_count);
+    const std::uint32_t cbg = cb_group_of(l);
+    const std::uint32_t qkv_dim =
+        af.q_dim +
+        (af.value_reuses_key_projection ? af.kv_dim : 2U * af.kv_dim);
+    const StepBufferSlot final_out_slot = (is_last && ctx.separate_primary)
+                                              ? StepBufferSlot::kPrimaryOut
+                                              : StepBufferSlot::kResidualA;
+    const std::uint32_t final_out_buf =
+        (is_last && ctx.separate_primary) ? pri0 : res_a0;
+
+    {
+      std::vector<std::uint32_t> qkv_wb = {af.q_binding_index,
+                                           af.k_binding_index};
+      if (!af.value_reuses_key_projection) {
+        qkv_wb.push_back(af.v_binding_index);
+      }
+      if (auto ok = emit_linear(DecoderLinearReq{
+              .layer_index = l,
+              .role = ProjectionRole::kQkv,
+              .k_dim = ctx.facts.hidden_size,
+              .n_dim = qkv_dim,
+              .weight_bindings = std::move(qkv_wb),
+              .source_ops = {af.attn_op_id},
+              .in_slot = StepBufferSlot::kNormOut,
+              .out_slot = StepBufferSlot::kAttnQkvScratch,
+              .reads = {norm0},
+              .writes = {qkv0},
+              .cb_group = cbg,
+          });
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+    }
+
+    {
+      std::vector<std::uint32_t> prep_writes = {q0};
+      const bool fused_prep = (lm.prep_fused_pipeline_id != UINT32_MAX);
+      if (!fused_prep) {
+        prep_writes.push_back(dm.k_tmp_buffer_ids[0]);
+        prep_writes.push_back(dm.v_tmp_buffer_ids[0]);
+      }
+      const std::uint32_t prep_pid =
+          fused_prep ? lm.prep_fused_pipeline_id : lm.prep_norm_pipeline_id;
+      DispatchStepSpec pstep{};
+      pstep.dispatch_index = next_disp++;
+      pstep.kind = DispatchStepKind::kAttentionPrep;
+      pstep.pipeline_id = prep_pid;
+      pstep.source_op_ids = {af.attn_op_id};
+      pstep.read_buffer_ids = {qkv0};
+      pstep.write_buffer_ids = std::move(prep_writes);
+      pstep.threads_per_group = program.pipelines[prep_pid].threads_per_group;
+      pstep.input_slot = StepBufferSlot::kAttnQkvScratch;
+      pstep.output_slot = StepBufferSlot::kAttnQScratch;
+      pstep.layer_index = l;
+      pstep.command_buffer_group = cbg;
+      program.dispatches.push_back(std::move(pstep));
+    }
+
+    {
+      DispatchStepSpec astep{};
+      astep.dispatch_index = next_disp++;
+      astep.kind = DispatchStepKind::kAttentionCore;
+      astep.pipeline_id = lm.prefill_pipeline_id;
+      astep.source_op_ids = {af.attn_op_id};
+      astep.read_buffer_ids = {q0};
+      astep.write_buffer_ids = {aout0};
+      astep.threads_per_group =
+          program.pipelines[lm.prefill_pipeline_id].threads_per_group;
+      astep.input_slot = StepBufferSlot::kAttnQScratch;
+      astep.output_slot = StepBufferSlot::kAttnOutScratch;
+      astep.layer_index = l;
+      astep.command_buffer_group = cbg;
+      program.dispatches.push_back(std::move(astep));
+    }
+
+    if (ctx.resolved_residual_mode ==
+        DecoderResidualMode::kFusedProjectionResidual) {
+      if (auto ok = emit_linear(DecoderLinearReq{
+              .layer_index = l,
+              .role = ProjectionRole::kAttentionOutput,
+              .k_dim = af.q_dim,
+              .n_dim = ctx.facts.hidden_size,
+              .add_residual = true,
+              .weight_bindings = {af.o_binding_index},
+              .source_ops = {af.attn_op_id, lf.attn_residual_add_op_id},
+              .in_slot = StepBufferSlot::kAttnOutScratch,
+              .res_slot = StepBufferSlot::kResidualA,
+              .out_slot = StepBufferSlot::kResidualB,
+              .reads = {aout0, res_a0},
+              .writes = {res_b0},
+              .cb_group = cbg,
+          });
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+      DispatchStepSpec nst{};
+      nst.dispatch_index = next_disp++;
+      nst.kind = DispatchStepKind::kRmsNorm;
+      nst.pipeline_id = rmsnorm_pid;
+      nst.source_op_ids = {lf.ffn_norm_op_id};
+      nst.read_buffer_ids = {res_b0};
+      nst.write_buffer_ids = {norm0};
+      nst.threads_per_group = program.pipelines[rmsnorm_pid].threads_per_group;
+      nst.layer_index = l;
+      nst.norm_binding_index = lf.ffn_norm_binding_index;
+      nst.norm_epsilon = lf.ffn_norm_eps;
+      nst.input_slot = StepBufferSlot::kResidualB;
+      nst.output_slot = StepBufferSlot::kNormOut;
+      nst.command_buffer_group = cbg;
+      program.dispatches.push_back(std::move(nst));
+    } else if (ctx.resolved_residual_mode ==
+               DecoderResidualMode::kFusedResidualRmsNorm) {
+      if (auto ok = emit_linear(DecoderLinearReq{
+              .layer_index = l,
+              .role = ProjectionRole::kAttentionOutput,
+              .k_dim = af.q_dim,
+              .n_dim = ctx.facts.hidden_size,
+              .weight_bindings = {af.o_binding_index},
+              .source_ops = {af.attn_op_id},
+              .in_slot = StepBufferSlot::kAttnOutScratch,
+              .out_slot = StepBufferSlot::kAttnBranchOut,
+              .reads = {aout0},
+              .writes = {attn_br0},
+              .cb_group = cbg,
+          });
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+      DispatchStepSpec fst{};
+      fst.dispatch_index = next_disp++;
+      fst.kind = DispatchStepKind::kFusedResidualRmsNorm;
+      fst.pipeline_id = fused_res_norm_pid;
+      fst.source_op_ids = {lf.attn_residual_add_op_id, lf.ffn_norm_op_id};
+      fst.read_buffer_ids = {res_a0, attn_br0};
+      fst.write_buffer_ids = {res_b0, norm0};
+      fst.threads_per_group =
+          program.pipelines[fused_res_norm_pid].threads_per_group;
+      fst.layer_index = l;
+      fst.norm_binding_index = lf.ffn_norm_binding_index;
+      fst.norm_epsilon = lf.ffn_norm_eps;
+      fst.residual_slot = StepBufferSlot::kResidualA;
+      fst.input_slot = StepBufferSlot::kAttnBranchOut;
+      fst.output_slot = StepBufferSlot::kResidualB;
+      fst.secondary_output_slot = StepBufferSlot::kNormOut;
+      fst.command_buffer_group = cbg;
+      program.dispatches.push_back(std::move(fst));
+    } else {
+      if (auto ok = emit_linear(DecoderLinearReq{
+              .layer_index = l,
+              .role = ProjectionRole::kAttentionOutput,
+              .k_dim = af.q_dim,
+              .n_dim = ctx.facts.hidden_size,
+              .weight_bindings = {af.o_binding_index},
+              .source_ops = {af.attn_op_id},
+              .in_slot = StepBufferSlot::kAttnOutScratch,
+              .out_slot = StepBufferSlot::kAttnBranchOut,
+              .reads = {aout0},
+              .writes = {attn_br0},
+              .cb_group = cbg,
+          });
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+      DispatchStepSpec ast{};
+      ast.dispatch_index = next_disp++;
+      ast.kind = DispatchStepKind::kResidualAdd;
+      ast.pipeline_id = res_add_pid;
+      ast.source_op_ids = {lf.attn_residual_add_op_id};
+      ast.read_buffer_ids = {res_a0, attn_br0};
+      ast.write_buffer_ids = {res_b0};
+      ast.threads_per_group = program.pipelines[res_add_pid].threads_per_group;
+      ast.layer_index = l;
+      ast.residual_slot = StepBufferSlot::kResidualA;
+      ast.input_slot = StepBufferSlot::kAttnBranchOut;
+      ast.output_slot = StepBufferSlot::kResidualB;
+      ast.command_buffer_group = cbg;
+      program.dispatches.push_back(std::move(ast));
+
+      DispatchStepSpec nst{};
+      nst.dispatch_index = next_disp++;
+      nst.kind = DispatchStepKind::kRmsNorm;
+      nst.pipeline_id = rmsnorm_pid;
+      nst.source_op_ids = {lf.ffn_norm_op_id};
+      nst.read_buffer_ids = {res_b0};
+      nst.write_buffer_ids = {norm0};
+      nst.threads_per_group = program.pipelines[rmsnorm_pid].threads_per_group;
+      nst.layer_index = l;
+      nst.norm_binding_index = lf.ffn_norm_binding_index;
+      nst.norm_epsilon = lf.ffn_norm_eps;
+      nst.input_slot = StepBufferSlot::kResidualB;
+      nst.output_slot = StepBufferSlot::kNormOut;
+      nst.command_buffer_group = cbg;
+      program.dispatches.push_back(std::move(nst));
+    }
+
+    if (ctx.use_fused_swiglu) {
+      if (auto ok = emit_linear(DecoderLinearReq{
+              .layer_index = l,
+              .role = ProjectionRole::kGateUpSwiGlu,
+              .k_dim = ctx.facts.hidden_size,
+              .n_dim = lf.ffn_dim,
+              .fused_swiglu = true,
+              .round_gu_bf16 = true,
+              .weight_bindings = {lf.gate_binding_index, lf.up_binding_index},
+              .source_ops = {lf.ffn_op_id},
+              .in_slot = StepBufferSlot::kNormOut,
+              .out_slot = StepBufferSlot::kFfnActScratch,
+              .reads = {norm0},
+              .writes = {ffn_act0},
+              .cb_group = cbg,
+          });
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+    } else {
+      const std::uint32_t gu_dim = lf.ffn_dim * 2U;
+      if (auto ok = emit_linear(DecoderLinearReq{
+              .layer_index = l,
+              .role = ProjectionRole::kGateUp,
+              .k_dim = ctx.facts.hidden_size,
+              .n_dim = gu_dim,
+              .round_gu_bf16 = true,
+              .weight_bindings = {lf.gate_binding_index, lf.up_binding_index},
+              .source_ops = {lf.ffn_op_id},
+              .in_slot = StepBufferSlot::kNormOut,
+              .out_slot = StepBufferSlot::kGateUpScratch,
+              .reads = {norm0},
+              .writes = {gu0},
+              .cb_group = cbg,
+          });
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+      const KernelEntry* act_k =
+          find_matching_kernel({KernelOpPattern::kSwiGluActivation,
+                                Encoding::kBF16, Encoding::kBF16, lf.ffn_dim},
+                               ctx.device);
+      if (act_k == nullptr) {
+        return internal::fail(kStage, ErrorCode::kUnsupported,
+                              "missing swiglu_bf16_act kernel");
+      }
+      const std::uint32_t act_pid =
+          add_linear_pipeline(*act_k, {.k_dim = gu_dim,
+                                       .n_dim = lf.ffn_dim,
+                                       .round_gu_bf16 = true,
+                                       .add_res = false});
+      DispatchStepSpec act_step{};
+      act_step.dispatch_index = next_disp++;
+      act_step.kind = DispatchStepKind::kSwiGluActivation;
+      act_step.pipeline_id = act_pid;
+      act_step.source_op_ids = {lf.ffn_op_id};
+      act_step.read_buffer_ids = {gu0};
+      act_step.write_buffer_ids = {ffn_act0};
+      act_step.threads_per_group = program.pipelines[act_pid].threads_per_group;
+      act_step.projection_role = ProjectionRole::kGateUpSwiGlu;
+      act_step.input_dim = gu_dim;
+      act_step.output_dim = lf.ffn_dim;
+      act_step.output_encoding = Encoding::kBF16;
+      act_step.round_gate_up_bf16 = true;
+      act_step.input_slot = StepBufferSlot::kGateUpScratch;
+      act_step.output_slot = StepBufferSlot::kFfnActScratch;
+      act_step.layer_index = l;
+      act_step.command_buffer_group = cbg;
+      program.dispatches.push_back(std::move(act_step));
+    }
+
+    if (ctx.resolved_residual_mode ==
+        DecoderResidualMode::kFusedProjectionResidual) {
+      if (auto ok = emit_linear(DecoderLinearReq{
+              .layer_index = l,
+              .role = ProjectionRole::kDown,
+              .k_dim = lf.ffn_dim,
+              .n_dim = ctx.facts.hidden_size,
+              .add_residual = true,
+              .weight_bindings = {lf.down_binding_index},
+              .source_ops = {lf.ffn_op_id, lf.ffn_residual_add_op_id},
+              .in_slot = StepBufferSlot::kFfnActScratch,
+              .res_slot = StepBufferSlot::kResidualB,
+              .out_slot = final_out_slot,
+              .reads = {ffn_act0, res_b0},
+              .writes = {final_out_buf},
+              .cb_group = cbg,
+          });
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+      if (!is_last) {
+        const DecoderLayerFacts& next_lf = ctx.facts.layers[l + 1U];
+        DispatchStepSpec nst{};
+        nst.dispatch_index = next_disp++;
+        nst.kind = DispatchStepKind::kRmsNorm;
+        nst.pipeline_id = rmsnorm_pid;
+        nst.source_op_ids = {next_lf.input_norm_op_id};
+        nst.read_buffer_ids = {res_a0};
+        nst.write_buffer_ids = {norm0};
+        nst.threads_per_group =
+            program.pipelines[rmsnorm_pid].threads_per_group;
+        nst.layer_index = l + 1U;
+        nst.norm_binding_index = next_lf.input_norm_binding_index;
+        nst.norm_epsilon = next_lf.input_norm_eps;
+        nst.input_slot = StepBufferSlot::kResidualA;
+        nst.output_slot = StepBufferSlot::kNormOut;
+        nst.command_buffer_group = cb_group_of(l + 1U);
+        program.dispatches.push_back(std::move(nst));
+      }
+    } else if (ctx.resolved_residual_mode ==
+               DecoderResidualMode::kFusedResidualRmsNorm) {
+      if (auto ok = emit_linear(DecoderLinearReq{
+              .layer_index = l,
+              .role = ProjectionRole::kDown,
+              .k_dim = lf.ffn_dim,
+              .n_dim = ctx.facts.hidden_size,
+              .weight_bindings = {lf.down_binding_index},
+              .source_ops = {lf.ffn_op_id},
+              .in_slot = StepBufferSlot::kFfnActScratch,
+              .out_slot = StepBufferSlot::kFfnBranchOut,
+              .reads = {ffn_act0},
+              .writes = {ffn_br0},
+              .cb_group = cbg,
+          });
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+      if (!is_last) {
+        const DecoderLayerFacts& next_lf = ctx.facts.layers[l + 1U];
+        DispatchStepSpec fst{};
+        fst.dispatch_index = next_disp++;
+        fst.kind = DispatchStepKind::kFusedResidualRmsNorm;
+        fst.pipeline_id = fused_res_norm_pid;
+        fst.source_op_ids = {lf.ffn_residual_add_op_id,
+                             next_lf.input_norm_op_id};
+        fst.read_buffer_ids = {res_b0, ffn_br0};
+        fst.write_buffer_ids = {res_a0, norm0};
+        fst.threads_per_group =
+            program.pipelines[fused_res_norm_pid].threads_per_group;
+        fst.layer_index = l;
+        fst.norm_binding_index = next_lf.input_norm_binding_index;
+        fst.norm_epsilon = next_lf.input_norm_eps;
+        fst.residual_slot = StepBufferSlot::kResidualB;
+        fst.input_slot = StepBufferSlot::kFfnBranchOut;
+        fst.output_slot = StepBufferSlot::kResidualA;
+        fst.secondary_output_slot = StepBufferSlot::kNormOut;
+        fst.command_buffer_group = cbg;
+        program.dispatches.push_back(std::move(fst));
+      } else {
+        DispatchStepSpec ast{};
+        ast.dispatch_index = next_disp++;
+        ast.kind = DispatchStepKind::kResidualAdd;
+        ast.pipeline_id = res_add_pid;
+        ast.source_op_ids = {lf.ffn_residual_add_op_id};
+        ast.read_buffer_ids = {res_b0, ffn_br0};
+        ast.write_buffer_ids = {final_out_buf};
+        ast.threads_per_group =
+            program.pipelines[res_add_pid].threads_per_group;
+        ast.layer_index = l;
+        ast.residual_slot = StepBufferSlot::kResidualB;
+        ast.input_slot = StepBufferSlot::kFfnBranchOut;
+        ast.output_slot = final_out_slot;
+        ast.command_buffer_group = cbg;
+        program.dispatches.push_back(std::move(ast));
+      }
+    } else {
+      if (auto ok = emit_linear(DecoderLinearReq{
+              .layer_index = l,
+              .role = ProjectionRole::kDown,
+              .k_dim = lf.ffn_dim,
+              .n_dim = ctx.facts.hidden_size,
+              .weight_bindings = {lf.down_binding_index},
+              .source_ops = {lf.ffn_op_id},
+              .in_slot = StepBufferSlot::kFfnActScratch,
+              .out_slot = StepBufferSlot::kFfnBranchOut,
+              .reads = {ffn_act0},
+              .writes = {ffn_br0},
+              .cb_group = cbg,
+          });
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+      DispatchStepSpec ast{};
+      ast.dispatch_index = next_disp++;
+      ast.kind = DispatchStepKind::kResidualAdd;
+      ast.pipeline_id = res_add_pid;
+      ast.source_op_ids = {lf.ffn_residual_add_op_id};
+      ast.read_buffer_ids = {res_b0, ffn_br0};
+      ast.write_buffer_ids = {final_out_buf};
+      ast.threads_per_group = program.pipelines[res_add_pid].threads_per_group;
+      ast.layer_index = l;
+      ast.residual_slot = StepBufferSlot::kResidualB;
+      ast.input_slot = StepBufferSlot::kFfnBranchOut;
+      ast.output_slot = final_out_slot;
+      ast.command_buffer_group = cbg;
+      program.dispatches.push_back(std::move(ast));
+
+      if (!is_last) {
+        const DecoderLayerFacts& next_lf = ctx.facts.layers[l + 1U];
+        DispatchStepSpec nst{};
+        nst.dispatch_index = next_disp++;
+        nst.kind = DispatchStepKind::kRmsNorm;
+        nst.pipeline_id = rmsnorm_pid;
+        nst.source_op_ids = {next_lf.input_norm_op_id};
+        nst.read_buffer_ids = {res_a0};
+        nst.write_buffer_ids = {norm0};
+        nst.threads_per_group =
+            program.pipelines[rmsnorm_pid].threads_per_group;
+        nst.layer_index = l + 1U;
+        nst.norm_binding_index = next_lf.input_norm_binding_index;
+        nst.norm_epsilon = next_lf.input_norm_eps;
+        nst.input_slot = StepBufferSlot::kResidualA;
+        nst.output_slot = StepBufferSlot::kNormOut;
+        nst.command_buffer_group = cb_group_of(l + 1U);
+        program.dispatches.push_back(std::move(nst));
+      }
+    }
+  }
+  return {};
+}
+
+Result<MetalDispatchProgram> select_decoder_dispatch_program(
+    const models::ResolvedModel& model,
+    const runtime::DeviceCapabilities& device,
+    const runtime::ShapeEnvelope& shape, const SegmentConfigOptions& config) {
+  auto facts = validate_decoder_stack_model(model, &device, config);
+  if (!facts) {
+    return std::unexpected(facts.error());
+  }
+  const MetalExecutionOptions& options = config.base;
+  if (options.max_in_flight_submissions == 0) {
+    return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                          "MetalExecutionOptions::max_in_flight_submissions "
+                          "must be at least 1");
+  }
+  const std::uint32_t max_in_flight = options.max_in_flight_submissions;
+  const std::uint32_t command_slots =
+      options.command_slots == 0 ? std::max<std::uint32_t>(2U, max_in_flight)
+                                 : options.command_slots;
+  if (command_slots < max_in_flight) {
+    return internal::fail(kStage, ErrorCode::kInvalidArgument,
+                          "MetalExecutionOptions::command_slots must be at "
+                          "least max_in_flight_submissions");
+  }
+  const std::uint32_t max_sequences =
+      std::max<std::uint32_t>(1U, shape.max_sequences);
+  if (max_sequences > kMaxAttentionBatchRows) {
+    return internal::fail(
+        kStage, ErrorCode::kLimitExceeded,
+        "max_sequences exceeds Metal 4 decoder batch row limit");
+  }
+  const std::uint32_t max_tokens =
+      std::max<std::uint32_t>(1U, shape.max_batch_tokens);
+  const std::uint32_t max_decode_tokens =
+      std::max<std::uint32_t>(1U, std::min(max_sequences, max_tokens));
+  const std::uint32_t page_tokens = runtime::kDefaultCachePageTokens;
+  const std::uint64_t max_context =
+      std::max<std::uint64_t>(1ULL, shape.max_context_tokens);
+  if (max_context > UINT32_MAX) {
+    return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                          "max_context_tokens exceeds Metal 4 decoder limit");
+  }
+  const std::uint32_t max_pages_per_seq =
+      static_cast<std::uint32_t>(std::max<std::uint64_t>(
+          1ULL, (max_context + page_tokens - 1ULL) /
+                    static_cast<std::uint64_t>(page_tokens)));
+
+  std::uint32_t diag_capture_layer = UINT32_MAX;
+#ifdef METALLM_DIAGNOSTICS
+  if (config.segment_mode == SegmentExecutionMode::kDiagnosticSegment &&
+      options.diagnostic_capture_layer != UINT32_MAX) {
+    if (options.diagnostic_capture_layer >= facts->layer_count) {
+      return internal::fail(
+          kStage, ErrorCode::kInvalidArgument,
+          "diagnostic_capture_layer (" +
+              std::to_string(options.diagnostic_capture_layer) +
+              ") must be < decoder layer_count (" +
+              std::to_string(facts->layer_count) + ")");
+    }
+    diag_capture_layer = options.diagnostic_capture_layer;
+  }
+#endif
+
+  // Count distinct KV physical groups across `model.state` (matching
+  // `plan_cache_memory_layout`).
+  const std::uint32_t physical_group_count =
+      count_model_kv_physical_groups(model);
+
+  // Resolve embedding/norm, residual, and SwiGLU kernels once.
+  const KernelEntry* embed_fused = find_matching_kernel(
+      {KernelOpPattern::kFusedTokenEmbeddingAndPreAttentionRmsNorm,
+       Encoding::kBF16, Encoding::kBF16, facts->hidden_size},
+      device);
+  const KernelEntry* embed_gather = find_matching_kernel(
+      {KernelOpPattern::kTokenEmbeddingGather, Encoding::kBF16, Encoding::kBF16,
+       facts->hidden_size},
+      device);
+  const KernelEntry* rmsnorm_k = find_matching_kernel(
+      {KernelOpPattern::kPreAttentionRmsNorm, Encoding::kBF16, Encoding::kBF16,
+       facts->hidden_size},
+      device);
+  const KernelEntry* residual_add_k = find_matching_kernel(
+      {KernelOpPattern::kDecoderResidualAdd, Encoding::kBF16, Encoding::kBF16,
+       facts->hidden_size},
+      device);
+  const KernelEntry* fused_res_norm_k = find_matching_kernel(
+      {KernelOpPattern::kFusedResidualRmsNorm, Encoding::kBF16, Encoding::kBF16,
+       facts->hidden_size},
+      device);
+  if (embed_gather == nullptr || rmsnorm_k == nullptr ||
+      residual_add_k == nullptr) {
+    return internal::fail(
+        kStage, ErrorCode::kUnsupported,
+        "missing baseline BF16 embedding, RMSNorm, or residual-add kernel for "
+        "hidden_size=" +
+            std::to_string(facts->hidden_size));
+  }
+
+  // Measured Apple M3 Max BF16 Qwen3-0.6B dense decoder profile
+  // (counterbalanced Release sweep: fused projection+residual with 1 CB wins
+  // every decode point and fresh/long prefill while removing both branch-output
+  // scratch buffers). All untuned devices, geometries, precisions, and
+  // sliding-window models stay on safe standalone defaults.
+  const bool is_measured_m3max_qwen3_decoder =
+      (device.name.find("Apple M3 Max") != std::string::npos) &&
+      (facts->hidden_size == 1024U) &&
+      (options.kv_cache_encoding == Encoding::kBF16) &&
+      (options.kv_cache_access == runtime::CacheStorageAccess::kPrivateGpu) &&
+      std::all_of(facts->layers.begin(), facts->layers.end(),
+                  [](const DecoderLayerFacts& lf) {
+                    return lf.ffn_dim == 3072U &&
+                           lf.attention.num_q_heads == 16U &&
+                           lf.attention.num_kv_heads == 8U &&
+                           lf.attention.head_dim == 128U &&
+                           lf.attention.sliding_window == 0U;
+                  });
+
+  bool use_fused_embed_norm = false;
+  switch (options.selection_mode) {
+    case KernelSelectionMode::kDefault:
+      use_fused_embed_norm =
+          is_measured_m3max_qwen3_decoder && (embed_fused != nullptr);
+      break;
+    case KernelSelectionMode::kFused:
+      if (embed_fused == nullptr) {
+        return internal::fail(
+            kStage, ErrorCode::kUnsupported,
+            "fused Metal 4 embedding+RMSNorm kernel does not cover "
+            "hidden_size=" +
+                std::to_string(facts->hidden_size));
+      }
+      use_fused_embed_norm = true;
+      break;
+    case KernelSelectionMode::kStandalone:
+      use_fused_embed_norm = false;
+      break;
+  }
+
+  DecoderResidualMode resolved_residual_mode = DecoderResidualMode::kStandalone;
+  switch (options.decoder_residual_mode) {
+    case DecoderResidualMode::kDefault:
+      resolved_residual_mode =
+          (is_measured_m3max_qwen3_decoder &&
+           options.selection_mode != KernelSelectionMode::kStandalone)
+              ? DecoderResidualMode::kFusedProjectionResidual
+              : DecoderResidualMode::kStandalone;
+      break;
+    case DecoderResidualMode::kStandalone:
+      resolved_residual_mode = DecoderResidualMode::kStandalone;
+      break;
+    case DecoderResidualMode::kFusedResidualRmsNorm:
+      if (fused_res_norm_k == nullptr) {
+        return internal::fail(
+            kStage, ErrorCode::kUnsupported,
+            "fused residual+RMSNorm kernel does not cover hidden_size=" +
+                std::to_string(facts->hidden_size) +
+                " or device threadgroup memory limits");
+      }
+      resolved_residual_mode = DecoderResidualMode::kFusedResidualRmsNorm;
+      break;
+    case DecoderResidualMode::kFusedProjectionResidual:
+      resolved_residual_mode = DecoderResidualMode::kFusedProjectionResidual;
+      break;
+  }
+
+  bool use_fused_swiglu =
+      (options.selection_mode != KernelSelectionMode::kStandalone);
+  if (use_fused_swiglu) {
+    for (const DecoderLayerFacts& lf : facts->layers) {
+      auto test_sw = select_linear_row_ranges(
+          ProjectionRole::kGateUpSwiGlu, facts->hidden_size, lf.ffn_dim,
+          max_tokens, Encoding::kBF16, false, device, config.linear_variant);
+      if (!test_sw) {
+        if (options.selection_mode == KernelSelectionMode::kFused) {
+          return std::unexpected(test_sw.error());
+        }
+        use_fused_swiglu = false;
+        break;
+      }
+    }
+  }
+
+  std::vector<AttentionKernelChoice> layer_attn_kernels;
+  layer_attn_kernels.reserve(facts->layer_count);
+  std::uint32_t max_qkv_dim = 0U;
+  std::uint32_t max_q_dim = 0U;
+  std::uint32_t max_kv_dim = 0U;
+  std::uint32_t max_ffn_dim = 0U;
+  bool any_standalone_prep = false;
+  bool any_split_kv = false;
+  std::uint64_t max_split_ms_bytes = 0ULL;
+  std::uint64_t max_split_v_bytes = 0ULL;
+  const KernelEntry* cow_copy_k = nullptr;
+
+  for (const DecoderLayerFacts& lf : facts->layers) {
+    auto ak = select_attention_kernels(lf.attention, device, shape, config);
+    if (!ak) {
+      return std::unexpected(ak.error());
+    }
+    if (cow_copy_k == nullptr) {
+      cow_copy_k = ak->cow_copy_kernel;
+    }
+    const std::uint32_t layer_qkv_dim =
+        lf.attention.q_dim + (lf.attention.value_reuses_key_projection
+                                  ? lf.attention.kv_dim
+                                  : 2U * lf.attention.kv_dim);
+    max_qkv_dim = std::max(max_qkv_dim, layer_qkv_dim);
+    max_q_dim = std::max(max_q_dim, lf.attention.q_dim);
+    max_kv_dim = std::max(max_kv_dim, lf.attention.kv_dim);
+    max_ffn_dim = std::max(max_ffn_dim, lf.ffn_dim);
+    if (!ak->use_fused_prep) {
+      any_standalone_prep = true;
+    }
+    if (ak->decode_split_kernel != nullptr &&
+        ak->decode_merge_kernel != nullptr && ak->max_split_partitions >= 2U) {
+      any_split_kv = true;
+      const std::uint64_t entries =
+          static_cast<std::uint64_t>(ak->split_max_active_rows) *
+          static_cast<std::uint64_t>(lf.attention.num_q_heads) *
+          static_cast<std::uint64_t>(ak->max_split_partitions);
+      const auto ms_raw = internal::checked_mul(entries, 8ULL);
+      const auto v_elems = internal::checked_mul(
+          entries, static_cast<std::uint64_t>(lf.attention.head_dim));
+      const auto v_raw =
+          v_elems ? internal::checked_mul(*v_elems, 4ULL) : std::nullopt;
+      const auto ms_al =
+          ms_raw ? internal::align_up(std::max<std::uint64_t>(256ULL, *ms_raw),
+                                      256ULL)
+                 : std::nullopt;
+      const auto v_al =
+          v_raw ? internal::align_up(std::max<std::uint64_t>(256ULL, *v_raw),
+                                     256ULL)
+                : std::nullopt;
+      if (!ms_al || !v_al) {
+        return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                              "decoder split-KV scratch size overflow");
+      }
+      max_split_ms_bytes = std::max(max_split_ms_bytes, *ms_al);
+      max_split_v_bytes = std::max(max_split_v_bytes, *v_al);
+    }
+    layer_attn_kernels.push_back(*ak);
+  }
+
+  const bool diag_mode =
+      (config.segment_mode == SegmentExecutionMode::kDiagnosticSegment);
+  const bool share_output = options.share_decoder_output_buffer || diag_mode;
+  const bool separate_primary = share_output;
+  const bool needs_branch_scratch =
+      (resolved_residual_mode != DecoderResidualMode::kFusedProjectionResidual);
+
+  const std::uint32_t layers_per_cb = options.decoder_layers_per_command_buffer;
+  const std::uint32_t command_buffers_per_slot =
+      (layers_per_cb == 0U || layers_per_cb >= facts->layer_count)
+          ? 1U
+          : (facts->layer_count + layers_per_cb - 1U) / layers_per_cb;
+
+  auto hidden_bytes = checked_tensor_bytes(max_tokens, facts->hidden_size,
+                                           Encoding::kBF16, false);
+  auto qkv_bytes =
+      checked_tensor_bytes(max_tokens, max_qkv_dim, Encoding::kBF16, false);
+  auto q_bytes =
+      checked_tensor_bytes(max_tokens, max_q_dim, Encoding::kBF16, false);
+  auto kv_tmp_bytes =
+      checked_tensor_bytes(max_tokens, max_kv_dim, Encoding::kBF16, false);
+  auto gu_bytes = checked_tensor_bytes(max_tokens, max_ffn_dim * 2U,
+                                       Encoding::kBF16, false);
+  auto ffn_act_bytes =
+      checked_tensor_bytes(max_tokens, max_ffn_dim, Encoding::kBF16, false);
+
+  auto dec_hidden_bytes = checked_tensor_bytes(
+      max_decode_tokens, facts->hidden_size, Encoding::kBF16, false);
+  auto dec_qkv_bytes = checked_tensor_bytes(max_decode_tokens, max_qkv_dim,
+                                            Encoding::kBF16, false);
+  auto dec_q_bytes = checked_tensor_bytes(max_decode_tokens, max_q_dim,
+                                          Encoding::kBF16, false);
+  auto dec_kv_tmp_bytes = checked_tensor_bytes(max_decode_tokens, max_kv_dim,
+                                               Encoding::kBF16, false);
+  auto dec_gu_bytes = checked_tensor_bytes(max_decode_tokens, max_ffn_dim * 2U,
+                                           Encoding::kBF16, false);
+  auto dec_ffn_act_bytes = checked_tensor_bytes(max_decode_tokens, max_ffn_dim,
+                                                Encoding::kBF16, false);
+  if (!hidden_bytes || !qkv_bytes || !q_bytes || !kv_tmp_bytes || !gu_bytes ||
+      !ffn_act_bytes || !dec_hidden_bytes || !dec_qkv_bytes || !dec_q_bytes ||
+      !dec_kv_tmp_bytes || !dec_gu_bytes || !dec_ffn_act_bytes) {
+    return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                          "decoder activation buffer size overflow");
+  }
+
+  const auto tok_raw = internal::checked_mul(
+      static_cast<std::uint64_t>(max_tokens), sizeof(std::uint32_t));
+  const auto tok_al =
+      tok_raw ? internal::align_up(std::max<std::uint64_t>(256ULL, *tok_raw),
+                                   256ULL)
+              : std::nullopt;
+  const auto dec_tok_raw = internal::checked_mul(
+      static_cast<std::uint64_t>(max_decode_tokens), sizeof(std::uint32_t));
+  const auto dec_tok_al =
+      dec_tok_raw ? internal::align_up(
+                        std::max<std::uint64_t>(256ULL, *dec_tok_raw), 256ULL)
+                  : std::nullopt;
+  const auto pt_elems = internal::checked_mul(
+      static_cast<std::uint64_t>(max_sequences) *
+          static_cast<std::uint64_t>(physical_group_count),
+      static_cast<std::uint64_t>(max_pages_per_seq));
+  const auto pt_raw =
+      pt_elems ? internal::checked_mul(*pt_elems, sizeof(std::uint32_t))
+               : std::nullopt;
+  const auto pt_al =
+      pt_raw
+          ? internal::align_up(std::max<std::uint64_t>(256ULL, *pt_raw), 256ULL)
+          : std::nullopt;
+  if (!tok_al || !dec_tok_al || !pt_al) {
+    return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                          "decoder staging or page table size overflow");
+  }
+
+  MetalDispatchProgram program;
+  program.format_version = kDispatchProgramFormatVersion;
+  program.shader_library_sha256 = std::string(embedded_metallib_sha256());
+  program.binding_abi_version = kBindingAbiVersion;
+  program.resolved_mode =
+      (options.selection_mode == KernelSelectionMode::kStandalone)
+          ? KernelSelectionMode::kStandalone
+          : (use_fused_embed_norm || use_fused_swiglu
+                 ? KernelSelectionMode::kFused
+                 : KernelSelectionMode::kStandalone);
+  program.segment_mode = config.segment_mode;
+  program.workload = config.workload;
+  program.linear_variant = config.linear_variant;
+  program.hidden_size = facts->hidden_size;
+  program.vocab_size = facts->vocab_size;
+  program.max_batch_tokens = max_tokens;
+  program.max_in_flight_submissions = max_in_flight;
+  program.command_slots = command_slots;
+  program.epsilon = facts->layers[0].input_norm_eps;
+  program.embed_binding_index = facts->embed_binding_index;
+  program.norm_binding_index = facts->layers[0].input_norm_binding_index;
+  program.primary_output_cols = facts->hidden_size;
+  program.primary_output_encoding = Encoding::kBF16;
+
+  DecoderProgramMeta& dm = program.decoder;
+  dm.enabled = true;
+  dm.layer_count = facts->layer_count;
+  dm.requested_residual_mode = options.decoder_residual_mode;
+  dm.resolved_residual_mode = resolved_residual_mode;
+  dm.layers_per_command_buffer = layers_per_cb;
+  dm.command_buffers_per_slot = command_buffers_per_slot;
+  dm.page_tokens = page_tokens;
+  dm.kv_encoding = options.kv_cache_encoding;
+  dm.kv_access = options.kv_cache_access;
+  dm.max_sequences = max_sequences;
+  dm.max_decode_tokens = max_decode_tokens;
+  dm.max_context_tokens = static_cast<std::uint32_t>(max_context);
+  dm.max_pages_per_seq = max_pages_per_seq;
+  dm.physical_group_count = physical_group_count;
+  dm.decode_mode = options.attention_decode_mode;
+  dm.share_output_buffer = share_output;
+  dm.separate_primary_output_buffer = separate_primary;
+  dm.max_qkv_dim = max_qkv_dim;
+  dm.max_q_dim = max_q_dim;
+  dm.max_kv_dim = max_kv_dim;
+  dm.max_ffn_dim = max_ffn_dim;
+  dm.diagnostic_capture_layer = diag_capture_layer;
+
+  auto add_pipeline = [&](PipelineSpec spec) -> std::uint32_t {
+    spec.pipeline_key =
+        compute_pipeline_key(spec, program.shader_library_sha256, device);
+    for (const PipelineSpec& existing : program.pipelines) {
+      if (existing.pipeline_key == spec.pipeline_key) {
+        return existing.pipeline_id;
+      }
+    }
+    spec.pipeline_id = static_cast<std::uint32_t>(program.pipelines.size());
+    const std::uint32_t id = spec.pipeline_id;
+    program.pipelines.push_back(std::move(spec));
+    return id;
+  };
+
+  struct AttnPipeDims {
+    std::uint32_t tg = 0;
+    std::uint32_t q_per_simd = 1;
+  };
+  auto add_attn_pipeline = [&](const KernelEntry& entry,
+                               const AttentionLayerFacts& af,
+                               AttnPipeDims dims) -> std::uint32_t {
+    const std::uint32_t kv_enc_const =
+        (options.kv_cache_encoding == Encoding::kF16) ? kAttnKvEncF16
+                                                      : kAttnKvEncBF16;
+    PipelineSpec spec{};
+    spec.entry_point = std::string(entry.entry_point);
+    spec.threads_per_group = dims.tg;
+    spec.has_attention_constants = true;
+    spec.attn_num_q_heads = af.num_q_heads;
+    spec.attn_num_kv_heads = af.num_kv_heads;
+    spec.attn_head_dim = af.head_dim;
+    spec.attn_rope_dim = af.rope_dim;
+    spec.attn_rope_freq_dim = af.rope_freq_dim;
+    spec.attn_q_norm_kind = af.q_norm_kind;
+    spec.attn_k_norm_kind = af.k_norm_kind;
+    spec.attn_v_norm_kind = af.v_norm_kind;
+    spec.attn_kv_encoding = kv_enc_const;
+    spec.attn_page_tokens = page_tokens;
+    spec.attn_queries_per_simd = dims.q_per_simd;
+    spec.required_threadgroup_memory_bytes =
+        entry.required_threadgroup_memory_bytes;
+    spec.multiple_of_execution_width = (dims.tg % 32U) == 0U;
+    return add_pipeline(std::move(spec));
+  };
+
+  const auto row_meta_count =
+      internal::checked_mul(static_cast<std::uint64_t>(max_sequences),
+                            static_cast<std::uint64_t>(physical_group_count));
+  const auto row_meta_raw =
+      row_meta_count
+          ? internal::checked_mul(*row_meta_count, sizeof(AttentionRowMeta))
+          : std::nullopt;
+  const auto row_meta_al =
+      row_meta_raw ? internal::align_up(*row_meta_raw, 256ULL) : std::nullopt;
+  const auto tok_meta_raw = internal::checked_mul(
+      static_cast<std::uint64_t>(max_tokens), sizeof(AttentionTokenMeta));
+  const auto tok_meta_al =
+      tok_meta_raw ? internal::align_up(*tok_meta_raw, 256ULL) : std::nullopt;
+  const auto dec_tok_meta_raw =
+      internal::checked_mul(static_cast<std::uint64_t>(max_decode_tokens),
+                            sizeof(AttentionTokenMeta));
+  const auto dec_tok_meta_al =
+      dec_tok_meta_raw ? internal::align_up(*dec_tok_meta_raw, 256ULL)
+                       : std::nullopt;
+  std::uint32_t producer_layers = 0U;
+  for (const DecoderLayerFacts& lf : facts->layers) {
+    if (lf.attention.is_kv_producer) {
+      ++producer_layers;
+    }
+  }
+  const auto est_cow_planes =
+      internal::checked_mul(static_cast<std::uint64_t>(producer_layers), 2ULL);
+  const auto est_cow_copies =
+      internal::checked_mul(static_cast<std::uint64_t>(max_decode_tokens),
+                            static_cast<std::uint64_t>(physical_group_count));
+  const auto est_cow_desc_bytes =
+      est_cow_planes
+          ? internal::checked_mul(
+                std::max<std::uint64_t>(2ULL, *est_cow_planes), 48ULL)
+          : std::nullopt;
+  const auto est_cow_per_raw =
+      est_cow_desc_bytes ? internal::checked_add(64ULL, *est_cow_desc_bytes)
+                         : std::nullopt;
+  const auto est_cow_per_al = est_cow_per_raw
+                                  ? internal::align_up(*est_cow_per_raw, 256ULL)
+                                  : std::nullopt;
+  const auto est_cow_meta_bytes =
+      (est_cow_copies && est_cow_per_al)
+          ? internal::checked_mul(*est_cow_copies, *est_cow_per_al)
+          : std::nullopt;
+  if (!row_meta_al || !tok_meta_al || !dec_tok_meta_al || !est_cow_copies ||
+      *est_cow_copies > UINT32_MAX || !est_cow_meta_bytes) {
+    return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                          "decoder attention or CoW metadata size overflow");
+  }
+  const auto est_attn_meta_pre =
+      internal::checked_add(*row_meta_al, *tok_meta_al);
+  const auto est_attn_meta_total =
+      est_attn_meta_pre
+          ? internal::checked_add(*est_attn_meta_pre, *est_cow_meta_bytes)
+          : std::nullopt;
+  const auto est_dec_meta_pre =
+      internal::checked_add(*row_meta_al, *dec_tok_meta_al);
+  const auto est_dec_attn_meta_total =
+      est_dec_meta_pre
+          ? internal::checked_add(*est_dec_meta_pre, *est_cow_meta_bytes)
+          : std::nullopt;
+  if (!est_attn_meta_total || !est_dec_attn_meta_total) {
+    return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                          "decoder attention metadata buffer size overflow");
+  }
+  if (device.max_buffer_length > 0 &&
+      (*est_attn_meta_total > device.max_buffer_length ||
+       *est_dec_attn_meta_total > device.max_buffer_length)) {
+    return internal::fail(
+        kStage, ErrorCode::kResourceExhausted,
+        "decoder attention and CoW metadata exceeds device max_buffer_length");
+  }
+
+  if (any_split_kv) {
+    const std::uint64_t prefill_priv_slot =
+        (*hidden_bytes * 3ULL) +
+        std::max(
+            {*qkv_bytes,
+             *q_bytes + (any_standalone_prep ? 2ULL * *kv_tmp_bytes : 0ULL),
+             *q_bytes + (needs_branch_scratch ? *hidden_bytes : 0ULL),
+             (use_fused_swiglu ? 0ULL : *gu_bytes) + *ffn_act_bytes,
+             *ffn_act_bytes + (needs_branch_scratch ? *hidden_bytes : 0ULL)});
+    const std::uint64_t decode_priv_slot =
+        (*dec_hidden_bytes * 3ULL) +
+        std::max(
+            {*dec_qkv_bytes,
+             *dec_q_bytes +
+                 (any_standalone_prep ? 2ULL * *dec_kv_tmp_bytes : 0ULL),
+             *dec_q_bytes + (needs_branch_scratch ? *dec_hidden_bytes : 0ULL),
+             (use_fused_swiglu ? 0ULL : *dec_gu_bytes) + *dec_ffn_act_bytes,
+             *dec_ffn_act_bytes +
+                 (needs_branch_scratch ? *dec_hidden_bytes : 0ULL)});
+    const std::uint64_t shared_out_slot =
+        separate_primary ? (*hidden_bytes + *dec_hidden_bytes) : 0ULL;
+    const std::uint64_t est_params_per_slot =
+        static_cast<std::uint64_t>(facts->layer_count * 7U + 2U) *
+        kParamsSliceBytes;
+    const std::uint64_t base_total =
+        static_cast<std::uint64_t>(max_in_flight) *
+            (std::max(prefill_priv_slot, decode_priv_slot) + shared_out_slot) +
+        static_cast<std::uint64_t>(command_slots) *
+            (2ULL * est_params_per_slot + *tok_al + *dec_tok_al +
+             *est_attn_meta_total + *est_dec_attn_meta_total) +
+        *pt_al;
+    const auto split_per_slot =
+        internal::checked_add(max_split_ms_bytes, max_split_v_bytes);
+    const auto total_split =
+        split_per_slot
+            ? internal::checked_mul(static_cast<std::uint64_t>(max_in_flight),
+                                    *split_per_slot)
+            : std::nullopt;
+    const auto total_with_split =
+        total_split ? internal::checked_add(base_total, *total_split)
+                    : std::nullopt;
+    const bool fits_buf = total_with_split.has_value() &&
+                          (device.max_buffer_length == 0 ||
+                           (max_split_ms_bytes <= device.max_buffer_length &&
+                            max_split_v_bytes <= device.max_buffer_length));
+    const bool fits_ws =
+        total_with_split.has_value() &&
+        (device.recommended_max_working_set == 0 ||
+         *total_with_split <= device.recommended_max_working_set) &&
+        (shape.metal_scratch_budget_bytes == 0 ||
+         *total_with_split <= shape.metal_scratch_budget_bytes);
+    if (!(fits_buf && fits_ws)) {
+      if (options.attention_decode_mode == AttentionDecodeMode::kDefault) {
+        any_split_kv = false;
+        max_split_ms_bytes = 0ULL;
+        max_split_v_bytes = 0ULL;
+      } else {
+        return internal::fail(
+            kStage, ErrorCode::kResourceExhausted,
+            "decoder split-KV FP32 partition scratch exceeds device or "
+            "working-set budget");
+      }
+    }
+  }
+
+  {
+    PipelineSpec cow_spec{};
+    cow_spec.entry_point = std::string(cow_copy_k->entry_point);
+    cow_spec.threads_per_group =
+        choose_threads_per_group(*cow_copy_k, 256U, device);
+    cow_spec.has_no_constants = true;
+    cow_spec.multiple_of_execution_width = true;
+    dm.cow_copy_pipeline_id = add_pipeline(std::move(cow_spec));
+  }
+
+  dm.layers.reserve(facts->layer_count);
+  for (std::uint32_t l = 0; l < facts->layer_count; ++l) {
+    const DecoderLayerFacts& lf = facts->layers[l];
+    const AttentionLayerFacts& af = lf.attention;
+    const AttentionKernelChoice& ak = layer_attn_kernels[l];
+
+    DecoderLayerProgramMeta lm;
+    lm.layer_index = l;
+    lm.num_q_heads = af.num_q_heads;
+    lm.num_kv_heads = af.num_kv_heads;
+    lm.head_dim = af.head_dim;
+    lm.rope_dim = af.rope_dim;
+    lm.rope_freq_dim = af.rope_freq_dim;
+    lm.q_norm_kind = af.q_norm_kind;
+    lm.k_norm_kind = af.k_norm_kind;
+    lm.v_norm_kind = af.v_norm_kind;
+    lm.attention_scale = af.attention_scale;
+    lm.q_norm_eps = af.q_norm_eps;
+    lm.k_norm_eps = af.k_norm_eps;
+    lm.v_norm_eps = af.v_norm_eps;
+    lm.rope_theta = af.rope_theta;
+    lm.sliding_window = af.sliding_window;
+    lm.value_reuses_key_projection = af.value_reuses_key_projection;
+    lm.is_kv_producer = af.is_kv_producer;
+    lm.kv_state_id = af.kv_state_id;
+    lm.kv_owner_id = af.kv_owner_id;
+    lm.q_norm_binding_index = af.q_norm_binding_index;
+    lm.k_norm_binding_index = af.k_norm_binding_index;
+    lm.input_norm_binding_index = lf.input_norm_binding_index;
+    lm.input_norm_eps = lf.input_norm_eps;
+    lm.ffn_norm_binding_index = lf.ffn_norm_binding_index;
+    lm.ffn_norm_eps = lf.ffn_norm_eps;
+    lm.ffn_dim = lf.ffn_dim;
+    lm.decode_queries_per_simd = ak.decode_queries_per_simd;
+    lm.prefill_tile_q = ak.prefill_tile_q;
+
+    if (ak.use_fused_prep) {
+      lm.prep_fused_pipeline_id = add_attn_pipeline(
+          *ak.prep_fused, af,
+          {.tg = choose_threads_per_group(*ak.prep_fused, af.head_dim, device),
+           .q_per_simd = 1U});
+    } else {
+      lm.prep_norm_pipeline_id = add_attn_pipeline(
+          *ak.prep_norm, af,
+          {.tg = choose_threads_per_group(*ak.prep_norm, af.head_dim, device),
+           .q_per_simd = 1U});
+      if (af.rope_dim > 0U) {
+        lm.prep_rope_pipeline_id = add_attn_pipeline(
+            *ak.prep_rope, af,
+            {.tg = choose_threads_per_group(*ak.prep_rope, af.head_dim, device),
+             .q_per_simd = 1U});
+      }
+      if (af.is_kv_producer) {
+        lm.prep_kv_write_pipeline_id =
+            add_attn_pipeline(*ak.prep_kv_write, af,
+                              {.tg = choose_threads_per_group(
+                                   *ak.prep_kv_write, af.head_dim, device),
+                               .q_per_simd = 1U});
+      }
+    }
+    lm.prefill_pipeline_id =
+        add_attn_pipeline(*ak.prefill_kernel, af,
+                          {.tg = choose_threads_per_group(*ak.prefill_kernel,
+                                                          af.head_dim, device),
+                           .q_per_simd = 1U});
+    lm.decode_single_pipeline_id =
+        add_attn_pipeline(*ak.decode_single_kernel, af,
+                          {.tg = ak.decode_threads_per_group,
+                           .q_per_simd = ak.decode_queries_per_simd});
+
+    if (any_split_kv && ak.decode_split_kernel != nullptr &&
+        ak.decode_merge_kernel != nullptr && ak.max_split_partitions >= 2U) {
+      lm.max_split_kv_partitions = ak.max_split_partitions;
+      lm.split_kv_min_context = ak.split_min_context;
+      lm.split_kv_max_active_rows = ak.split_max_active_rows;
+      lm.decode_split_pipeline_id =
+          add_attn_pipeline(*ak.decode_split_kernel, af,
+                            {.tg = choose_threads_per_group(
+                                 *ak.decode_split_kernel, af.head_dim, device),
+                             .q_per_simd = ak.decode_queries_per_simd});
+      lm.decode_merge_pipeline_id =
+          add_attn_pipeline(*ak.decode_merge_kernel, af,
+                            {.tg = choose_threads_per_group(
+                                 *ak.decode_merge_kernel, af.head_dim, device),
+                             .q_per_simd = 1U});
+    } else {
+      lm.max_split_kv_partitions = 1U;
+      lm.split_kv_min_context = 0U;
+      lm.split_kv_max_active_rows = 0U;
+    }
+    dm.layers.push_back(lm);
+  }
+
+  std::uint32_t next_buf_id = 1U;
+  allocate_decoder_activation_buffers(
+      program, next_buf_id,
+      DecoderBufferSizes{
+          .hidden = *hidden_bytes,
+          .qkv = *qkv_bytes,
+          .q = *q_bytes,
+          .kv_tmp = *kv_tmp_bytes,
+          .gu = *gu_bytes,
+          .ffn_act = *ffn_act_bytes,
+          .dec_hidden = *dec_hidden_bytes,
+          .dec_qkv = *dec_qkv_bytes,
+          .dec_q = *dec_q_bytes,
+          .dec_kv_tmp = *dec_kv_tmp_bytes,
+          .dec_gu = *dec_gu_bytes,
+          .dec_ffn_act = *dec_ffn_act_bytes,
+          .max_split_ms = max_split_ms_bytes,
+          .max_split_v = max_split_v_bytes,
+          .pt_al = *pt_al,
+      },
+      DecoderBufferFlags{
+          .max_in_flight = max_in_flight,
+          .layer_count = facts->layer_count,
+          .diag_capture_layer = diag_capture_layer,
+          .any_standalone_prep = any_standalone_prep,
+          .needs_branch_scratch = needs_branch_scratch,
+          .use_fused_swiglu = use_fused_swiglu,
+          .any_split_kv = any_split_kv,
+          .separate_primary = separate_primary,
+      });
+  auto add_buf = [&](std::string name, runtime::ExecutionPhase phase,
+                     runtime::ScratchBufferRole role, std::uint32_t slot,
+                     std::uint64_t size, std::int32_t first_s,
+                     std::int32_t last_s, bool cpu_vis,
+                     bool live_out) -> std::uint32_t {
+    return add_decoder_program_buffer(program, next_buf_id, std::move(name),
+                                      phase, role, slot, size, first_s, last_s,
+                                      cpu_vis, live_out);
+  };
+
+  if (auto ok = emit_decoder_stack_dispatches(
+          program,
+          DecoderDispatchEmitContext{
+              .facts = *facts,
+              .device = device,
+              .config = config,
+              .resolved_residual_mode = resolved_residual_mode,
+              .max_tokens = max_tokens,
+              .command_buffers_per_slot = command_buffers_per_slot,
+              .layers_per_cb = layers_per_cb,
+              .use_fused_embed_norm = use_fused_embed_norm,
+              .use_fused_swiglu = use_fused_swiglu,
+              .needs_branch_scratch = needs_branch_scratch,
+              .separate_primary = separate_primary,
+              .embed_fused = embed_fused,
+              .embed_gather = embed_gather,
+              .rmsnorm_k = rmsnorm_k,
+              .residual_add_k = residual_add_k,
+              .fused_res_norm_k = fused_res_norm_k,
+          });
+      !ok) {
+    return std::unexpected(ok.error());
+  }
+
+  const auto cap_res = compute_program_dispatch_capacities(program);
+  if (!cap_res) {
+    return std::unexpected(cap_res.error());
+  }
+  const ProgramDispatchCapacities& cap = *cap_res;
+  const auto attn_meta_pre = internal::checked_add(*row_meta_al, *tok_meta_al);
+  const auto attn_meta_total_opt =
+      attn_meta_pre ? internal::checked_add(*attn_meta_pre, cap.cow_meta_bytes)
+                    : std::nullopt;
+  const auto dec_meta_pre =
+      internal::checked_add(*row_meta_al, *dec_tok_meta_al);
+  const auto dec_attn_meta_total_opt =
+      dec_meta_pre ? internal::checked_add(*dec_meta_pre, cap.cow_meta_bytes)
+                   : std::nullopt;
+  if (!attn_meta_total_opt || !dec_attn_meta_total_opt) {
+    return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                          "decoder attention metadata buffer size overflow");
+  }
+  const std::uint64_t attn_meta_total = *attn_meta_total_opt;
+  const std::uint64_t dec_attn_meta_total = *dec_attn_meta_total_opt;
+  if (device.max_buffer_length > 0 &&
+      (cap.params_buffer_bytes > device.max_buffer_length ||
+       attn_meta_total > device.max_buffer_length ||
+       dec_attn_meta_total > device.max_buffer_length)) {
+    return internal::fail(
+        kStage, ErrorCode::kResourceExhausted,
+        "decoder staging metadata buffer exceeds device max_buffer_length");
+  }
+
+  program.params_buffer_ids.reserve(command_slots);
+  program.token_ids_buffer_ids.reserve(command_slots);
+  dm.attn_meta_buffer_ids.reserve(command_slots);
+  dm.decode_params_buffer_ids.reserve(command_slots);
+  dm.decode_token_ids_buffer_ids.reserve(command_slots);
+  dm.decode_attn_meta_buffer_ids.reserve(command_slots);
+  for (std::uint32_t s = 0; s < command_slots; ++s) {
+    const std::string ss = "_slot_" + std::to_string(s);
+    program.params_buffer_ids.push_back(
+        add_buf("dec_dispatch_params" + ss, runtime::ExecutionPhase::kPrefill,
+                runtime::ScratchBufferRole::kStaging, s,
+                cap.params_buffer_bytes, 0, 6, true, false));
+    program.token_ids_buffer_ids.push_back(add_buf(
+        "dec_token_ids" + ss, runtime::ExecutionPhase::kPrefill,
+        runtime::ScratchBufferRole::kStaging, s, *tok_al, 0, 6, true, false));
+    dm.attn_meta_buffer_ids.push_back(
+        add_buf("dec_attn_meta" + ss, runtime::ExecutionPhase::kPrefill,
+                runtime::ScratchBufferRole::kStaging, s, attn_meta_total, 0, 6,
+                true, false));
+
+    dm.decode_params_buffer_ids.push_back(add_buf(
+        "dec_decode_dispatch_params" + ss, runtime::ExecutionPhase::kDecode,
+        runtime::ScratchBufferRole::kStaging, s, cap.params_buffer_bytes, 0, 6,
+        true, false));
+    dm.decode_token_ids_buffer_ids.push_back(
+        add_buf("dec_decode_token_ids" + ss, runtime::ExecutionPhase::kDecode,
+                runtime::ScratchBufferRole::kStaging, s, *dec_tok_al, 0, 6,
+                true, false));
+    dm.decode_attn_meta_buffer_ids.push_back(
+        add_buf("dec_decode_attn_meta" + ss, runtime::ExecutionPhase::kDecode,
+                runtime::ScratchBufferRole::kStaging, s, dec_attn_meta_total, 0,
+                6, true, false));
+  }
+
+  program.archive_key = compute_archive_key(program, device);
+  program.archive_relpath =
+      "metal_archives/" + program.archive_key + "/pipelines.mtlarc";
+  return program;
+}
+
 Result<MetalDispatchProgram> select_metal_dispatch_program(
     const models::ResolvedModel& model,
     const runtime::DeviceCapabilities& device,
     const runtime::ShapeEnvelope& shape, const SegmentConfigOptions& config) {
+  if (workload_is_decoder(config.workload)) {
+    return select_decoder_dispatch_program(model, device, shape, config);
+  }
   if (workload_is_attention(config.workload)) {
     return select_attention_dispatch_program(model, device, shape, config);
   }
@@ -2926,6 +5278,7 @@ Result<MetalDispatchProgram> select_metal_dispatch_program(
     case SegmentWorkloadKind::kNone:
     case SegmentWorkloadKind::kLayerAttention:
     case SegmentWorkloadKind::kEmbeddingToLayerAttention:
+    case SegmentWorkloadKind::kDecoderStack:
       return internal::fail(kStage, ErrorCode::kUnsupported,
                             "no Metal 4 segment workload selected");
   }
@@ -3227,7 +5580,7 @@ Result<MetalDispatchProgram> select_metal_dispatch_program(
         .phase = work_phase,
         .role = runtime::ScratchBufferRole::kStaging,
         .slot_index = s,
-        .size_bytes = kCommandSlotParamsBytes,
+        .size_bytes = kParamsSliceBytes * 16ULL,
         .alignment = 256,
         .first_dispatch = 0,
         .last_dispatch = final_dispatch,
@@ -3575,6 +5928,7 @@ Result<MetalDispatchProgram> select_metal_dispatch_program(
     case SegmentWorkloadKind::kNone:
     case SegmentWorkloadKind::kLayerAttention:
     case SegmentWorkloadKind::kEmbeddingToLayerAttention:
+    case SegmentWorkloadKind::kDecoderStack:
       break;
   }
 
@@ -3726,7 +6080,94 @@ Result<void> validate_persisted_dispatch_program(
                           "workload, or shader digest mismatch");
   }
 
-  if (workload_is_attention(config.workload)) {
+  if (workload_is_decoder(config.workload)) {
+    auto facts = validate_decoder_stack_model(model, &device, config);
+    if (!facts) {
+      return std::unexpected(facts.error());
+    }
+    const DecoderProgramMeta& dm = persisted.decoder;
+    std::uint32_t expected_dcap = UINT32_MAX;
+#ifdef METALLM_DIAGNOSTICS
+    if (config.segment_mode == SegmentExecutionMode::kDiagnosticSegment) {
+      expected_dcap = options.diagnostic_capture_layer;
+    }
+#endif
+    const std::uint32_t expected_pg_count =
+        count_model_kv_physical_groups(model);
+    if (!dm.enabled || dm.layer_count != facts->layer_count ||
+        dm.layers.size() != facts->layers.size() ||
+        dm.requested_residual_mode != options.decoder_residual_mode ||
+        dm.layers_per_command_buffer !=
+            options.decoder_layers_per_command_buffer ||
+        dm.kv_encoding != options.kv_cache_encoding ||
+        dm.kv_access != options.kv_cache_access ||
+        dm.decode_mode != options.attention_decode_mode ||
+        dm.diagnostic_capture_layer != expected_dcap ||
+        dm.max_sequences > kMaxAttentionBatchRows ||
+        dm.max_sequences != std::max<std::uint32_t>(1U, shape.max_sequences) ||
+        dm.physical_group_count != expected_pg_count ||
+        dm.max_decode_tokens !=
+            std::max<std::uint32_t>(
+                1U, std::min(dm.max_sequences, expected_max_tokens)) ||
+        dm.max_context_tokens != shape.max_context_tokens ||
+        dm.decode_primary_out_buffer_ids.size() != expected_in_flight ||
+        dm.decode_params_buffer_ids.size() != expected_slots ||
+        dm.decode_token_ids_buffer_ids.size() != expected_slots ||
+        dm.decode_attn_meta_buffer_ids.size() != expected_slots ||
+        persisted.hidden_size != facts->hidden_size ||
+        persisted.vocab_size != facts->vocab_size ||
+        persisted.embed_binding_index != facts->embed_binding_index ||
+        persisted.max_batch_tokens != expected_max_tokens ||
+        persisted.max_in_flight_submissions != expected_in_flight ||
+        persisted.command_slots != expected_slots) {
+      return internal::fail(
+          kStage, ErrorCode::kInconsistent,
+          "persisted Metal decoder dispatch program does not match model, "
+          "shape, residual mode, grouping, cache encoding, or decode mode");
+    }
+    const std::size_t p_cnt = persisted.pipelines.size();
+    if (dm.cow_copy_pipeline_id >= p_cnt) {
+      return internal::fail(
+          kStage, ErrorCode::kInconsistent,
+          "persisted Metal decoder program references invalid CoW pipeline ID");
+    }
+    for (std::size_t i = 0; i < facts->layers.size(); ++i) {
+      const DecoderLayerProgramMeta& lm = dm.layers[i];
+      const DecoderLayerFacts& lf = facts->layers[i];
+      const AttentionLayerFacts& af = lf.attention;
+      if (lm.layer_index != af.layer_index ||
+          lm.num_q_heads != af.num_q_heads ||
+          lm.num_kv_heads != af.num_kv_heads || lm.head_dim != af.head_dim ||
+          lm.rope_dim != af.rope_dim || lm.rope_freq_dim != af.rope_freq_dim ||
+          lm.q_norm_kind != af.q_norm_kind ||
+          lm.k_norm_kind != af.k_norm_kind ||
+          lm.v_norm_kind != af.v_norm_kind ||
+          lm.sliding_window != af.sliding_window ||
+          lm.kv_owner_id != af.kv_owner_id || lm.ffn_dim != lf.ffn_dim ||
+          lm.input_norm_binding_index != lf.input_norm_binding_index ||
+          lm.ffn_norm_binding_index != lf.ffn_norm_binding_index) {
+        return internal::fail(
+            kStage, ErrorCode::kInconsistent,
+            "persisted Metal decoder layer metadata does not match model");
+      }
+      const bool prep_ok =
+          lm.prep_fused_pipeline_id != UINT32_MAX
+              ? (lm.prep_fused_pipeline_id < p_cnt)
+              : (lm.prep_norm_pipeline_id < p_cnt &&
+                 (lm.rope_dim == 0U || lm.prep_rope_pipeline_id < p_cnt) &&
+                 (!lm.is_kv_producer || lm.prep_kv_write_pipeline_id < p_cnt));
+      if (!prep_ok || lm.prefill_pipeline_id >= p_cnt ||
+          lm.decode_single_pipeline_id >= p_cnt ||
+          (lm.decode_split_pipeline_id != UINT32_MAX &&
+           lm.decode_split_pipeline_id >= p_cnt) ||
+          (lm.decode_merge_pipeline_id != UINT32_MAX &&
+           lm.decode_merge_pipeline_id >= p_cnt)) {
+        return internal::fail(
+            kStage, ErrorCode::kInconsistent,
+            "persisted Metal decoder layer references invalid pipeline ID");
+      }
+    }
+  } else if (workload_is_attention(config.workload)) {
     auto facts = validate_attention_layer_model(model, &device, config);
     if (!facts) {
       return std::unexpected(facts.error());
@@ -3884,7 +6325,8 @@ Result<void> validate_persisted_dispatch_program(
       for (std::size_t i = 0; i < d.row_ranges.size(); ++i) {
         const RowRangeVariant& rr = d.row_ranges[i];
         if (rr.pipeline_id >= persisted.pipelines.size() ||
-            rr.min_rows > rr.max_rows ||
+            rr.min_rows > rr.max_rows || rr.tile_m == 0U || rr.tile_n == 0U ||
+            rr.threads_per_group == 0U ||
             (i > 0 && rr.min_rows != d.row_ranges[i - 1].max_rows + 1U)) {
           return internal::fail(kStage, ErrorCode::kInconsistent,
                                 "persisted linear row range invalid");
@@ -3920,6 +6362,85 @@ Result<void> validate_persisted_dispatch_program(
   if (matched != persisted.buffers.size()) {
     return internal::fail(kStage, ErrorCode::kInconsistent,
                           "ScratchLayoutPlan missing persisted Metal buffer");
+  }
+
+  if (persisted.decoder.enabled) {
+    const auto cap_res = compute_program_dispatch_capacities(persisted);
+    if (!cap_res) {
+      return std::unexpected(cap_res.error());
+    }
+    const ProgramDispatchCapacities& cap = *cap_res;
+    const DecoderProgramMeta& dm = persisted.decoder;
+    const auto rm_count = internal::checked_mul(
+        static_cast<std::uint64_t>(dm.max_sequences),
+        static_cast<std::uint64_t>(dm.physical_group_count));
+    const auto rm_raw =
+        rm_count ? internal::checked_mul(*rm_count, sizeof(AttentionRowMeta))
+                 : std::nullopt;
+    const auto rm_al =
+        rm_raw ? internal::align_up(*rm_raw, 256ULL) : std::nullopt;
+    const auto tm_raw = internal::checked_mul(
+        static_cast<std::uint64_t>(persisted.max_batch_tokens),
+        sizeof(AttentionTokenMeta));
+    const auto tm_al =
+        tm_raw ? internal::align_up(*tm_raw, 256ULL) : std::nullopt;
+    const auto dtm_raw =
+        internal::checked_mul(static_cast<std::uint64_t>(dm.max_decode_tokens),
+                              sizeof(AttentionTokenMeta));
+    const auto dtm_al =
+        dtm_raw ? internal::align_up(*dtm_raw, 256ULL) : std::nullopt;
+    const auto pre_meta =
+        (rm_al && tm_al) ? internal::checked_add(*rm_al, *tm_al) : std::nullopt;
+    const auto req_attn_meta =
+        pre_meta ? internal::checked_add(*pre_meta, cap.cow_meta_bytes)
+                 : std::nullopt;
+    const auto dec_pre_meta = (rm_al && dtm_al)
+                                  ? internal::checked_add(*rm_al, *dtm_al)
+                                  : std::nullopt;
+    const auto req_dec_meta =
+        dec_pre_meta ? internal::checked_add(*dec_pre_meta, cap.cow_meta_bytes)
+                     : std::nullopt;
+    if (!req_attn_meta || !req_dec_meta) {
+      return internal::fail(
+          kStage, ErrorCode::kLimitExceeded,
+          "persisted Metal decoder metadata requirement overflow");
+    }
+    auto check_min_bufs = [&](std::span<const std::uint32_t> ids,
+                              std::uint64_t min_bytes,
+                              const char* err_msg) -> Result<void> {
+      for (const std::uint32_t bid : ids) {
+        const auto it = buf_by_id.find(bid);
+        if (it == buf_by_id.end() || it->second->size_bytes < min_bytes) {
+          return internal::fail(kStage, ErrorCode::kInconsistent, err_msg);
+        }
+      }
+      return {};
+    };
+    if (auto ok =
+            check_min_bufs(persisted.params_buffer_ids, cap.params_buffer_bytes,
+                           "persisted decoder params buffer is undersized");
+        !ok) {
+      return ok;
+    }
+    if (auto ok = check_min_bufs(
+            dm.decode_params_buffer_ids, cap.params_buffer_bytes,
+            "persisted decoder decode params buffer is undersized");
+        !ok) {
+      return ok;
+    }
+    if (auto ok = check_min_bufs(
+            dm.attn_meta_buffer_ids, *req_attn_meta,
+            "persisted decoder attention/CoW metadata buffer is undersized");
+        !ok) {
+      return ok;
+    }
+    if (auto ok = check_min_bufs(
+            dm.decode_attn_meta_buffer_ids, *req_dec_meta,
+            "persisted decoder decode attention/CoW metadata buffer is "
+            "undersized");
+        !ok) {
+      return ok;
+    }
   }
 
   for (std::size_t i = 1; i < persisted.dispatches.size(); ++i) {
@@ -4024,22 +6545,19 @@ Result<runtime::ExecutionShapeCosts> compute_shape_costs_from_program(
     const MetalDispatchProgram& program) {
   const std::uint64_t slots = program.command_slots;
   const std::uint64_t pipes = program.pipelines.size();
-  std::size_t worst_dispatches = program.dispatches.size();
-  for (const DispatchStepSpec& d : program.dispatches) {
-    if (d.gather_pipeline_id != UINT32_MAX) {
-      ++worst_dispatches;
-    }
+  const auto cap_res = compute_program_dispatch_capacities(program);
+  if (!cap_res) {
+    return std::unexpected(cap_res.error());
   }
-  if (program.attention.enabled) {
-    worst_dispatches +=
-        4U + std::min<std::uint32_t>(program.attention.max_sequences,
-                                     kMaxCowCopiesPerSubmission);
-  }
+  const ProgramDispatchCapacities& cap = *cap_res;
   const std::uint32_t handoff_copy_rows =
       program.use_handoff_leases ? program.max_batch_tokens : 0U;
-  const std::uint64_t per_slot_metal = planned_command_slot_metal_bytes(
-      CommandSlotBudgetInput{.dispatch_count = worst_dispatches,
-                             .handoff_copy_rows = handoff_copy_rows});
+  const std::uint64_t per_slot_metal =
+      planned_command_slot_metal_bytes(CommandSlotBudgetInput{
+          .dispatch_count = cap.max_encoded_dispatches,
+          .handoff_copy_rows = handoff_copy_rows,
+          .command_buffers_per_slot = cap.command_buffers_per_slot,
+      });
 
   const auto slot_host = internal::checked_mul(slots, kPerCommandSlotHostBytes);
   const auto slot_metal = internal::checked_mul(slots, per_slot_metal);
@@ -4175,6 +6693,7 @@ std::string serialize_dispatch_program(const MetalDispatchProgram& program) {
         {"output_f32", JsonValue::make_bool(p.output_f32)},
         {"round_gate_up_bf16", JsonValue::make_bool(p.round_gate_up_bf16)},
         {"use_row_indices", JsonValue::make_bool(p.use_row_indices)},
+        {"add_residual", JsonValue::make_bool(p.add_residual)},
         {"attn_num_q_heads", JsonValue::make_unsigned(p.attn_num_q_heads)},
         {"attn_num_kv_heads", JsonValue::make_unsigned(p.attn_num_kv_heads)},
         {"attn_head_dim", JsonValue::make_unsigned(p.attn_head_dim)},
@@ -4236,6 +6755,18 @@ std::string serialize_dispatch_program(const MetalDispatchProgram& program) {
          JsonValue::make_unsigned(static_cast<std::uint64_t>(d.output_slot))},
         {"row_ranges", JsonValue::make_array(std::move(rr_json))},
         {"gather_pipeline_id", JsonValue::make_unsigned(d.gather_pipeline_id)},
+        {"layer_index", JsonValue::make_unsigned(d.layer_index)},
+        {"norm_binding_index", JsonValue::make_unsigned(d.norm_binding_index)},
+        {"norm_eps_bits", JsonValue::make_unsigned(
+                              std::bit_cast<std::uint32_t>(d.norm_epsilon))},
+        {"residual_slot",
+         JsonValue::make_unsigned(static_cast<std::uint64_t>(d.residual_slot))},
+        {"secondary_output_slot",
+         JsonValue::make_unsigned(
+             static_cast<std::uint64_t>(d.secondary_output_slot))},
+        {"add_residual", JsonValue::make_bool(d.add_residual)},
+        {"command_buffer_group",
+         JsonValue::make_unsigned(d.command_buffer_group)},
     }));
   }
 
@@ -4342,6 +6873,189 @@ std::string serialize_dispatch_program(const MetalDispatchProgram& program) {
        JsonValue::make_unsigned(am.page_table_buffer_id)},
   });
 
+  const DecoderProgramMeta& dm = program.decoder;
+  std::vector<JsonValue> dec_layers_json;
+  dec_layers_json.reserve(dm.layers.size());
+  for (const DecoderLayerProgramMeta& lm : dm.layers) {
+    dec_layers_json.push_back(JsonValue::make_object({
+        {"layer_index", JsonValue::make_unsigned(lm.layer_index)},
+        {"num_q_heads", JsonValue::make_unsigned(lm.num_q_heads)},
+        {"num_kv_heads", JsonValue::make_unsigned(lm.num_kv_heads)},
+        {"head_dim", JsonValue::make_unsigned(lm.head_dim)},
+        {"rope_dim", JsonValue::make_unsigned(lm.rope_dim)},
+        {"rope_freq_dim", JsonValue::make_unsigned(lm.rope_freq_dim)},
+        {"q_norm_kind", JsonValue::make_unsigned(lm.q_norm_kind)},
+        {"k_norm_kind", JsonValue::make_unsigned(lm.k_norm_kind)},
+        {"v_norm_kind", JsonValue::make_unsigned(lm.v_norm_kind)},
+        {"scale_bits", JsonValue::make_unsigned(
+                           std::bit_cast<std::uint32_t>(lm.attention_scale))},
+        {"q_eps_bits",
+         JsonValue::make_unsigned(std::bit_cast<std::uint32_t>(lm.q_norm_eps))},
+        {"k_eps_bits",
+         JsonValue::make_unsigned(std::bit_cast<std::uint32_t>(lm.k_norm_eps))},
+        {"v_eps_bits",
+         JsonValue::make_unsigned(std::bit_cast<std::uint32_t>(lm.v_norm_eps))},
+        {"rope_theta_bits",
+         JsonValue::make_unsigned(std::bit_cast<std::uint32_t>(lm.rope_theta))},
+        {"sliding_window", JsonValue::make_unsigned(lm.sliding_window)},
+        {"value_reuses_key_projection",
+         JsonValue::make_bool(lm.value_reuses_key_projection)},
+        {"is_kv_producer", JsonValue::make_bool(lm.is_kv_producer)},
+        {"kv_state_id", JsonValue::make_unsigned(lm.kv_state_id)},
+        {"kv_owner_id", JsonValue::make_unsigned(lm.kv_owner_id)},
+        {"q_norm_binding_index",
+         JsonValue::make_unsigned(lm.q_norm_binding_index)},
+        {"k_norm_binding_index",
+         JsonValue::make_unsigned(lm.k_norm_binding_index)},
+        {"input_norm_binding_index",
+         JsonValue::make_unsigned(lm.input_norm_binding_index)},
+        {"input_norm_eps_bits",
+         JsonValue::make_unsigned(
+             std::bit_cast<std::uint32_t>(lm.input_norm_eps))},
+        {"ffn_norm_binding_index",
+         JsonValue::make_unsigned(lm.ffn_norm_binding_index)},
+        {"ffn_norm_eps_bits",
+         JsonValue::make_unsigned(
+             std::bit_cast<std::uint32_t>(lm.ffn_norm_eps))},
+        {"ffn_dim", JsonValue::make_unsigned(lm.ffn_dim)},
+        {"decode_queries_per_simd",
+         JsonValue::make_unsigned(lm.decode_queries_per_simd)},
+        {"max_split_kv_partitions",
+         JsonValue::make_unsigned(lm.max_split_kv_partitions)},
+        {"split_kv_min_context",
+         JsonValue::make_unsigned(lm.split_kv_min_context)},
+        {"split_kv_max_active_rows",
+         JsonValue::make_unsigned(lm.split_kv_max_active_rows)},
+        {"prep_fused_pipeline_id",
+         JsonValue::make_unsigned(lm.prep_fused_pipeline_id)},
+        {"prep_norm_pipeline_id",
+         JsonValue::make_unsigned(lm.prep_norm_pipeline_id)},
+        {"prep_rope_pipeline_id",
+         JsonValue::make_unsigned(lm.prep_rope_pipeline_id)},
+        {"prep_kv_write_pipeline_id",
+         JsonValue::make_unsigned(lm.prep_kv_write_pipeline_id)},
+        {"prefill_pipeline_id",
+         JsonValue::make_unsigned(lm.prefill_pipeline_id)},
+        {"prefill_tile_q", JsonValue::make_unsigned(lm.prefill_tile_q)},
+        {"decode_single_pipeline_id",
+         JsonValue::make_unsigned(lm.decode_single_pipeline_id)},
+        {"decode_split_pipeline_id",
+         JsonValue::make_unsigned(lm.decode_split_pipeline_id)},
+        {"decode_merge_pipeline_id",
+         JsonValue::make_unsigned(lm.decode_merge_pipeline_id)},
+    }));
+  }
+  auto dec_json = JsonValue::make_object({
+      {"enabled", JsonValue::make_bool(dm.enabled)},
+      {"layer_count", JsonValue::make_unsigned(dm.layer_count)},
+      {"requested_residual_mode",
+       JsonValue::make_unsigned(
+           static_cast<std::uint64_t>(dm.requested_residual_mode))},
+      {"resolved_residual_mode",
+       JsonValue::make_unsigned(
+           static_cast<std::uint64_t>(dm.resolved_residual_mode))},
+      {"layers_per_command_buffer",
+       JsonValue::make_unsigned(dm.layers_per_command_buffer)},
+      {"command_buffers_per_slot",
+       JsonValue::make_unsigned(dm.command_buffers_per_slot)},
+      {"page_tokens", JsonValue::make_unsigned(dm.page_tokens)},
+      {"kv_encoding",
+       JsonValue::make_unsigned(static_cast<std::uint64_t>(dm.kv_encoding))},
+      {"kv_access",
+       JsonValue::make_unsigned(static_cast<std::uint64_t>(dm.kv_access))},
+      {"max_sequences", JsonValue::make_unsigned(dm.max_sequences)},
+      {"max_decode_tokens", JsonValue::make_unsigned(dm.max_decode_tokens)},
+      {"max_context_tokens", JsonValue::make_unsigned(dm.max_context_tokens)},
+      {"max_pages_per_seq", JsonValue::make_unsigned(dm.max_pages_per_seq)},
+      {"physical_group_count",
+       JsonValue::make_unsigned(dm.physical_group_count)},
+      {"decode_mode",
+       JsonValue::make_unsigned(static_cast<std::uint64_t>(dm.decode_mode))},
+      {"share_output_buffer", JsonValue::make_bool(dm.share_output_buffer)},
+      {"separate_primary_output_buffer",
+       JsonValue::make_bool(dm.separate_primary_output_buffer)},
+      {"cow_copy_pipeline_id",
+       JsonValue::make_unsigned(dm.cow_copy_pipeline_id)},
+      {"max_qkv_dim", JsonValue::make_unsigned(dm.max_qkv_dim)},
+      {"max_q_dim", JsonValue::make_unsigned(dm.max_q_dim)},
+      {"max_kv_dim", JsonValue::make_unsigned(dm.max_kv_dim)},
+      {"max_ffn_dim", JsonValue::make_unsigned(dm.max_ffn_dim)},
+      {"diagnostic_capture_layer",
+       JsonValue::make_unsigned(dm.diagnostic_capture_layer)},
+      {"layers", JsonValue::make_array(std::move(dec_layers_json))},
+      {"residual_b_buffer_ids", make_u32_array(dm.residual_b_buffer_ids)},
+      {"qkv_scratch_buffer_ids", make_u32_array(dm.qkv_scratch_buffer_ids)},
+      {"q_scratch_buffer_ids", make_u32_array(dm.q_scratch_buffer_ids)},
+      {"k_tmp_buffer_ids", make_u32_array(dm.k_tmp_buffer_ids)},
+      {"v_tmp_buffer_ids", make_u32_array(dm.v_tmp_buffer_ids)},
+      {"attn_out_buffer_ids", make_u32_array(dm.attn_out_buffer_ids)},
+      {"attn_branch_out_buffer_ids",
+       make_u32_array(dm.attn_branch_out_buffer_ids)},
+      {"gate_up_scratch_buffer_ids",
+       make_u32_array(dm.gate_up_scratch_buffer_ids)},
+      {"ffn_act_scratch_buffer_ids",
+       make_u32_array(dm.ffn_act_scratch_buffer_ids)},
+      {"ffn_branch_out_buffer_ids",
+       make_u32_array(dm.ffn_branch_out_buffer_ids)},
+      {"attn_meta_buffer_ids", make_u32_array(dm.attn_meta_buffer_ids)},
+      {"decode_residual_a_buffer_ids",
+       make_u32_array(dm.decode_residual_a_buffer_ids)},
+      {"decode_residual_b_buffer_ids",
+       make_u32_array(dm.decode_residual_b_buffer_ids)},
+      {"decode_norm_out_buffer_ids",
+       make_u32_array(dm.decode_norm_out_buffer_ids)},
+      {"decode_primary_out_buffer_ids",
+       make_u32_array(dm.decode_primary_out_buffer_ids)},
+      {"decode_qkv_scratch_buffer_ids",
+       make_u32_array(dm.decode_qkv_scratch_buffer_ids)},
+      {"decode_q_scratch_buffer_ids",
+       make_u32_array(dm.decode_q_scratch_buffer_ids)},
+      {"decode_k_tmp_buffer_ids", make_u32_array(dm.decode_k_tmp_buffer_ids)},
+      {"decode_v_tmp_buffer_ids", make_u32_array(dm.decode_v_tmp_buffer_ids)},
+      {"decode_attn_out_buffer_ids",
+       make_u32_array(dm.decode_attn_out_buffer_ids)},
+      {"decode_attn_branch_out_buffer_ids",
+       make_u32_array(dm.decode_attn_branch_out_buffer_ids)},
+      {"decode_gate_up_scratch_buffer_ids",
+       make_u32_array(dm.decode_gate_up_scratch_buffer_ids)},
+      {"decode_ffn_act_scratch_buffer_ids",
+       make_u32_array(dm.decode_ffn_act_scratch_buffer_ids)},
+      {"decode_ffn_branch_out_buffer_ids",
+       make_u32_array(dm.decode_ffn_branch_out_buffer_ids)},
+      {"split_ms_buffer_ids", make_u32_array(dm.split_ms_buffer_ids)},
+      {"split_v_buffer_ids", make_u32_array(dm.split_v_buffer_ids)},
+      {"decode_params_buffer_ids", make_u32_array(dm.decode_params_buffer_ids)},
+      {"decode_token_ids_buffer_ids",
+       make_u32_array(dm.decode_token_ids_buffer_ids)},
+      {"decode_attn_meta_buffer_ids",
+       make_u32_array(dm.decode_attn_meta_buffer_ids)},
+      {"diag_layer_in_buffer_ids", make_u32_array(dm.diag_layer_in_buffer_ids)},
+      {"diag_layer_in_norm_buffer_ids",
+       make_u32_array(dm.diag_layer_in_norm_buffer_ids)},
+      {"diag_layer_post_attn_res_buffer_ids",
+       make_u32_array(dm.diag_layer_post_attn_res_buffer_ids)},
+      {"diag_layer_ffn_norm_buffer_ids",
+       make_u32_array(dm.diag_layer_ffn_norm_buffer_ids)},
+      {"diag_layer_out_buffer_ids",
+       make_u32_array(dm.diag_layer_out_buffer_ids)},
+      {"diag_next_in_norm_buffer_ids",
+       make_u32_array(dm.diag_next_in_norm_buffer_ids)},
+      {"decode_diag_layer_in_buffer_ids",
+       make_u32_array(dm.decode_diag_layer_in_buffer_ids)},
+      {"decode_diag_layer_in_norm_buffer_ids",
+       make_u32_array(dm.decode_diag_layer_in_norm_buffer_ids)},
+      {"decode_diag_layer_post_attn_res_buffer_ids",
+       make_u32_array(dm.decode_diag_layer_post_attn_res_buffer_ids)},
+      {"decode_diag_layer_ffn_norm_buffer_ids",
+       make_u32_array(dm.decode_diag_layer_ffn_norm_buffer_ids)},
+      {"decode_diag_layer_out_buffer_ids",
+       make_u32_array(dm.decode_diag_layer_out_buffer_ids)},
+      {"decode_diag_next_in_norm_buffer_ids",
+       make_u32_array(dm.decode_diag_next_in_norm_buffer_ids)},
+      {"page_table_buffer_id",
+       JsonValue::make_unsigned(dm.page_table_buffer_id)},
+  });
+
   const std::uint32_t eps_bits = std::bit_cast<std::uint32_t>(program.epsilon);
   return internal::write_json(JsonValue::make_object({
       {"format_version", JsonValue::make_unsigned(program.format_version)},
@@ -4407,6 +7121,7 @@ std::string serialize_dispatch_program(const MetalDispatchProgram& program) {
       {"pipelines", JsonValue::make_array(std::move(pipelines_json))},
       {"dispatches", JsonValue::make_array(std::move(dispatches_json))},
       {"attention", std::move(attn_json)},
+      {"decoder", std::move(dec_json)},
   }));
 }
 
@@ -4614,6 +7329,7 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
     auto pf32 = req_bool(item, "output_f32", file);
     auto prgu = req_bool(item, "round_gate_up_bf16", file);
     auto pridx = req_bool(item, "use_row_indices", file);
+    auto pares = req_bool(item, "add_residual", file);
     auto pahq = req_u64(item, "attn_num_q_heads", file);
     auto pahkv = req_u64(item, "attn_num_kv_heads", file);
     auto pahd = req_u64(item, "attn_head_dim", file);
@@ -4628,9 +7344,9 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
     auto ptgm = req_u64(item, "required_threadgroup_memory_bytes", file);
     auto pmow = req_bool(item, "multiple_of_execution_width", file);
     if (!pid || !pkey || !pep || !pin || !pout || !ptg || !plin || !pattn ||
-        !pnoc || !pf32 || !prgu || !pridx || !pahq || !pahkv || !pahd ||
-        !pard || !parfd || !paqn || !pakn || !pavn || !pakvc || !papg ||
-        !paqps || !ptgm || !pmow) {
+        !pnoc || !pf32 || !prgu || !pridx || !pares || !pahq || !pahkv ||
+        !pahd || !pard || !parfd || !paqn || !pakn || !pavn || !pakvc ||
+        !papg || !paqps || !ptgm || !pmow) {
       return internal::fail(kStage, ErrorCode::kMalformed,
                             "malformed pipeline entry in dispatch program",
                             std::string(file));
@@ -4648,6 +7364,7 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
         .output_f32 = *pf32,
         .round_gate_up_bf16 = *prgu,
         .use_row_indices = *pridx,
+        .add_residual = *pares,
         .attn_num_q_heads = static_cast<std::uint32_t>(*pahq),
         .attn_num_kv_heads = static_cast<std::uint32_t>(*pahkv),
         .attn_head_dim = static_cast<std::uint32_t>(*pahd),
@@ -4689,11 +7406,18 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
     auto dislot = req_u64(item, "input_slot", file);
     auto doslot = req_u64(item, "output_slot", file);
     auto dgpid = req_u64(item, "gather_pipeline_id", file);
+    auto dli = req_u64(item, "layer_index", file);
+    auto dnb = req_u64(item, "norm_binding_index", file);
+    auto dne = req_u64(item, "norm_eps_bits", file);
+    auto drs = req_u64(item, "residual_slot", file);
+    auto dso = req_u64(item, "secondary_output_slot", file);
+    auto dar = req_bool(item, "add_residual", file);
+    auto dcbg = req_u64(item, "command_buffer_group", file);
     const JsonValue* rr_arr = item.find("row_ranges");
     if (!didx || !dkind || !dpid || !dops || !dr || !dw || !dtg || !dbar ||
         !drole || !din || !dout || !denc || !dfused || !drgu || !dridx ||
-        !dwb || !dislot || !doslot || !dgpid || rr_arr == nullptr ||
-        !rr_arr->is_array()) {
+        !dwb || !dislot || !doslot || !dgpid || !dli || !dnb || !dne || !drs ||
+        !dso || !dar || !dcbg || rr_arr == nullptr || !rr_arr->is_array()) {
       return internal::fail(kStage, ErrorCode::kMalformed,
                             "malformed dispatch entry in dispatch program",
                             std::string(file));
@@ -4751,6 +7475,13 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
         .output_slot = static_cast<StepBufferSlot>(*doslot),
         .row_ranges = std::move(rrs),
         .gather_pipeline_id = static_cast<std::uint32_t>(*dgpid),
+        .layer_index = static_cast<std::uint32_t>(*dli),
+        .norm_binding_index = static_cast<std::uint32_t>(*dnb),
+        .norm_epsilon = std::bit_cast<float>(static_cast<std::uint32_t>(*dne)),
+        .residual_slot = static_cast<StepBufferSlot>(*drs),
+        .secondary_output_slot = static_cast<StepBufferSlot>(*dso),
+        .add_residual = *dar,
+        .command_buffer_group = static_cast<std::uint32_t>(*dcbg),
     });
   }
 
@@ -4906,6 +7637,266 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
     am.decode_gathered_input_buffer_ids = std::move(*dgath_b);
     am.decode_attn_meta_buffer_ids = std::move(*dam_b);
     am.page_table_buffer_id = static_cast<std::uint32_t>(*pt_b);
+  }
+
+  const JsonValue* dec_obj = parsed->find("decoder");
+  if (dec_obj == nullptr || !dec_obj->is_object()) {
+    return internal::fail(kStage, ErrorCode::kMalformed,
+                          "dispatch program missing decoder object",
+                          std::string(file));
+  }
+  {
+    auto en = req_bool(*dec_obj, "enabled", file);
+    auto lc = req_u64(*dec_obj, "layer_count", file);
+    auto rqrm = req_u64(*dec_obj, "requested_residual_mode", file);
+    auto rsrm = req_u64(*dec_obj, "resolved_residual_mode", file);
+    auto lpcb = req_u64(*dec_obj, "layers_per_command_buffer", file);
+    auto cbs = req_u64(*dec_obj, "command_buffers_per_slot", file);
+    auto pg = req_u64(*dec_obj, "page_tokens", file);
+    auto kvc = req_u64(*dec_obj, "kv_encoding", file);
+    auto kva = req_u64(*dec_obj, "kv_access", file);
+    auto ms = req_u64(*dec_obj, "max_sequences", file);
+    auto mdt = req_u64(*dec_obj, "max_decode_tokens", file);
+    auto mc = req_u64(*dec_obj, "max_context_tokens", file);
+    auto mp = req_u64(*dec_obj, "max_pages_per_seq", file);
+    auto pgc = req_u64(*dec_obj, "physical_group_count", file);
+    auto dmode = req_u64(*dec_obj, "decode_mode", file);
+    auto sh = req_bool(*dec_obj, "share_output_buffer", file);
+    auto sep = req_bool(*dec_obj, "separate_primary_output_buffer", file);
+    auto p_cow = req_u64(*dec_obj, "cow_copy_pipeline_id", file);
+    auto mqkv = req_u64(*dec_obj, "max_qkv_dim", file);
+    auto mq = req_u64(*dec_obj, "max_q_dim", file);
+    auto mkv = req_u64(*dec_obj, "max_kv_dim", file);
+    auto mffn = req_u64(*dec_obj, "max_ffn_dim", file);
+    auto dcap = req_u64(*dec_obj, "diagnostic_capture_layer", file);
+    const JsonValue* layers_arr = dec_obj->find("layers");
+    auto rb_b = parse_u32_vec(*dec_obj, "residual_b_buffer_ids");
+    auto qkv_b = parse_u32_vec(*dec_obj, "qkv_scratch_buffer_ids");
+    auto q_b = parse_u32_vec(*dec_obj, "q_scratch_buffer_ids");
+    auto kt_b = parse_u32_vec(*dec_obj, "k_tmp_buffer_ids");
+    auto vt_b = parse_u32_vec(*dec_obj, "v_tmp_buffer_ids");
+    auto ao_b = parse_u32_vec(*dec_obj, "attn_out_buffer_ids");
+    auto ab_b = parse_u32_vec(*dec_obj, "attn_branch_out_buffer_ids");
+    auto gu_b = parse_u32_vec(*dec_obj, "gate_up_scratch_buffer_ids");
+    auto fa_b = parse_u32_vec(*dec_obj, "ffn_act_scratch_buffer_ids");
+    auto fb_b = parse_u32_vec(*dec_obj, "ffn_branch_out_buffer_ids");
+    auto am_b = parse_u32_vec(*dec_obj, "attn_meta_buffer_ids");
+    auto dra_b = parse_u32_vec(*dec_obj, "decode_residual_a_buffer_ids");
+    auto drb_b = parse_u32_vec(*dec_obj, "decode_residual_b_buffer_ids");
+    auto dn_b = parse_u32_vec(*dec_obj, "decode_norm_out_buffer_ids");
+    auto dp_b = parse_u32_vec(*dec_obj, "decode_primary_out_buffer_ids");
+    auto dqkv_b = parse_u32_vec(*dec_obj, "decode_qkv_scratch_buffer_ids");
+    auto dq_b = parse_u32_vec(*dec_obj, "decode_q_scratch_buffer_ids");
+    auto dkt_b = parse_u32_vec(*dec_obj, "decode_k_tmp_buffer_ids");
+    auto dvt_b = parse_u32_vec(*dec_obj, "decode_v_tmp_buffer_ids");
+    auto dao_b = parse_u32_vec(*dec_obj, "decode_attn_out_buffer_ids");
+    auto dab_b = parse_u32_vec(*dec_obj, "decode_attn_branch_out_buffer_ids");
+    auto dgu_b = parse_u32_vec(*dec_obj, "decode_gate_up_scratch_buffer_ids");
+    auto dfa_b = parse_u32_vec(*dec_obj, "decode_ffn_act_scratch_buffer_ids");
+    auto dfb_b = parse_u32_vec(*dec_obj, "decode_ffn_branch_out_buffer_ids");
+    auto sms_b = parse_u32_vec(*dec_obj, "split_ms_buffer_ids");
+    auto sv_b = parse_u32_vec(*dec_obj, "split_v_buffer_ids");
+    auto dpar_b = parse_u32_vec(*dec_obj, "decode_params_buffer_ids");
+    auto dtok_b = parse_u32_vec(*dec_obj, "decode_token_ids_buffer_ids");
+    auto dam_b = parse_u32_vec(*dec_obj, "decode_attn_meta_buffer_ids");
+    auto di_b = parse_u32_vec(*dec_obj, "diag_layer_in_buffer_ids");
+    auto din_b = parse_u32_vec(*dec_obj, "diag_layer_in_norm_buffer_ids");
+    auto dpa_b = parse_u32_vec(*dec_obj, "diag_layer_post_attn_res_buffer_ids");
+    auto dfn_b = parse_u32_vec(*dec_obj, "diag_layer_ffn_norm_buffer_ids");
+    auto dout_b = parse_u32_vec(*dec_obj, "diag_layer_out_buffer_ids");
+    auto dnn_b = parse_u32_vec(*dec_obj, "diag_next_in_norm_buffer_ids");
+    auto ddi_b = parse_u32_vec(*dec_obj, "decode_diag_layer_in_buffer_ids");
+    auto ddin_b =
+        parse_u32_vec(*dec_obj, "decode_diag_layer_in_norm_buffer_ids");
+    auto ddpa_b =
+        parse_u32_vec(*dec_obj, "decode_diag_layer_post_attn_res_buffer_ids");
+    auto ddfn_b =
+        parse_u32_vec(*dec_obj, "decode_diag_layer_ffn_norm_buffer_ids");
+    auto ddout_b = parse_u32_vec(*dec_obj, "decode_diag_layer_out_buffer_ids");
+    auto ddnn_b =
+        parse_u32_vec(*dec_obj, "decode_diag_next_in_norm_buffer_ids");
+    auto pt_b = req_u64(*dec_obj, "page_table_buffer_id", file);
+    if (!en || !lc || !rqrm || !rsrm || !lpcb || !cbs || !pg || !kvc || !kva ||
+        !ms || !mdt || !mc || !mp || !pgc || !dmode || !sh || !sep || !p_cow ||
+        !mqkv || !mq || !mkv || !mffn || !dcap || layers_arr == nullptr ||
+        !layers_arr->is_array() || !rb_b || !qkv_b || !q_b || !kt_b || !vt_b ||
+        !ao_b || !ab_b || !gu_b || !fa_b || !fb_b || !am_b || !dra_b ||
+        !drb_b || !dn_b || !dp_b || !dqkv_b || !dq_b || !dkt_b || !dvt_b ||
+        !dao_b || !dab_b || !dgu_b || !dfa_b || !dfb_b || !sms_b || !sv_b ||
+        !dpar_b || !dtok_b || !dam_b || !di_b || !din_b || !dpa_b || !dfn_b ||
+        !dout_b || !dnn_b || !ddi_b || !ddin_b || !ddpa_b || !ddfn_b ||
+        !ddout_b || !ddnn_b || !pt_b) {
+      return internal::fail(kStage, ErrorCode::kMalformed,
+                            "malformed decoder object in dispatch program",
+                            std::string(file));
+    }
+    DecoderProgramMeta& dm = prog.decoder;
+    dm.enabled = *en;
+    dm.layer_count = static_cast<std::uint32_t>(*lc);
+    dm.requested_residual_mode = static_cast<DecoderResidualMode>(*rqrm);
+    dm.resolved_residual_mode = static_cast<DecoderResidualMode>(*rsrm);
+    dm.layers_per_command_buffer = static_cast<std::uint32_t>(*lpcb);
+    dm.command_buffers_per_slot = static_cast<std::uint32_t>(*cbs);
+    dm.page_tokens = static_cast<std::uint32_t>(*pg);
+    dm.kv_encoding = static_cast<Encoding>(*kvc);
+    dm.kv_access = static_cast<runtime::CacheStorageAccess>(*kva);
+    dm.max_sequences = static_cast<std::uint32_t>(*ms);
+    dm.max_decode_tokens = static_cast<std::uint32_t>(*mdt);
+    dm.max_context_tokens = static_cast<std::uint32_t>(*mc);
+    dm.max_pages_per_seq = static_cast<std::uint32_t>(*mp);
+    dm.physical_group_count = static_cast<std::uint32_t>(*pgc);
+    dm.decode_mode = static_cast<AttentionDecodeMode>(*dmode);
+    dm.share_output_buffer = *sh;
+    dm.separate_primary_output_buffer = *sep;
+    dm.cow_copy_pipeline_id = static_cast<std::uint32_t>(*p_cow);
+    dm.max_qkv_dim = static_cast<std::uint32_t>(*mqkv);
+    dm.max_q_dim = static_cast<std::uint32_t>(*mq);
+    dm.max_kv_dim = static_cast<std::uint32_t>(*mkv);
+    dm.max_ffn_dim = static_cast<std::uint32_t>(*mffn);
+    dm.diagnostic_capture_layer = static_cast<std::uint32_t>(*dcap);
+    dm.residual_b_buffer_ids = std::move(*rb_b);
+    dm.qkv_scratch_buffer_ids = std::move(*qkv_b);
+    dm.q_scratch_buffer_ids = std::move(*q_b);
+    dm.k_tmp_buffer_ids = std::move(*kt_b);
+    dm.v_tmp_buffer_ids = std::move(*vt_b);
+    dm.attn_out_buffer_ids = std::move(*ao_b);
+    dm.attn_branch_out_buffer_ids = std::move(*ab_b);
+    dm.gate_up_scratch_buffer_ids = std::move(*gu_b);
+    dm.ffn_act_scratch_buffer_ids = std::move(*fa_b);
+    dm.ffn_branch_out_buffer_ids = std::move(*fb_b);
+    dm.attn_meta_buffer_ids = std::move(*am_b);
+    dm.decode_residual_a_buffer_ids = std::move(*dra_b);
+    dm.decode_residual_b_buffer_ids = std::move(*drb_b);
+    dm.decode_norm_out_buffer_ids = std::move(*dn_b);
+    dm.decode_primary_out_buffer_ids = std::move(*dp_b);
+    dm.decode_qkv_scratch_buffer_ids = std::move(*dqkv_b);
+    dm.decode_q_scratch_buffer_ids = std::move(*dq_b);
+    dm.decode_k_tmp_buffer_ids = std::move(*dkt_b);
+    dm.decode_v_tmp_buffer_ids = std::move(*dvt_b);
+    dm.decode_attn_out_buffer_ids = std::move(*dao_b);
+    dm.decode_attn_branch_out_buffer_ids = std::move(*dab_b);
+    dm.decode_gate_up_scratch_buffer_ids = std::move(*dgu_b);
+    dm.decode_ffn_act_scratch_buffer_ids = std::move(*dfa_b);
+    dm.decode_ffn_branch_out_buffer_ids = std::move(*dfb_b);
+    dm.split_ms_buffer_ids = std::move(*sms_b);
+    dm.split_v_buffer_ids = std::move(*sv_b);
+    dm.decode_params_buffer_ids = std::move(*dpar_b);
+    dm.decode_token_ids_buffer_ids = std::move(*dtok_b);
+    dm.decode_attn_meta_buffer_ids = std::move(*dam_b);
+    dm.diag_layer_in_buffer_ids = std::move(*di_b);
+    dm.diag_layer_in_norm_buffer_ids = std::move(*din_b);
+    dm.diag_layer_post_attn_res_buffer_ids = std::move(*dpa_b);
+    dm.diag_layer_ffn_norm_buffer_ids = std::move(*dfn_b);
+    dm.diag_layer_out_buffer_ids = std::move(*dout_b);
+    dm.diag_next_in_norm_buffer_ids = std::move(*dnn_b);
+    dm.decode_diag_layer_in_buffer_ids = std::move(*ddi_b);
+    dm.decode_diag_layer_in_norm_buffer_ids = std::move(*ddin_b);
+    dm.decode_diag_layer_post_attn_res_buffer_ids = std::move(*ddpa_b);
+    dm.decode_diag_layer_ffn_norm_buffer_ids = std::move(*ddfn_b);
+    dm.decode_diag_layer_out_buffer_ids = std::move(*ddout_b);
+    dm.decode_diag_next_in_norm_buffer_ids = std::move(*ddnn_b);
+    dm.page_table_buffer_id = static_cast<std::uint32_t>(*pt_b);
+
+    dm.layers.reserve(layers_arr->items.size());
+    for (const JsonValue& li_obj : layers_arr->items) {
+      if (!li_obj.is_object()) {
+        return internal::fail(kStage, ErrorCode::kMalformed,
+                              "decoder layer entry is not an object",
+                              std::string(file));
+      }
+      auto li = req_u64(li_obj, "layer_index", file);
+      auto hq = req_u64(li_obj, "num_q_heads", file);
+      auto hkv = req_u64(li_obj, "num_kv_heads", file);
+      auto hd = req_u64(li_obj, "head_dim", file);
+      auto rd = req_u64(li_obj, "rope_dim", file);
+      auto rfd = req_u64(li_obj, "rope_freq_dim", file);
+      auto qn = req_u64(li_obj, "q_norm_kind", file);
+      auto kn = req_u64(li_obj, "k_norm_kind", file);
+      auto vn = req_u64(li_obj, "v_norm_kind", file);
+      auto sc = req_u64(li_obj, "scale_bits", file);
+      auto qeps = req_u64(li_obj, "q_eps_bits", file);
+      auto keps = req_u64(li_obj, "k_eps_bits", file);
+      auto veps = req_u64(li_obj, "v_eps_bits", file);
+      auto th = req_u64(li_obj, "rope_theta_bits", file);
+      auto win = req_u64(li_obj, "sliding_window", file);
+      auto keqv = req_bool(li_obj, "value_reuses_key_projection", file);
+      auto prod = req_bool(li_obj, "is_kv_producer", file);
+      auto ksid = req_u64(li_obj, "kv_state_id", file);
+      auto koid = req_u64(li_obj, "kv_owner_id", file);
+      auto qnb = req_u64(li_obj, "q_norm_binding_index", file);
+      auto knb = req_u64(li_obj, "k_norm_binding_index", file);
+      auto inb = req_u64(li_obj, "input_norm_binding_index", file);
+      auto ine = req_u64(li_obj, "input_norm_eps_bits", file);
+      auto fnb = req_u64(li_obj, "ffn_norm_binding_index", file);
+      auto fne = req_u64(li_obj, "ffn_norm_eps_bits", file);
+      auto fd = req_u64(li_obj, "ffn_dim", file);
+      auto qps = req_u64(li_obj, "decode_queries_per_simd", file);
+      auto msp = req_u64(li_obj, "max_split_kv_partitions", file);
+      auto smc = req_u64(li_obj, "split_kv_min_context", file);
+      auto smr = req_u64(li_obj, "split_kv_max_active_rows", file);
+      auto p_pf = req_u64(li_obj, "prep_fused_pipeline_id", file);
+      auto p_pn = req_u64(li_obj, "prep_norm_pipeline_id", file);
+      auto p_pr = req_u64(li_obj, "prep_rope_pipeline_id", file);
+      auto p_pk = req_u64(li_obj, "prep_kv_write_pipeline_id", file);
+      auto p_pre = req_u64(li_obj, "prefill_pipeline_id", file);
+      auto ptq = req_u64(li_obj, "prefill_tile_q", file);
+      auto p_ds = req_u64(li_obj, "decode_single_pipeline_id", file);
+      auto p_dk = req_u64(li_obj, "decode_split_pipeline_id", file);
+      auto p_dm = req_u64(li_obj, "decode_merge_pipeline_id", file);
+      if (!li || !hq || !hkv || !hd || !rd || !rfd || !qn || !kn || !vn ||
+          !sc || !qeps || !keps || !veps || !th || !win || !keqv || !prod ||
+          !ksid || !koid || !qnb || !knb || !inb || !ine || !fnb || !fne ||
+          !fd || !qps || !msp || !smc || !smr || !p_pf || !p_pn || !p_pr ||
+          !p_pk || !p_pre || !ptq || !p_ds || !p_dk || !p_dm) {
+        return internal::fail(kStage, ErrorCode::kMalformed,
+                              "malformed decoder layer entry",
+                              std::string(file));
+      }
+      dm.layers.push_back(DecoderLayerProgramMeta{
+          .layer_index = static_cast<std::uint32_t>(*li),
+          .num_q_heads = static_cast<std::uint32_t>(*hq),
+          .num_kv_heads = static_cast<std::uint32_t>(*hkv),
+          .head_dim = static_cast<std::uint32_t>(*hd),
+          .rope_dim = static_cast<std::uint32_t>(*rd),
+          .rope_freq_dim = static_cast<std::uint32_t>(*rfd),
+          .q_norm_kind = static_cast<std::uint32_t>(*qn),
+          .k_norm_kind = static_cast<std::uint32_t>(*kn),
+          .v_norm_kind = static_cast<std::uint32_t>(*vn),
+          .attention_scale =
+              std::bit_cast<float>(static_cast<std::uint32_t>(*sc)),
+          .q_norm_eps = std::bit_cast<float>(static_cast<std::uint32_t>(*qeps)),
+          .k_norm_eps = std::bit_cast<float>(static_cast<std::uint32_t>(*keps)),
+          .v_norm_eps = std::bit_cast<float>(static_cast<std::uint32_t>(*veps)),
+          .rope_theta = std::bit_cast<float>(static_cast<std::uint32_t>(*th)),
+          .sliding_window = static_cast<std::uint32_t>(*win),
+          .value_reuses_key_projection = *keqv,
+          .is_kv_producer = *prod,
+          .kv_state_id = static_cast<std::uint32_t>(*ksid),
+          .kv_owner_id = static_cast<std::uint32_t>(*koid),
+          .q_norm_binding_index = static_cast<std::uint32_t>(*qnb),
+          .k_norm_binding_index = static_cast<std::uint32_t>(*knb),
+          .input_norm_binding_index = static_cast<std::uint32_t>(*inb),
+          .input_norm_eps =
+              std::bit_cast<float>(static_cast<std::uint32_t>(*ine)),
+          .ffn_norm_binding_index = static_cast<std::uint32_t>(*fnb),
+          .ffn_norm_eps =
+              std::bit_cast<float>(static_cast<std::uint32_t>(*fne)),
+          .ffn_dim = static_cast<std::uint32_t>(*fd),
+          .decode_queries_per_simd = static_cast<std::uint32_t>(*qps),
+          .max_split_kv_partitions = static_cast<std::uint32_t>(*msp),
+          .split_kv_min_context = static_cast<std::uint32_t>(*smc),
+          .split_kv_max_active_rows = static_cast<std::uint32_t>(*smr),
+          .prep_fused_pipeline_id = static_cast<std::uint32_t>(*p_pf),
+          .prep_norm_pipeline_id = static_cast<std::uint32_t>(*p_pn),
+          .prep_rope_pipeline_id = static_cast<std::uint32_t>(*p_pr),
+          .prep_kv_write_pipeline_id = static_cast<std::uint32_t>(*p_pk),
+          .prefill_pipeline_id = static_cast<std::uint32_t>(*p_pre),
+          .prefill_tile_q = static_cast<std::uint32_t>(*ptq),
+          .decode_single_pipeline_id = static_cast<std::uint32_t>(*p_ds),
+          .decode_split_pipeline_id = static_cast<std::uint32_t>(*p_dk),
+          .decode_merge_pipeline_id = static_cast<std::uint32_t>(*p_dm),
+      });
+    }
   }
 
   return prog;

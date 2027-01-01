@@ -13,6 +13,7 @@ constant uint kThreadsPerGroup [[function_constant(2)]];
 constant bool kOutputF32 [[function_constant(3)]];
 constant bool kRoundGateUpBf16 [[function_constant(4)]];
 constant bool kUseRowIndices [[function_constant(5)]];
+constant bool kAddResidual [[function_constant(6)]];
 
 // Exact mirror of `metallm::metal::detail::LinearDispatchParams`.
 struct LinearDispatchParams {
@@ -30,9 +31,15 @@ inline float silu_mul(float gate, float up) {
   return (gate / (1.0f + exp(-gate))) * up;
 }
 
-inline void store_output_elem(device uchar* y_raw, ulong idx, float val) {
+inline void store_output_elem(device uchar* y_raw,
+                              device const bfloat* residual_in, ulong idx,
+                              float val) {
   if (kOutputF32) {
     reinterpret_cast<device float*>(y_raw)[idx] = val;
+  } else if (kAddResidual) {
+    const float proj_rounded = float(bfloat(val));
+    const float skip = float(residual_in[idx]);
+    reinterpret_cast<device bfloat*>(y_raw)[idx] = bfloat(skip + proj_rounded);
   } else {
     reinterpret_cast<device bfloat*>(y_raw)[idx] = bfloat(val);
   }
@@ -46,7 +53,8 @@ template <int R, bool FusedSwiGlu>
 inline void linear_vec_impl(device const bfloat* x, device const bfloat* w,
                             device uchar* y_raw,
                             constant LinearDispatchParams& p,
-                            device const uint* row_indices, uint2 g, uint s,
+                            device const uint* row_indices,
+                            device const bfloat* residual_in, uint2 g, uint s,
                             uint l) {
   const uint n = g.x * 4u + s;
   const uint m = g.y * uint(R);
@@ -96,8 +104,8 @@ inline void linear_vec_impl(device const bfloat* x, device const bfloat* w,
       }
       if (l == 0u) {
         store_output_elem(
-            y_raw, ulong(m + uint(i)) * ulong(p.output_stride) + ulong(n),
-            out_v);
+            y_raw, residual_in,
+            ulong(m + uint(i)) * ulong(p.output_stride) + ulong(n), out_v);
       }
     }
     return;
@@ -137,7 +145,8 @@ inline void linear_vec_impl(device const bfloat* x, device const bfloat* w,
       out_v = silu_mul(out_v, simd_sum(up[i]));
     }
     if (l == 0u) {
-      store_output_elem(y_raw, ulong(m + i) * ulong(p.output_stride) + ulong(n),
+      store_output_elem(y_raw, residual_in,
+                        ulong(m + i) * ulong(p.output_stride) + ulong(n),
                         out_v);
     }
   }
@@ -149,7 +158,8 @@ template <int R>
 inline void linear_splitk_vec_impl(device const bfloat* x,
                                    device const bfloat* w, device uchar* y_raw,
                                    constant LinearDispatchParams& p,
-                                   device const uint* row_indices, uint2 g,
+                                   device const uint* row_indices,
+                                   device const bfloat* residual_in, uint2 g,
                                    uint s, uint l, threadgroup float* sums) {
   const uint n = g.x;
   const uint m = g.y * uint(R);
@@ -190,7 +200,8 @@ inline void linear_splitk_vec_impl(device const bfloat* x,
     if (s == 0u && l < uint(R)) {
       const float total = sums[l * 4u] + sums[l * 4u + 1u] + sums[l * 4u + 2u] +
                           sums[l * 4u + 3u];
-      store_output_elem(y_raw, ulong(m + l) * ulong(p.output_stride) + ulong(n),
+      store_output_elem(y_raw, residual_in,
+                        ulong(m + l) * ulong(p.output_stride) + ulong(n),
                         total);
     }
     return;
@@ -221,8 +232,8 @@ inline void linear_splitk_vec_impl(device const bfloat* x,
   if (s == 0u && l < active) {
     const float total = sums[l * 4u] + sums[l * 4u + 1u] + sums[l * 4u + 2u] +
                         sums[l * 4u + 3u];
-    store_output_elem(y_raw, ulong(m + l) * ulong(p.output_stride) + ulong(n),
-                      total);
+    store_output_elem(y_raw, residual_in,
+                      ulong(m + l) * ulong(p.output_stride) + ulong(n), total);
   }
 }
 
@@ -232,7 +243,8 @@ inline void linear_splitk_vec_impl(device const bfloat* x,
 template <int R, int C, bool FusedSwiGlu>
 inline void linear_tensorops_impl(device const bfloat* x,
                                   device const bfloat* w, device uchar* y_raw,
-                                  constant LinearDispatchParams& p, uint2 g) {
+                                  constant LinearDispatchParams& p,
+                                  device const bfloat* residual_in, uint2 g) {
   if (g.y * uint(R) >= p.rows || g.x * uint(C) >= kOutputDim) {
     return;
   }
@@ -290,7 +302,15 @@ inline void linear_tensorops_impl(device const bfloat* x,
         const uint row = g.y * uint(R) + uint(ij[1]);
         const uint col = g.x * uint(C) + uint(ij[0]);
         if (row < p.rows && col < kOutputDim) {
-          y_bf[ulong(row) * ulong(p.output_stride) + ulong(col)] = bfloat(z[i]);
+          const ulong out_idx =
+              ulong(row) * ulong(p.output_stride) + ulong(col);
+          if (kAddResidual) {
+            const float proj_rounded = float(bfloat(z[i]));
+            const float skip = float(residual_in[out_idx]);
+            y_bf[out_idx] = bfloat(skip + proj_rounded);
+          } else {
+            y_bf[out_idx] = bfloat(z[i]);
+          }
         }
       }
     }
@@ -306,6 +326,7 @@ kernel void linear_bf16_general(device const bfloat* x [[buffer(0)]],
                                 device uchar* y_raw [[buffer(2)]],
                                 constant LinearDispatchParams& p [[buffer(3)]],
                                 device const uint* row_indices [[buffer(4)]],
+                                device const bfloat* residual_in [[buffer(5)]],
                                 uint2 g [[threadgroup_position_in_grid]],
                                 uint s [[simdgroup_index_in_threadgroup]],
                                 uint l [[thread_index_in_simdgroup]]) {
@@ -323,21 +344,23 @@ kernel void linear_bf16_general(device const bfloat* x [[buffer(0)]],
   }
   const float out_v = simd_sum(sum);
   if (l == 0u) {
-    store_output_elem(y_raw, ulong(m) * ulong(p.output_stride) + ulong(n),
-                      out_v);
+    store_output_elem(y_raw, residual_in,
+                      ulong(m) * ulong(p.output_stride) + ulong(n), out_v);
   }
 }
 
-#define LINEAR_VEC_KERNEL(NAME, R, FUSED)                            \
-  kernel void NAME(device const bfloat* x [[buffer(0)]],             \
-                   device const bfloat* w [[buffer(1)]],             \
-                   device uchar* y_raw [[buffer(2)]],                \
-                   constant LinearDispatchParams& p [[buffer(3)]],   \
-                   device const uint* row_indices [[buffer(4)]],     \
-                   uint2 g [[threadgroup_position_in_grid]],         \
-                   uint s [[simdgroup_index_in_threadgroup]],        \
-                   uint l [[thread_index_in_simdgroup]]) {           \
-    linear_vec_impl<R, FUSED>(x, w, y_raw, p, row_indices, g, s, l); \
+#define LINEAR_VEC_KERNEL(NAME, R, FUSED)                                     \
+  kernel void NAME(device const bfloat* x [[buffer(0)]],                      \
+                   device const bfloat* w [[buffer(1)]],                      \
+                   device uchar* y_raw [[buffer(2)]],                         \
+                   constant LinearDispatchParams& p [[buffer(3)]],            \
+                   device const uint* row_indices [[buffer(4)]],              \
+                   device const bfloat* residual_in [[buffer(5)]],            \
+                   uint2 g [[threadgroup_position_in_grid]],                  \
+                   uint s [[simdgroup_index_in_threadgroup]],                 \
+                   uint l [[thread_index_in_simdgroup]]) {                    \
+    linear_vec_impl<R, FUSED>(x, w, y_raw, p, row_indices, residual_in, g, s, \
+                              l);                                             \
   }
 
 LINEAR_VEC_KERNEL(linear_bf16_vec1, 1, false)
@@ -347,30 +370,33 @@ LINEAR_VEC_KERNEL(linear_bf16_fused_swiglu_vec1, 1, true)
 LINEAR_VEC_KERNEL(linear_bf16_fused_swiglu_vec4, 4, true)
 LINEAR_VEC_KERNEL(linear_bf16_fused_swiglu_vec8, 8, true)
 
-#define LINEAR_SPLITK_KERNEL(NAME, R)                                      \
-  kernel void NAME(device const bfloat* x [[buffer(0)]],                   \
-                   device const bfloat* w [[buffer(1)]],                   \
-                   device uchar* y_raw [[buffer(2)]],                      \
-                   constant LinearDispatchParams& p [[buffer(3)]],         \
-                   device const uint* row_indices [[buffer(4)]],           \
-                   uint2 g [[threadgroup_position_in_grid]],               \
-                   uint s [[simdgroup_index_in_threadgroup]],              \
-                   uint l [[thread_index_in_simdgroup]]) {                 \
-    threadgroup float sums[R * 4];                                         \
-    linear_splitk_vec_impl<R>(x, w, y_raw, p, row_indices, g, s, l, sums); \
+#define LINEAR_SPLITK_KERNEL(NAME, R)                                         \
+  kernel void NAME(device const bfloat* x [[buffer(0)]],                      \
+                   device const bfloat* w [[buffer(1)]],                      \
+                   device uchar* y_raw [[buffer(2)]],                         \
+                   constant LinearDispatchParams& p [[buffer(3)]],            \
+                   device const uint* row_indices [[buffer(4)]],              \
+                   device const bfloat* residual_in [[buffer(5)]],            \
+                   uint2 g [[threadgroup_position_in_grid]],                  \
+                   uint s [[simdgroup_index_in_threadgroup]],                 \
+                   uint l [[thread_index_in_simdgroup]]) {                    \
+    threadgroup float sums[R * 4];                                            \
+    linear_splitk_vec_impl<R>(x, w, y_raw, p, row_indices, residual_in, g, s, \
+                              l, sums);                                       \
   }
 
 LINEAR_SPLITK_KERNEL(linear_bf16_splitk_vec1, 1)
 LINEAR_SPLITK_KERNEL(linear_bf16_splitk_vec4, 4)
 LINEAR_SPLITK_KERNEL(linear_bf16_splitk_vec8, 8)
 
-#define LINEAR_TO_KERNEL(NAME, R, C, FUSED)                        \
-  kernel void NAME(device const bfloat* x [[buffer(0)]],           \
-                   device const bfloat* w [[buffer(1)]],           \
-                   device uchar* y_raw [[buffer(2)]],              \
-                   constant LinearDispatchParams& p [[buffer(3)]], \
-                   uint2 g [[threadgroup_position_in_grid]]) {     \
-    linear_tensorops_impl<R, C, FUSED>(x, w, y_raw, p, g);         \
+#define LINEAR_TO_KERNEL(NAME, R, C, FUSED)                             \
+  kernel void NAME(device const bfloat* x [[buffer(0)]],                \
+                   device const bfloat* w [[buffer(1)]],                \
+                   device uchar* y_raw [[buffer(2)]],                   \
+                   constant LinearDispatchParams& p [[buffer(3)]],      \
+                   device const bfloat* residual_in [[buffer(5)]],      \
+                   uint2 g [[threadgroup_position_in_grid]]) {          \
+    linear_tensorops_impl<R, C, FUSED>(x, w, y_raw, p, residual_in, g); \
   }
 
 LINEAR_TO_KERNEL(linear_bf16_to_8x32, 8, 32, false)
@@ -405,8 +431,8 @@ kernel void swiglu_bf16_act(device const uchar* in_raw [[buffer(0)]],
     up = in_f32[base + ulong(col + kOutputDim)];
   }
   const float out_v = (gate / (1.0f + exp(-gate))) * up;
-  store_output_elem(out_raw, ulong(row) * ulong(p.output_stride) + ulong(col),
-                    out_v);
+  store_output_elem(out_raw, nullptr,
+                    ulong(row) * ulong(p.output_stride) + ulong(col), out_v);
 }
 
 // Compacts `p.rows` selected rows from `x[row_indices[r], 0..kInputDim)` into

@@ -3,6 +3,7 @@ metallm_add_embedded_metal_library(
     metallm_kernels_embedded_cpp
     SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/embedding_rmsnorm.metal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/kernels/decoder_residual.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear_bf16.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/cache_memory.metal"
         "${CMAKE_CURRENT_SOURCE_DIR}/kernels/attention.metal"

@@ -39,13 +39,46 @@ std::string_view kernel_selection_mode_name(KernelSelectionMode mode) noexcept;
 //    RoPE, mask, state layout, and weights independently of checkpoint name.
 //    Partial segments never manufacture sampled tokens, full-model progress,
 //    or completed generations.
+//  - `kDecoderStack` scopes configuration honestly to the dense BF16 Metal 4
+//    decoder stack from token embedding through `decoder_layer_count` resolved
+//    layers (0 = all resolved layers), terminating at the final layer's
+//    residual sum before final model RMSNorm, vocabulary projection, and
+//    sampling. One- and two-layer prefixes use the exact same arithmetic,
+//    scratch placement, and ownership as the full stack.
 enum class ExecutionScope : std::uint8_t {
   kFullModel,
   kAttentionLayer,
   kEmbeddingToAttentionLayer,
+  kDecoderStack,
 };
 
 std::string_view execution_scope_name(ExecutionScope scope) noexcept;
+
+// Residual fusion policy for `ExecutionScope::kDecoderStack`, resolved once at
+// configuration time.
+// Invariants:
+//  - Every mode preserves exact BF16 rounding at branch outputs and residual
+//    sums, FP32 RMSNorm reduction over the complete normalization group, and
+//    exactly-once addition on every residual connection.
+//  - `kDefault` chooses a fused path only when measured to win for the target
+//    device and workload, falling back to standalone kernels for untuned
+//    shapes or under workspace pressure.
+//  - `kStandalone` emits separate residual add and RMSNorm dispatches.
+//  - `kFusedResidualRmsNorm` fuses residual add + RMSNorm (including the
+//    cross-layer transition from add2 of layer L to input RMSNorm of layer
+//    L+1, retaining both the rounded sum and normalized row); the final layer
+//    emits its sum.
+//  - `kFusedProjectionResidual` fuses residual addition into attention output
+//    and down projection epilogues where legal (skipping the standalone add
+//    so each addition runs once).
+enum class DecoderResidualMode : std::uint8_t {
+  kDefault,
+  kStandalone,
+  kFusedResidualRmsNorm,
+  kFusedProjectionResidual,
+};
+
+std::string_view decoder_residual_mode_name(DecoderResidualMode mode) noexcept;
 
 // Decode attention execution policy resolved once at configuration time.
 // Invariants:
@@ -84,6 +117,7 @@ enum class DiagnosticSegment : std::uint8_t {
   kQwen3TiedVocabulary,
   kLayerAttention,
   kEmbeddingToLayerAttention,
+  kDecoderStack,
 };
 
 // Borrowed read-only view of segment output tensors captured on GPU completion
@@ -113,6 +147,16 @@ struct SegmentCaptureView {
   // BF16 post-norm and post-RoPE) for attention segments; empty otherwise.
   std::uint32_t prepared_q_cols = 0;
   std::span<const std::byte> prepared_q_bf16;
+  // Optional diagnostic decoder probe captures for `diagnostic_capture_layer`
+  // (`token_count * hidden_size * 2` bytes each, BF16 row-major); empty when
+  // not configured or outside decoder diagnostic runs.
+  std::uint32_t decoder_capture_layer = UINT32_MAX;
+  std::span<const std::byte> decoder_layer_input_bf16;
+  std::span<const std::byte> decoder_layer_input_norm_bf16;
+  std::span<const std::byte> decoder_layer_post_attn_residual_bf16;
+  std::span<const std::byte> decoder_layer_ffn_norm_bf16;
+  std::span<const std::byte> decoder_layer_output_bf16;
+  std::span<const std::byte> decoder_next_layer_input_norm_bf16;
   // For scheduler-shaped `kProjectAndSample` submissions: ordered `turn_id`
   // corresponding to each projected row `[0, token_count)` in `primary_output`
   // after excluding turns with `uses_retained_logits == true`. Empty for
@@ -170,8 +214,30 @@ struct MetalExecutionOptions {
   // Optional partition cap for split-KV decode (`0` lets configuration select
   // the planned split count from geometry and budget).
   std::uint32_t split_kv_partitions = 0;
+  // Number of resolved decoder layers `[0, decoder_layer_count)` to execute
+  // when `execution_scope == ExecutionScope::kDecoderStack`. Zero selects all
+  // resolved layers in `model.layers`. Values > `model.layers.size()` are
+  // refused at configuration.
+  std::uint32_t decoder_layer_count = 0;
+  // Residual addition and cross-layer fusion policy for `kDecoderStack`.
+  DecoderResidualMode decoder_residual_mode = DecoderResidualMode::kDefault;
+  // Maximum decoder layers encoded per Metal 4 command buffer inside one
+  // logical submission (`0` = one command buffer for the whole stack). Nonzero
+  // values group layers into ordered command buffers with GPU fence
+  // dependencies and zero CPU waits between groups.
+  std::uint32_t decoder_layers_per_command_buffer = 0;
+  // When true, places the decoder stack's final residual output buffer in
+  // CPU-visible shared storage so `DecoderStackRunner` can copy completed
+  // hidden rows into `DecoderStackRequest::output_bf16` while holding the
+  // exclusive output lease. All intermediate activations remain GPU-private.
+  bool share_decoder_output_buffer = false;
 #ifdef METALLM_DIAGNOSTICS
   DiagnosticSegment diagnostic_segment = DiagnosticSegment::kNone;
+  // Optional resolved layer index (`< effective decoder_layer_count`) whose
+  // intermediate residuals and normalized inputs are captured into budgeted
+  // diagnostic buffers in diagnostic builds (`UINT32_MAX` disables per-layer
+  // intermediate capture).
+  std::uint32_t diagnostic_capture_layer = UINT32_MAX;
   // For external-activation linear segments: total input rows staged in the
   // planned read-only activation buffer (`0` defaults to `max_batch_tokens`).
   // Must be `>= max_batch_tokens` when non-zero.
@@ -376,6 +442,109 @@ class AttentionSegmentRunner {
   std::uint32_t max_in_flight_submissions() const noexcept;
 
   explicit AttentionSegmentRunner(std::shared_ptr<State> state);
+
+ private:
+  friend struct State;
+  std::shared_ptr<State> state_;
+};
+
+// Row descriptor for one sequence participating in a scoped Metal 4 dense
+// decoder stack execution (`DecoderStackRunner`).
+// Invariants:
+//  - `slot_index` is the active worker slot (`< max_sequences`) and must be
+//    unique among rows in one request.
+//  - `input_tokens.size()` must equal `valid_tokens`.
+//  - Every layer in the stack sees the exact same sequence positions
+//    `[start_position, start_position + valid_tokens)`.
+//  - For models with one physical KV group (e.g. Qwen3 full-history KV),
+//    `page_table`, `page_table_base_logical_page`, `earliest_retained_token`,
+//    and `page_table_version` bind physical group 0 directly across all layers.
+//  - For models with multiple physical KV groups (e.g. mixed sliding-window
+//    and full-history layers), supply `physical_groups` with one entry per
+//    active physical group; when non-empty, `physical_groups` takes precedence
+//    over the single-group fields.
+//  - `pending_copies` lists copy-on-write partial-tail copies required before
+//    reads/writes execute; all active layers in the matching physical group
+//    receive their copied partial-tail rows before layer 0 runs.
+struct DecoderStackRow {
+  std::uint64_t turn_id = 0;
+  std::uint32_t slot_index = 0;
+  std::uint64_t backing_id = 0;
+  std::uint64_t start_position = 0;
+  std::uint32_t valid_tokens = 0;
+  std::uint32_t padded_tokens = 0;
+  std::uint64_t earliest_retained_token = 0;
+  std::uint64_t page_table_base_logical_page = 0;
+  std::uint64_t page_table_version = 0;
+  std::span<const std::uint32_t> input_tokens;
+  std::span<const std::uint32_t> page_table;
+  std::span<const inference::BatchPhysicalGroupBinding> physical_groups;
+  std::span<const inference::BatchStateCopy> pending_copies;
+};
+
+// Scoped execution request for `DecoderStackRunner`.
+// Invariants:
+//  - `phase` must be `ExecutionPhase::kPrefill` or `ExecutionPhase::kDecode`.
+//  - Decode requests require every row to have `valid_tokens <= 1`.
+//  - `output_bf16`, when non-empty, requires `share_decoder_output_buffer` and
+//    must equal `total_valid_tokens * hidden_size * 2` bytes; completed final
+//    residual rows are copied while the submission's exclusive output lease is
+//    still held, before releasing that lease for reuse.
+struct DecoderStackRequest {
+  runtime::ExecutionPhase phase = runtime::ExecutionPhase::kPrefill;
+  std::span<const DecoderStackRow> rows;
+  std::span<std::byte> output_bf16;
+};
+
+// Asynchronous completion callback for `DecoderStackRunner::submit`.
+// Invoked once per accepted submission after GPU completion and any requested
+// `output_bf16` copy finish.
+using DecoderStackCallback = void (*)(void* ctx,
+                                      const Result<void>& status) noexcept;
+
+// Scoped production runner for a prepared Metal 4 dense decoder stack
+// (`ExecutionScope::kDecoderStack`, covering 1, 2, or all resolved layers on
+// the exact same planner, phase schedules, scratch leases, and executor).
+// Invariants:
+//  - Refuses non-decoder `PreparedModel`s.
+//  - Prefill requests exclusively acquire `ExecutionPhase::kPrefill` leases
+//    referenced by `plan().select_prefill_schedule(0)`.
+//  - Decode requests exclusively acquire `ExecutionPhase::kDecode` leases
+//    referenced by `plan().decode_schedule()`.
+//  - Intermediate activations remain GPU-private; only the final layer's
+//    residual output is copied when `output_bf16` is requested.
+//  - Destructor drains all in-flight GPU work before releasing resources.
+//  - Steady-state `execute()` and `submit()` perform zero metallm heap or
+//    device backing allocations.
+class DecoderStackRunner {
+ public:
+  struct State;
+
+  static Result<std::shared_ptr<DecoderStackRunner>> create(
+      std::shared_ptr<const runtime::PreparedModel> prepared_model,
+      MetalExecutorOptions options = {});
+
+  ~DecoderStackRunner();
+  DecoderStackRunner(const DecoderStackRunner&) = delete;
+  DecoderStackRunner& operator=(const DecoderStackRunner&) = delete;
+
+  // Executes one scoped prefill or decode request synchronously on the real
+  // planned schedule and scratch leases, waiting on commit feedback.
+  Result<void> execute(const DecoderStackRequest& request) const;
+
+  // Submits one scoped prefill or decode request asynchronously on the real
+  // planned schedule and scratch leases, supporting up to
+  // `max_in_flight_submissions()` concurrent overlapping submissions on
+  // disjoint leases. On refusal, returns an Error without invoking
+  // `on_complete`. On acceptance, invokes `on_complete(ctx, status)` once.
+  Result<void> submit(const DecoderStackRequest& request,
+                      DecoderStackCallback on_complete,
+                      void* ctx) const noexcept;
+
+  std::uint32_t max_in_flight_submissions() const noexcept;
+  std::uint32_t layer_count() const noexcept;
+
+  explicit DecoderStackRunner(std::shared_ptr<State> state);
 
  private:
   friend struct State;

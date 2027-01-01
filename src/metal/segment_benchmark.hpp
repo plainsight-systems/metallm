@@ -33,6 +33,7 @@ enum class BenchmarkSegment : std::uint8_t {
   kQwen3TiedVocabulary = 9,
   kLayerAttention = 10,
   kEmbeddingToLayerAttention = 11,
+  kDecoderStack = 12,
 };
 
 // Optional kernel family override for comparing vector vs TensorOps around
@@ -91,6 +92,13 @@ create_segment_benchmark_executor(
 // GPU timing feedback) using real planned prefill/decode schedules and scratch
 // leases.
 Result<std::shared_ptr<AttentionSegmentRunner>> create_segment_benchmark_runner(
+    std::shared_ptr<const runtime::PreparedModel> prepared_model,
+    BenchmarkExecutorOptions options = {});
+
+// Creates a `DecoderStackRunner` backed by the benchmark executor (with GPU
+// timing feedback) using real planned prefill/decode schedules and scratch
+// leases.
+Result<std::shared_ptr<DecoderStackRunner>> create_decoder_benchmark_runner(
     std::shared_ptr<const runtime::PreparedModel> prepared_model,
     BenchmarkExecutorOptions options = {});
 

@@ -90,6 +90,7 @@ using metallm::metal::benchmark_internal::BenchmarkExecutionOptions;
 using metallm::metal::benchmark_internal::BenchmarkExecutorOptions;
 using metallm::metal::benchmark_internal::BenchmarkLinearVariant;
 using metallm::metal::benchmark_internal::BenchmarkSegment;
+using metallm::metal::benchmark_internal::create_decoder_benchmark_runner;
 using metallm::metal::benchmark_internal::create_segment_benchmark_executor;
 using metallm::metal::benchmark_internal::create_segment_benchmark_runner;
 using metallm::metal::benchmark_internal::make_segment_benchmark_execution;
@@ -146,6 +147,25 @@ struct AttentionBenchCaseSpec {
   std::vector<std::uint32_t> history_lengths = {0};
 };
 
+struct DecoderBenchCaseSpec {
+  std::string name;
+  std::string kind = "decode";  // "prefill" | "resumed_prefill" | "decode"
+  std::uint32_t layers = 0;     // 0 = all resolved layers
+  metallm::metal::DecoderResidualMode residual_mode =
+      metallm::metal::DecoderResidualMode::kDefault;
+  std::uint32_t layers_per_cb = 0;
+  KernelSelectionMode selection_mode = KernelSelectionMode::kDefault;
+  metallm::metal::AttentionDecodeMode decode_mode =
+      metallm::metal::AttentionDecodeMode::kDefault;
+  std::uint32_t split_kv_partitions = 0;
+  std::uint32_t max_context = 8192;
+  std::uint32_t max_sequences = 8;
+  std::uint32_t max_batch_tokens = 512;
+  std::vector<std::uint32_t> active_rows = {1};
+  std::vector<std::uint32_t> token_counts = {1};
+  std::vector<std::uint32_t> history_lengths = {0};
+};
+
 struct WorkloadConfig {
   std::string name;
   std::string model_family;
@@ -162,6 +182,7 @@ struct WorkloadConfig {
   std::vector<LinearCaseSpec> cases;
   std::vector<LinearComparisonSpec> comparisons;
   std::vector<AttentionBenchCaseSpec> attention_cases;
+  std::vector<DecoderBenchCaseSpec> decoder_cases;
 };
 
 bool parse_benchmark_segment(std::string_view name, BenchmarkSegment& out) {
@@ -796,6 +817,116 @@ bool load_workload_config(const std::filesystem::path& path,
       (void)parse_u32_vec_allow_zero(item.find("history_lengths"),
                                      ac.history_lengths);
       out.attention_cases.push_back(std::move(ac));
+    }
+    return true;
+  }
+
+  if (out.segment == "decoder_suite") {
+    const auto* cases_v = parsed->find("decoder_cases");
+    if (cases_v == nullptr || !cases_v->is_array() || cases_v->items.empty()) {
+      err = "decoder_suite config requires non-empty decoder_cases array";
+      return false;
+    }
+    auto parse_u32_vec_allow_zero =
+        [](const JsonValue* v, std::vector<std::uint32_t>& dst) -> bool {
+      if (v == nullptr || !v->is_array() || v->items.empty()) return false;
+      dst.clear();
+      for (const JsonValue& it : v->items) {
+        const auto n = it.as_uint64();
+        if (!n.has_value() || *n > UINT32_MAX) return false;
+        dst.push_back(static_cast<std::uint32_t>(*n));
+      }
+      return true;
+    };
+    for (const JsonValue& item : cases_v->items) {
+      if (!item.is_object()) {
+        err = "decoder_cases item must be an object";
+        return false;
+      }
+      DecoderBenchCaseSpec dc;
+      const auto* nv = item.find("name");
+      if (nv == nullptr || nv->as_string() == nullptr) {
+        err = "decoder_cases item missing name";
+        return false;
+      }
+      dc.name = *nv->as_string();
+      if (const auto* kv = item.find("kind");
+          kv != nullptr && kv->as_string() != nullptr) {
+        dc.kind = *kv->as_string();
+      }
+      if (const auto* lv = item.find("layers"); lv != nullptr) {
+        if (const auto v = lv->as_uint64(); v.has_value()) {
+          dc.layers = static_cast<std::uint32_t>(*v);
+        }
+      }
+      if (const auto* rv = item.find("residual_mode");
+          rv != nullptr && rv->as_string() != nullptr) {
+        if (*rv->as_string() == "standalone") {
+          dc.residual_mode = metallm::metal::DecoderResidualMode::kStandalone;
+        } else if (*rv->as_string() == "fused-residual-rmsnorm") {
+          dc.residual_mode =
+              metallm::metal::DecoderResidualMode::kFusedResidualRmsNorm;
+        } else if (*rv->as_string() == "fused-projection-residual") {
+          dc.residual_mode =
+              metallm::metal::DecoderResidualMode::kFusedProjectionResidual;
+        } else if (*rv->as_string() == "default") {
+          dc.residual_mode = metallm::metal::DecoderResidualMode::kDefault;
+        } else {
+          err = "invalid decoder residual_mode: " + *rv->as_string();
+          return false;
+        }
+      }
+      if (const auto* lcb = item.find("layers_per_cb"); lcb != nullptr) {
+        if (const auto v = lcb->as_uint64(); v.has_value()) {
+          dc.layers_per_cb = static_cast<std::uint32_t>(*v);
+        }
+      }
+      if (const auto* sv = item.find("selection_mode");
+          sv != nullptr && sv->as_string() != nullptr) {
+        if (*sv->as_string() == "standalone") {
+          dc.selection_mode = KernelSelectionMode::kStandalone;
+        } else if (*sv->as_string() == "fused") {
+          dc.selection_mode = KernelSelectionMode::kFused;
+        } else {
+          dc.selection_mode = KernelSelectionMode::kDefault;
+        }
+      }
+      if (const auto* dv = item.find("decode_mode");
+          dv != nullptr && dv->as_string() != nullptr) {
+        if (*dv->as_string() == "split-kv") {
+          dc.decode_mode = metallm::metal::AttentionDecodeMode::kSplitKv;
+        } else if (*dv->as_string() == "single-pass") {
+          dc.decode_mode = metallm::metal::AttentionDecodeMode::kSinglePass;
+        } else {
+          dc.decode_mode = metallm::metal::AttentionDecodeMode::kDefault;
+        }
+      }
+      if (const auto* sp = item.find("split_kv_partitions"); sp != nullptr) {
+        if (const auto v = sp->as_uint64(); v.has_value()) {
+          dc.split_kv_partitions = static_cast<std::uint32_t>(*v);
+        }
+      }
+      if (const auto* mc = item.find("max_context"); mc != nullptr) {
+        if (const auto v = mc->as_uint64(); v.has_value()) {
+          dc.max_context = static_cast<std::uint32_t>(*v);
+        }
+      }
+      if (const auto* ms = item.find("max_sequences"); ms != nullptr) {
+        if (const auto v = ms->as_uint64(); v.has_value()) {
+          dc.max_sequences = static_cast<std::uint32_t>(*v);
+        }
+      }
+      if (const auto* mb = item.find("max_batch_tokens"); mb != nullptr) {
+        if (const auto v = mb->as_uint64(); v.has_value()) {
+          dc.max_batch_tokens = static_cast<std::uint32_t>(*v);
+        }
+      }
+      (void)parse_u32_vec_allow_zero(item.find("active_rows"), dc.active_rows);
+      (void)parse_u32_vec_allow_zero(item.find("token_counts"),
+                                     dc.token_counts);
+      (void)parse_u32_vec_allow_zero(item.find("history_lengths"),
+                                     dc.history_lengths);
+      out.decoder_cases.push_back(std::move(dc));
     }
     return true;
   }
@@ -1897,6 +2028,502 @@ std::vector<std::vector<std::uint32_t>> make_sequences_for_variant(
   return seqs;
 }
 
+int run_decoder_suite_benchmark(
+    const CliOptions& cli, const WorkloadConfig& cfg,
+    metallm::models::ModelStore& store,
+    const metallm::models::ResolvedModel& resolved_model,
+    const metallm::runtime::DeviceCapabilities& live_dev, std::uint64_t vocab) {
+  struct PreparedDecoderBench {
+    DecoderBenchCaseSpec spec;
+    std::uint32_t resolved_layers = 0;
+    std::uint64_t scratch_bytes = 0;
+    std::uint64_t kv_state_bytes = 0;
+    std::uint64_t derived_weight_bytes = 0;
+    std::uint64_t source_weight_bytes = 0;
+    std::uint64_t metal_steady_bytes = 0;
+    std::uint64_t host_overhead_bytes = 0;
+    std::unique_ptr<metallm::runtime::ReservationLedger> ledger;
+    std::shared_ptr<const metallm::runtime::PreparedModel> prepared;
+    std::unique_ptr<std::atomic<double>> last_gpu_us;
+    std::shared_ptr<metallm::metal::DecoderStackRunner> runner;
+  };
+
+  struct DecoderPointKey {
+    std::uint32_t active_rows = 1;
+    std::uint32_t token_count = 1;
+    std::uint32_t history_len = 0;
+    bool operator==(const DecoderPointKey&) const = default;
+  };
+
+  struct DecoderSamplePoint {
+    std::string case_name;
+    std::string kind;
+    std::uint32_t layers = 0;
+    std::string residual_mode;
+    std::uint32_t layers_per_cb = 0;
+    std::string selection_mode;
+    std::string decode_mode;
+    std::uint32_t active_rows = 1;
+    std::uint32_t token_count = 1;
+    std::uint32_t history_len = 0;
+    std::uint32_t samples = 0;
+    std::uint64_t scratch_bytes = 0;
+    std::uint64_t kv_state_bytes = 0;
+    std::uint64_t derived_weight_bytes = 0;
+    std::uint64_t source_weight_bytes = 0;
+    std::uint64_t metal_steady_bytes = 0;
+    std::uint64_t host_overhead_bytes = 0;
+    double cold_submit_us = 0.0;
+    double cold_gpu_us = 0.0;
+    double cold_wall_us = 0.0;
+    double submit_p50_us = 0.0;
+    double submit_p95_us = 0.0;
+    double gpu_p50_us = 0.0;
+    double gpu_p95_us = 0.0;
+    double wall_p50_us = 0.0;
+    double wall_p95_us = 0.0;
+    std::vector<double> sub_s;
+    std::vector<double> gpu_s;
+    std::vector<double> wall_s;
+  };
+
+  struct DecoderTimingSample {
+    double sub_us = 0.0;
+    double gpu_us = 0.0;
+    double wall_us = 0.0;
+  };
+
+  auto pct = [](std::vector<double> v, double p) -> double {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const double idx = p * static_cast<double>(v.size() - 1U);
+    const auto lo = static_cast<std::size_t>(std::floor(idx));
+    const auto hi = std::min(v.size() - 1U, lo + 1U);
+    const double frac = idx - static_cast<double>(lo);
+    return v[lo] * (1.0 - frac) + v[hi] * frac;
+  };
+
+  const std::stop_source stop;
+  std::vector<PreparedDecoderBench> prepped;
+  prepped.reserve(cfg.decoder_cases.size());
+
+  for (const DecoderBenchCaseSpec& dc : cfg.decoder_cases) {
+    BenchmarkExecutionOptions beo{};
+    beo.base.execution_scope = metallm::metal::ExecutionScope::kDecoderStack;
+    beo.base.decoder_layer_count = dc.layers;
+    beo.base.decoder_residual_mode = dc.residual_mode;
+    beo.base.decoder_layers_per_command_buffer = dc.layers_per_cb;
+    beo.base.selection_mode = dc.selection_mode;
+    beo.base.attention_decode_mode = dc.decode_mode;
+    beo.base.split_kv_partitions = dc.split_kv_partitions;
+    beo.base.kv_cache_encoding = metallm::Encoding::kBF16;
+    beo.base.kv_cache_access =
+        metallm::runtime::CacheStorageAccess::kPrivateGpu;
+    beo.base.share_decoder_output_buffer = false;
+    beo.base.max_in_flight_submissions = cfg.max_in_flight;
+    beo.base.command_slots = cfg.command_slots;
+    beo.segment = BenchmarkSegment::kDecoderStack;
+
+    auto impl = make_segment_benchmark_execution(beo);
+    metallm::runtime::ExecutionRegistry reg;
+    reg.add(impl);
+
+    metallm::runtime::WorkloadSettings ws{};
+    ws.worker_limit = dc.max_sequences;
+    ws.reserved_sessions = dc.max_sequences;
+    ws.max_batch_tokens = dc.max_batch_tokens;
+    ws.max_context_tokens = dc.max_context;
+    ws.cache_budget_bytes = 10ULL << 30U;
+    ws.ane_prefill = metallm::runtime::AnePrefillPolicy::kDisabled;
+
+    auto conf = metallm::runtime::configure_model(
+        store, resolved_model, live_dev, reg, ws, stop.get_token());
+    if (!conf || !conf->plan.has_value()) {
+      std::cerr << "configure failed for " << dc.name << ": "
+                << (conf ? conf->readiness.detail
+                         : std::string(conf.error().detail.view()))
+                << "\n";
+      return 1;
+    }
+    auto ledger = std::make_unique<metallm::runtime::ReservationLedger>(
+        live_dev.unified_memory_bytes, live_dev.recommended_max_working_set);
+    const auto a = metallm::runtime::assess(*conf->plan, resolved_model,
+                                            live_dev, reg, *ledger);
+    if (a.status != metallm::runtime::Assessment::Status::kEligible ||
+        !a.plan.has_value()) {
+      std::cerr << "assess failed for " << dc.name << "\n";
+      return 1;
+    }
+    auto rsv = ledger->reserve(*a.plan);
+    if (!rsv) {
+      std::cerr << "reserve failed for " << dc.name << "\n";
+      return 1;
+    }
+    auto prep =
+        metallm::runtime::prepare(resolved_model, *a.plan, std::move(*rsv),
+                                  *impl, store, stop.get_token());
+    if (!prep) {
+      std::cerr << "prepare failed for " << dc.name << ": "
+                << prep.error().detail.view() << "\n";
+      return 1;
+    }
+    auto last_gpu = std::make_unique<std::atomic<double>>(-1.0);
+    BenchmarkExecutorOptions bopts{};
+    bopts.max_in_flight_submissions = cfg.max_in_flight;
+    bopts.slot_count = cfg.command_slots;
+    bopts.last_gpu_us = last_gpu.get();
+    auto runner = create_decoder_benchmark_runner(*prep, bopts);
+    if (!runner) {
+      std::cerr << "create_decoder_benchmark_runner failed for " << dc.name
+                << ": " << runner.error().detail.view() << "\n";
+      return 1;
+    }
+    const auto& est = a.plan->estimate();
+    prepped.push_back(PreparedDecoderBench{
+        .spec = dc,
+        .resolved_layers = (*runner)->layer_count(),
+        .scratch_bytes = a.plan->scratch_layout().total_metal_bytes,
+        .kv_state_bytes = (*prep)->state_pool_bytes(),
+        .derived_weight_bytes = est.derived_weight_bytes,
+        .source_weight_bytes = est.source_weight_bytes,
+        .metal_steady_bytes = est.metal_steady_bytes,
+        .host_overhead_bytes = est.host_overhead_bytes,
+        .ledger = std::move(ledger),
+        .prepared = std::move(*prep),
+        .last_gpu_us = std::move(last_gpu),
+        .runner = std::move(*runner),
+    });
+  }
+
+  std::vector<DecoderPointKey> shapes;
+  for (const auto& pb : prepped) {
+    for (const std::uint32_t nr : pb.spec.active_rows) {
+      for (const std::uint32_t tc : pb.spec.token_counts) {
+        for (const std::uint32_t hl : pb.spec.history_lengths) {
+          const DecoderPointKey k{nr, tc, hl};
+          if (std::find(shapes.begin(), shapes.end(), k) == shapes.end()) {
+            shapes.push_back(k);
+          }
+        }
+      }
+    }
+  }
+
+  struct SyncDone {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool ok = false;
+    ErrorCode err_code = ErrorCode::kIo;
+    static void on_done(void* ctx, const metallm::Result<void>& st) noexcept {
+      auto* self = static_cast<SyncDone*>(ctx);
+      const std::scoped_lock lock(self->mu);
+      self->ok = st.has_value();
+      if (!st.has_value()) self->err_code = st.error().code;
+      self->done = true;
+      self->cv.notify_one();
+    }
+    void wait() {
+      std::unique_lock lock(mu);
+      cv.wait(lock, [&] { return done; });
+    }
+  };
+
+  std::cout << "Metal 4 Decoder Suite (" << cfg.name << ", " << live_dev.name
+            << ", " << cfg.blocks << "x" << cfg.submissions_per_block
+            << " samples, " << cfg.warmup_submissions
+            << " warmups, counterbalanced="
+            << (cfg.alternate_variant_order_by_block ? "true" : "false")
+            << "):\n";
+  std::cout << std::left << std::setw(32) << "Case" << std::right
+            << std::setw(4) << "L" << std::setw(5) << "Rows" << std::setw(5)
+            << "Toks" << std::setw(6) << "Hist" << std::setw(10) << "Sub p50"
+            << std::setw(10) << "GPU p50" << std::setw(10) << "GPU p95"
+            << std::setw(10) << "Wall p50" << std::setw(10) << "Cold GPU"
+            << "\n";
+
+  std::vector<DecoderSamplePoint> all_points;
+  for (const DecoderPointKey& sk : shapes) {
+    std::vector<std::size_t> active_indices;
+    for (std::size_t ci = 0; ci < prepped.size(); ++ci) {
+      const auto& s = prepped[ci].spec;
+      const bool has_r = std::find(s.active_rows.begin(), s.active_rows.end(),
+                                   sk.active_rows) != s.active_rows.end();
+      const bool has_t = std::find(s.token_counts.begin(), s.token_counts.end(),
+                                   sk.token_count) != s.token_counts.end();
+      const bool has_h =
+          std::find(s.history_lengths.begin(), s.history_lengths.end(),
+                    sk.history_len) != s.history_lengths.end();
+      if (has_r && has_t && has_h) {
+        active_indices.push_back(ci);
+      }
+    }
+    if (active_indices.empty()) continue;
+
+    const std::uint32_t pages_per_row =
+        (sk.history_len + sk.token_count + 15U) / 16U;
+    std::vector<std::vector<std::uint32_t>> row_tokens(sk.active_rows);
+    std::vector<std::vector<std::uint32_t>> row_pages(sk.active_rows);
+    std::uint32_t next_pg = 0;
+    for (std::uint32_t r = 0; r < sk.active_rows; ++r) {
+      row_tokens[r].resize(sk.token_count);
+      for (std::uint32_t t = 0; t < sk.token_count; ++t) {
+        row_tokens[r][t] = static_cast<std::uint32_t>(
+            (100U + r * 997U + (sk.history_len + t) * 131U) % vocab);
+      }
+      row_pages[r].resize(pages_per_row);
+      for (std::uint32_t p = 0; p < pages_per_row; ++p) {
+        row_pages[r][p] = next_pg++;
+      }
+    }
+
+    std::vector<DecoderSamplePoint> shape_pts(active_indices.size());
+    std::vector<std::vector<metallm::metal::DecoderStackRow>> cand_rows(
+        active_indices.size());
+
+    auto run_one = [&](PreparedDecoderBench& pb,
+                       metallm::runtime::ExecutionPhase phase,
+                       std::span<const metallm::metal::DecoderStackRow> rows,
+                       DecoderTimingSample& sample) -> bool {
+      SyncDone done;
+      pb.last_gpu_us->store(-1.0, std::memory_order_release);
+      metallm::metal::DecoderStackRequest req{};
+      req.phase = phase;
+      req.rows = rows;
+      const auto t0 = std::chrono::steady_clock::now();
+      auto sr = pb.runner->submit(req, &SyncDone::on_done, &done);
+      const auto t_sub = std::chrono::steady_clock::now();
+      if (!sr) {
+        std::cerr << "decoder submit failed (" << pb.spec.name
+                  << "): " << sr.error().detail.view() << "\n";
+        return false;
+      }
+      done.wait();
+      const auto t1 = std::chrono::steady_clock::now();
+      if (!done.ok) {
+        std::cerr << "decoder GPU failed (" << pb.spec.name
+                  << "), code=" << static_cast<int>(done.err_code) << "\n";
+        return false;
+      }
+      sample.sub_us =
+          std::chrono::duration<double, std::micro>(t_sub - t0).count();
+      sample.wall_us =
+          std::chrono::duration<double, std::micro>(t1 - t0).count();
+      sample.gpu_us = pb.last_gpu_us->load(std::memory_order_acquire);
+      return true;
+    };
+
+    for (std::size_t idx = 0; idx < active_indices.size(); ++idx) {
+      PreparedDecoderBench& pb = prepped[active_indices[idx]];
+      const std::uint32_t avail_pages =
+          pb.prepared->cache_planes().empty()
+              ? 0U
+              : pb.prepared->cache_planes().front().page_or_slot_count;
+      if (static_cast<std::uint64_t>(sk.active_rows) * pages_per_row >
+          avail_pages) {
+        std::cerr << "ERROR: insufficient KV pages for " << pb.spec.name
+                  << " (needs "
+                  << static_cast<std::uint64_t>(sk.active_rows) * pages_per_row
+                  << ", avail=" << avail_pages << ")\n";
+        return 1;
+      }
+      if (sk.history_len > 0U) {
+        std::vector<std::uint32_t> chunk_toks;
+        chunk_toks.reserve(pb.spec.max_batch_tokens);
+        for (std::uint32_t r = 0; r < sk.active_rows; ++r) {
+          std::uint64_t pt_ver = 1;
+          for (std::uint32_t pos = 0; pos < sk.history_len;
+               pos += pb.spec.max_batch_tokens) {
+            const std::uint32_t take = std::min<std::uint32_t>(
+                pb.spec.max_batch_tokens, sk.history_len - pos);
+            const std::uint32_t need_pages = (pos + take + 15U) / 16U;
+            chunk_toks.resize(take);
+            for (std::uint32_t k = 0; k < take; ++k) {
+              chunk_toks[k] = static_cast<std::uint32_t>(
+                  (100U + r * 997U + (pos + k) * 131U) % vocab);
+            }
+            metallm::metal::DecoderStackRow pr{};
+            pr.turn_id = 1000ULL + r;
+            pr.slot_index = r;
+            pr.backing_id = 5000ULL + r;
+            pr.start_position = pos;
+            pr.valid_tokens = take;
+            pr.padded_tokens = take;
+            pr.page_table_version = pt_ver++;
+            pr.input_tokens = chunk_toks;
+            pr.page_table = std::span(row_pages[r].data(), need_pages);
+            metallm::metal::DecoderStackRequest preq{};
+            preq.phase = metallm::runtime::ExecutionPhase::kPrefill;
+            preq.rows = std::span(&pr, 1);
+            if (auto pres = pb.runner->execute(preq); !pres) {
+              std::cerr << "decoder prefix fill failed (" << pb.spec.name
+                        << "): " << pres.error().detail.view() << "\n";
+              return 1;
+            }
+          }
+        }
+      }
+
+      cand_rows[idx].resize(sk.active_rows);
+      for (std::uint32_t r = 0; r < sk.active_rows; ++r) {
+        cand_rows[idx][r].turn_id = 1000ULL + r;
+        cand_rows[idx][r].slot_index = r;
+        cand_rows[idx][r].backing_id = 5000ULL + r;
+        cand_rows[idx][r].start_position = sk.history_len;
+        cand_rows[idx][r].valid_tokens = sk.token_count;
+        cand_rows[idx][r].padded_tokens = sk.token_count;
+        cand_rows[idx][r].page_table_version = 100000ULL;
+        cand_rows[idx][r].input_tokens = row_tokens[r];
+        cand_rows[idx][r].page_table = row_pages[r];
+      }
+
+      const metallm::runtime::ExecutionPhase phase =
+          (pb.spec.kind == "decode")
+              ? metallm::runtime::ExecutionPhase::kDecode
+              : metallm::runtime::ExecutionPhase::kPrefill;
+      DecoderSamplePoint& pt = shape_pts[idx];
+      pt.case_name = pb.spec.name;
+      pt.kind = pb.spec.kind;
+      pt.layers = pb.resolved_layers;
+      pt.residual_mode = std::string(
+          metallm::metal::decoder_residual_mode_name(pb.spec.residual_mode));
+      pt.layers_per_cb = pb.spec.layers_per_cb;
+      pt.selection_mode = std::string(
+          metallm::metal::kernel_selection_mode_name(pb.spec.selection_mode));
+      pt.decode_mode = std::string(
+          metallm::metal::attention_decode_mode_name(pb.spec.decode_mode));
+      pt.active_rows = sk.active_rows;
+      pt.token_count = sk.token_count;
+      pt.history_len = sk.history_len;
+      pt.scratch_bytes = pb.scratch_bytes;
+      pt.kv_state_bytes = pb.kv_state_bytes;
+      pt.derived_weight_bytes = pb.derived_weight_bytes;
+      pt.source_weight_bytes = pb.source_weight_bytes;
+      pt.metal_steady_bytes = pb.metal_steady_bytes;
+      pt.host_overhead_bytes = pb.host_overhead_bytes;
+
+      DecoderTimingSample cold{};
+      if (!run_one(pb, phase, cand_rows[idx], cold)) {
+        return 1;
+      }
+      pt.cold_submit_us = cold.sub_us;
+      pt.cold_gpu_us = cold.gpu_us;
+      pt.cold_wall_us = cold.wall_us;
+      for (std::uint32_t w = 0; w < cfg.warmup_submissions; ++w) {
+        DecoderTimingSample ignored{};
+        if (!run_one(pb, phase, cand_rows[idx], ignored)) return 1;
+      }
+      const std::uint32_t total_samples =
+          cfg.blocks * cfg.submissions_per_block;
+      pt.sub_s.reserve(total_samples);
+      pt.gpu_s.reserve(total_samples);
+      pt.wall_s.reserve(total_samples);
+    }
+
+    for (std::uint32_t blk = 0; blk < cfg.blocks; ++blk) {
+      const bool rev =
+          cfg.alternate_variant_order_by_block && ((blk % 2U) == 1U);
+      for (std::size_t step = 0; step < active_indices.size(); ++step) {
+        const std::size_t idx =
+            rev ? (active_indices.size() - 1U - step) : step;
+        PreparedDecoderBench& pb = prepped[active_indices[idx]];
+        const metallm::runtime::ExecutionPhase phase =
+            (pb.spec.kind == "decode")
+                ? metallm::runtime::ExecutionPhase::kDecode
+                : metallm::runtime::ExecutionPhase::kPrefill;
+        DecoderSamplePoint& pt = shape_pts[idx];
+        for (std::uint32_t s = 0; s < cfg.submissions_per_block; ++s) {
+          DecoderTimingSample sample{};
+          if (!run_one(pb, phase, cand_rows[idx], sample)) {
+            return 1;
+          }
+          pt.sub_s.push_back(sample.sub_us);
+          pt.gpu_s.push_back(sample.gpu_us);
+          pt.wall_s.push_back(sample.wall_us);
+        }
+      }
+    }
+
+    for (DecoderSamplePoint& pt : shape_pts) {
+      pt.samples = static_cast<std::uint32_t>(pt.gpu_s.size());
+      pt.submit_p50_us = pct(pt.sub_s, 0.50);
+      pt.submit_p95_us = pct(pt.sub_s, 0.95);
+      pt.gpu_p50_us = pct(pt.gpu_s, 0.50);
+      pt.gpu_p95_us = pct(pt.gpu_s, 0.95);
+      pt.wall_p50_us = pct(pt.wall_s, 0.50);
+      pt.wall_p95_us = pct(pt.wall_s, 0.95);
+      std::cout << std::left << std::setw(32) << pt.case_name << std::right
+                << std::setw(4) << pt.layers << std::setw(5) << pt.active_rows
+                << std::setw(5) << pt.token_count << std::setw(6)
+                << pt.history_len << std::fixed << std::setprecision(1)
+                << std::setw(10) << pt.submit_p50_us << std::setw(10)
+                << pt.gpu_p50_us << std::setw(10) << pt.gpu_p95_us
+                << std::setw(10) << pt.wall_p50_us << std::setw(10)
+                << pt.cold_gpu_us << "\n";
+      all_points.push_back(std::move(pt));
+    }
+  }
+
+  std::filesystem::create_directories(cli.output_path.parent_path());
+  std::ofstream out(cli.output_path, std::ios::trunc);
+  if (!out) {
+    std::cerr << "failed to open output: " << cli.output_path << "\n";
+    return 1;
+  }
+  out << "{\n"
+      << "  \"workload\": \"" << cfg.name << "\",\n"
+      << "  \"model_family\": \"" << cfg.model_family << "\",\n"
+      << "  \"device\": \"" << live_dev.name << "\",\n"
+      << "  \"os_build\": \"" << live_dev.os_build << "\",\n"
+      << "  \"build_type\": \"Release\",\n"
+      << "  \"precision\": "
+         "\"bf16_weights_bf16_activations_bf16_kv_fp32_accum\",\n"
+      << "  \"synchronization\": \"single_in_flight_MTL4CommitFeedback\",\n"
+      << "  \"counterbalanced_blocks\": "
+      << (cfg.alternate_variant_order_by_block ? "true" : "false") << ",\n"
+      << "  \"prefix_materialized\": true,\n"
+      << "  \"warmup_submissions\": " << cfg.warmup_submissions << ",\n"
+      << "  \"blocks\": " << cfg.blocks << ",\n"
+      << "  \"submissions_per_block\": " << cfg.submissions_per_block << ",\n"
+      << "  \"points\": [\n";
+  for (std::size_t i = 0; i < all_points.size(); ++i) {
+    const DecoderSamplePoint& p = all_points[i];
+    out << "    {"
+        << "\"case\":\"" << p.case_name << "\","
+        << "\"kind\":\"" << p.kind << "\","
+        << "\"layers\":" << p.layers << ","
+        << "\"residual_mode\":\"" << p.residual_mode << "\","
+        << "\"layers_per_cb\":" << p.layers_per_cb << ","
+        << "\"selection_mode\":\"" << p.selection_mode << "\","
+        << "\"decode_mode\":\"" << p.decode_mode << "\","
+        << "\"active_rows\":" << p.active_rows << ","
+        << "\"token_count\":" << p.token_count << ","
+        << "\"history_len\":" << p.history_len << ","
+        << "\"samples\":" << p.samples << ","
+        << "\"scratch_bytes\":" << p.scratch_bytes << ","
+        << "\"kv_state_bytes\":" << p.kv_state_bytes << ","
+        << "\"derived_weight_bytes\":" << p.derived_weight_bytes << ","
+        << "\"source_weight_bytes\":" << p.source_weight_bytes << ","
+        << "\"metal_steady_bytes\":" << p.metal_steady_bytes << ","
+        << "\"host_overhead_bytes\":" << p.host_overhead_bytes << ","
+        << std::fixed << std::setprecision(3)
+        << "\"cold_submit_us\":" << p.cold_submit_us << ","
+        << "\"cold_gpu_us\":" << p.cold_gpu_us << ","
+        << "\"cold_wall_us\":" << p.cold_wall_us << ","
+        << "\"submit_p50_us\":" << p.submit_p50_us << ","
+        << "\"submit_p95_us\":" << p.submit_p95_us << ","
+        << "\"gpu_p50_us\":" << p.gpu_p50_us << ","
+        << "\"gpu_p95_us\":" << p.gpu_p95_us << ","
+        << "\"wall_p50_us\":" << p.wall_p50_us << ","
+        << "\"wall_p95_us\":" << p.wall_p95_us << "}"
+        << (i + 1 < all_points.size() ? "," : "") << "\n";
+  }
+  out << "  ]\n}\n";
+  std::cout << "Saved decoder benchmark JSON to " << cli.output_path.string()
+            << "\n";
+  return 0;
+}
+
 int run_main(int argc, char** argv) {
   CliOptions cli;
   std::string err;
@@ -2419,6 +3046,11 @@ int run_main(int argc, char** argv) {
     std::cout << "Saved attention benchmark JSON to "
               << cli.output_path.string() << "\n";
     return 0;
+  }
+
+  if (cfg.segment == "decoder_suite") {
+    return run_decoder_suite_benchmark(cli, cfg, *store, *resolved_model,
+                                       *live_dev, vocab);
   }
 
   if (cfg.segment == "linear_suite") {

@@ -134,10 +134,18 @@ void* operator new[](std::size_t sz, const std::nothrow_t& nt) noexcept {
   return ::operator new(sz, nt);
 }
 
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p) noexcept {
+  std::free(p);  // NOLINT(clang-analyzer-unix.MismatchedDeallocator)
+}
+void operator delete[](void* p) noexcept {
+  std::free(p);  // NOLINT(clang-analyzer-unix.MismatchedDeallocator)
+}
+void operator delete(void* p, std::size_t) noexcept {
+  std::free(p);  // NOLINT(clang-analyzer-unix.MismatchedDeallocator)
+}
+void operator delete[](void* p, std::size_t) noexcept {
+  std::free(p);  // NOLINT(clang-analyzer-unix.MismatchedDeallocator)
+}
 
 namespace {
 
@@ -232,13 +240,18 @@ bool parse_workload(std::string_view name, metal::DiagnosticSegment& out) {
     out = metal::DiagnosticSegment::kEmbeddingToLayerAttention;
     return true;
   }
+  if (name == "decoder") {
+    out = metal::DiagnosticSegment::kDecoderStack;
+    return true;
+  }
   return false;
 }
 
 bool segment_uses_external_input(metal::DiagnosticSegment seg) noexcept {
   return seg != metal::DiagnosticSegment::kQwen3EmbeddingAndLayer0InputNorm &&
          seg != metal::DiagnosticSegment::kQwen3EmbeddingToLayer0Qkv &&
-         seg != metal::DiagnosticSegment::kEmbeddingToLayerAttention;
+         seg != metal::DiagnosticSegment::kEmbeddingToLayerAttention &&
+         seg != metal::DiagnosticSegment::kDecoderStack;
 }
 
 std::vector<std::uint32_t> parse_csv_ids(std::string_view csv) {
@@ -2819,6 +2832,12 @@ int run_attention_oracle_suite(
     const runtime::DeviceCapabilities& dev,
     const std::shared_ptr<const tokenizer::PreparedTokenizer>& prepared_tok);
 
+int run_decoder_oracle_suite(
+    const Options& opt, const models::ModelStore& store,
+    const models::ResolvedModel& resolved,
+    const runtime::DeviceCapabilities& dev,
+    const std::shared_ptr<const tokenizer::PreparedTokenizer>& prepared_tok);
+
 int run_main(int argc, char** argv) {
   Options opt;
   if (!parse_args(argc, argv, opt)) {
@@ -2936,6 +2955,10 @@ int run_main(int argc, char** argv) {
       opt.segment == metal::DiagnosticSegment::kLayerAttention) {
     return run_attention_oracle_suite(opt, *store, *resolved, *dev,
                                       *prepared_tok);
+  }
+  if (opt.segment == metal::DiagnosticSegment::kDecoderStack) {
+    return run_decoder_oracle_suite(opt, *store, *resolved, *dev,
+                                    *prepared_tok);
   }
 
   metal::MetalExecutionOptions exec_opts;
@@ -3181,6 +3204,7 @@ int run_main(int argc, char** argv) {
       break;
     case metal::DiagnosticSegment::kLayerAttention:
     case metal::DiagnosticSegment::kEmbeddingToLayerAttention:
+    case metal::DiagnosticSegment::kDecoderStack:
       break;
   }
 
@@ -4717,6 +4741,780 @@ int run_attention_oracle_suite(
 
   std::cout << "attention_oracle_suite: exported " << exported_cases
             << " cases to " << opt.export_dir << "\n";
+  return 0;
+}
+
+int run_decoder_oracle_suite(
+    const Options& opt, const models::ModelStore& store,
+    const models::ResolvedModel& resolved,
+    const runtime::DeviceCapabilities& dev,
+    const std::shared_ptr<const tokenizer::PreparedTokenizer>& prepared_tok) {
+  if (opt.export_dir.empty()) {
+    std::cerr << "decoder requires --export-dir\n";
+    return 1;
+  }
+  fs::create_directories(opt.export_dir);
+
+  auto write_bin = [](const fs::path& p,
+                      std::span<const std::byte> data) -> bool {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(data.data()),
+              static_cast<std::streamsize>(data.size()));
+    return static_cast<bool>(out);
+  };
+
+  auto format_u32_list = [](std::span<const std::uint32_t> xs) {
+    std::string s = "[";
+    for (std::size_t i = 0; i < xs.size(); ++i) {
+      if (i > 0) s += ",";
+      s += std::to_string(xs[i]);
+    }
+    s += "]";
+    return s;
+  };
+
+  struct DecoderCapture {
+    std::mutex mu;
+    std::uint32_t token_count = 0;
+    std::uint32_t hidden_cols = 0;
+    std::uint32_t capture_layer = UINT32_MAX;
+    std::vector<std::byte> final_out;
+    std::vector<std::byte> layer_in;
+    std::vector<std::byte> layer_in_norm;
+    std::vector<std::byte> layer_post_attn_res;
+    std::vector<std::byte> layer_ffn_norm;
+    std::vector<std::byte> layer_out;
+    std::vector<std::byte> next_in_norm;
+    bool capture_failed = false;
+
+    static void on_capture(void* ctx,
+                           const metal::SegmentCaptureView& view) noexcept {
+      auto* self = static_cast<DecoderCapture*>(ctx);
+      try {
+        const std::scoped_lock lock(self->mu);
+        self->token_count = view.token_count;
+        self->hidden_cols = view.primary_cols;
+        self->capture_layer = view.decoder_capture_layer;
+        self->final_out.assign(view.primary_output.begin(),
+                               view.primary_output.end());
+        self->layer_in.assign(view.decoder_layer_input_bf16.begin(),
+                              view.decoder_layer_input_bf16.end());
+        self->layer_in_norm.assign(view.decoder_layer_input_norm_bf16.begin(),
+                                   view.decoder_layer_input_norm_bf16.end());
+        self->layer_post_attn_res.assign(
+            view.decoder_layer_post_attn_residual_bf16.begin(),
+            view.decoder_layer_post_attn_residual_bf16.end());
+        self->layer_ffn_norm.assign(view.decoder_layer_ffn_norm_bf16.begin(),
+                                    view.decoder_layer_ffn_norm_bf16.end());
+        self->layer_out.assign(view.decoder_layer_output_bf16.begin(),
+                               view.decoder_layer_output_bf16.end());
+        self->next_in_norm.assign(
+            view.decoder_next_layer_input_norm_bf16.begin(),
+            view.decoder_next_layer_input_norm_bf16.end());
+      } catch (...) {
+        self->capture_failed = true;
+      }
+    }
+  };
+
+  struct PreparedDecoderCase {
+    std::string plan_id;
+    bool reused_plan = false;
+    std::uint32_t prepared_assets = 0;
+    std::uint32_t layer_count = 0;
+    std::uint64_t scratch_metal_bytes = 0;
+    std::uint64_t kv_state_bytes = 0;
+    std::uint64_t cmd_alloc_bytes = 0;
+    std::uint64_t steady_metal_bytes = 0;
+    std::shared_ptr<const runtime::PreparedModel> prepared;
+    std::shared_ptr<metal::DecoderStackRunner> runner;
+    std::shared_ptr<metal::MetalCacheRuntime> cache_rt;
+    std::unique_ptr<DecoderCapture> cap;
+  };
+
+  struct CaseSpec {
+    std::uint32_t layers = 0;
+    metal::DecoderResidualMode residual_mode =
+        metal::DecoderResidualMode::kDefault;
+    std::uint32_t layers_per_cb = 0;
+    metal::AttentionDecodeMode dec_mode = metal::AttentionDecodeMode::kDefault;
+    std::uint32_t split_parts = 0;
+    std::uint32_t capture_layer = UINT32_MAX;
+    std::uint32_t max_context = 256;
+    std::uint64_t cache_budget = 512ULL << 20U;
+    bool reopen_only = false;
+  };
+
+  auto prepare_case = [&](const CaseSpec& cs) -> Result<PreparedDecoderCase> {
+    metal::MetalExecutionOptions exec_opts{};
+    exec_opts.execution_scope = metal::ExecutionScope::kDecoderStack;
+    exec_opts.decoder_layer_count = cs.layers;
+    exec_opts.decoder_residual_mode = cs.residual_mode;
+    exec_opts.decoder_layers_per_command_buffer = cs.layers_per_cb;
+    exec_opts.attention_decode_mode = cs.dec_mode;
+    exec_opts.split_kv_partitions = cs.split_parts;
+    exec_opts.kv_cache_encoding = Encoding::kBF16;
+    exec_opts.kv_cache_access = runtime::CacheStorageAccess::kPrivateGpu;
+    exec_opts.share_decoder_output_buffer = true;
+    exec_opts.diagnostic_segment = metal::DiagnosticSegment::kDecoderStack;
+    exec_opts.diagnostic_capture_layer = cs.capture_layer;
+
+    auto metal_impl = metal::make_metal_execution(exec_opts);
+    runtime::ExecutionRegistry reg;
+    reg.add(metal_impl);
+
+    runtime::WorkloadSettings settings{};
+    settings.worker_limit = 4;
+    settings.reserved_sessions = 4;
+    settings.max_batch_tokens = 128;
+    settings.max_context_tokens = cs.max_context;
+    settings.cache_budget_bytes = cs.cache_budget;
+    settings.ane_prefill = runtime::AnePrefillPolicy::kDisabled;
+    settings.diagnostic_mode = true;
+
+    const std::stop_source stop;
+    std::optional<runtime::ExecutionPlan> plan;
+    bool reused_plan = false;
+    std::uint32_t prepared_assets = 0;
+    if (cs.reopen_only) {
+      auto loaded = runtime::load_active_configuration(
+          store, resolved, dev, reg, false, stop.get_token(),
+          prepared_tok->resources());
+      if (!loaded) return std::unexpected(loaded.error());
+      reused_plan = true;
+      plan = std::move(*loaded);
+    } else {
+      auto cfg =
+          runtime::configure_model(store, resolved, dev, reg, settings,
+                                   stop.get_token(), prepared_tok->resources());
+      if (!cfg || !cfg->plan.has_value()) {
+        return internal::fail(Stage::kPlanning, ErrorCode::kInconsistent,
+                              cfg ? cfg->readiness.detail
+                                  : std::string(cfg.error().detail.view()));
+      }
+      reused_plan = cfg->reused_plan;
+      prepared_assets = cfg->program_assets_prepared;
+      plan = std::move(*cfg->plan);
+    }
+
+    runtime::ReservationLedger ledger(dev.unified_memory_bytes,
+                                      dev.recommended_max_working_set);
+    const runtime::Assessment a =
+        runtime::assess(*plan, resolved, dev, reg, ledger);
+    if (a.status != runtime::Assessment::Status::kEligible ||
+        !a.plan.has_value()) {
+      return internal::fail(
+          Stage::kPlanning, ErrorCode::kInconsistent,
+          a.reasons.empty() ? "assess failed" : a.reasons.front().message);
+    }
+    auto res = ledger.reserve(*a.plan);
+    if (!res) return std::unexpected(res.error());
+    auto prep = runtime::prepare(resolved, *a.plan, std::move(*res),
+                                 *metal_impl, store, stop.get_token());
+    if (!prep) return std::unexpected(prep.error());
+
+    auto cap = std::make_unique<DecoderCapture>();
+    metal::MetalExecutorOptions eopts{};
+    eopts.capture_sink = metal::SegmentCaptureSink{
+        .ctx = cap.get(),
+        .on_capture = &DecoderCapture::on_capture,
+    };
+    auto runner = metal::DecoderStackRunner::create(*prep, eopts);
+    if (!runner) return std::unexpected(runner.error());
+    auto crt = metal::MetalCacheRuntime::create(*prep);
+    if (!crt) return std::unexpected(crt.error());
+
+    std::uint64_t alloc_sum = 0;
+    for (std::uint64_t v :
+         metal::detail::query_decoder_runner_allocator_sizes(**runner)) {
+      alloc_sum += v;
+    }
+
+    return PreparedDecoderCase{
+        .plan_id = std::string(plan->plan_id()),
+        .reused_plan = reused_plan,
+        .prepared_assets = prepared_assets,
+        .layer_count = (*runner)->layer_count(),
+        .scratch_metal_bytes = a.plan->scratch_layout().total_metal_bytes,
+        .kv_state_bytes = (*prep)->state_pool_bytes(),
+        .cmd_alloc_bytes = alloc_sum,
+        .steady_metal_bytes = a.plan->estimate().metal_steady_bytes,
+        .prepared = std::move(*prep),
+        .runner = std::move(*runner),
+        .cache_rt = std::move(*crt),
+        .cap = std::move(cap),
+    };
+  };
+
+  auto run_rows = [&](const PreparedDecoderCase& pc,
+                      runtime::ExecutionPhase phase,
+                      std::span<const metal::DecoderStackRow> rows,
+                      std::vector<std::byte>& out_buf) -> bool {
+    std::uint32_t total = 0;
+    for (const auto& r : rows) total += r.valid_tokens;
+    out_buf.resize(static_cast<std::size_t>(total) *
+                   static_cast<std::size_t>(resolved.hidden_size) * 2U);
+    metal::DecoderStackRequest req{};
+    req.phase = phase;
+    req.rows = rows;
+    req.output_bf16 = out_buf;
+    auto st = pc.runner->execute(req);
+    if (!st) {
+      std::cerr << "decoder oracle execute failed: " << st.error().detail
+                << "\n";
+      return false;
+    }
+    return !pc.cap->capture_failed;
+  };
+
+  struct KvGatherSpec {
+    std::uint32_t count = 0;
+    std::span<const std::uint32_t> pages;
+    std::span<const std::uint32_t> layers;
+  };
+  auto gather_layers_kv = [&](const PreparedDecoderCase& pc,
+                              const KvGatherSpec& req,
+                              const fs::path& dir) -> bool {
+    const auto& planes = pc.prepared->cache_planes();
+    std::vector<std::uint32_t> pg0_indices;
+    std::uint64_t row_bytes_all = 0;
+    for (std::uint32_t i = 0; i < planes.size(); ++i) {
+      if (planes[i].physical_group_id == 0U) {
+        pg0_indices.push_back(i);
+        row_bytes_all += planes[i].row_stride_bytes;
+      }
+    }
+    if (pg0_indices.empty() || row_bytes_all == 0ULL) return false;
+    const std::uint64_t slot_cap = pc.cache_rt->staging_slot_capacity_bytes(0);
+    const std::uint32_t chunk_cap = static_cast<std::uint32_t>(
+        std::max<std::uint64_t>(1ULL, slot_cap / row_bytes_all));
+
+    std::map<std::uint32_t, std::vector<std::byte>> k_out;
+    std::map<std::uint32_t, std::vector<std::byte>> v_out;
+    for (const std::uint32_t l : req.layers) {
+      const std::size_t kpi = static_cast<std::size_t>(l) * 2U;
+      const std::size_t vpi = kpi + 1U;
+      if (vpi >= pg0_indices.size()) return false;
+      const auto& kp = planes[pg0_indices[kpi]];
+      const auto& vp = planes[pg0_indices[vpi]];
+      k_out[l].resize(static_cast<std::size_t>(req.count) *
+                      kp.row_stride_bytes);
+      v_out[l].resize(static_cast<std::size_t>(req.count) *
+                      vp.row_stride_bytes);
+    }
+
+    for (std::uint32_t start = 0; start < req.count;) {
+      const std::uint32_t take = std::min(chunk_cap, req.count - start);
+      const std::uint64_t bytes = row_bytes_all * take;
+      auto lease = pc.cache_rt->acquire_staging_lease(bytes);
+      if (!lease) return false;
+      metal::CacheTransferDescriptor td{};
+      td.op = metal::CacheTransferDescriptor::Op::kPagedGather;
+      td.physical_group_id = 0U;
+      td.start_token = start;
+      td.valid_tokens = take;
+      td.page_table_base_logical_page = 0;
+      td.page_table = req.pages;
+      td.staging_slot = lease->slot_index();
+      td.staging_byte_length = bytes;
+      if (!pc.cache_rt->execute_transfers(std::span(&td, 1)).has_value()) {
+        return false;
+      }
+      const std::byte* base = lease->bytes().data();
+      std::vector<std::size_t> plane_offsets(pg0_indices.size(), 0);
+      std::size_t off = 0;
+      for (std::size_t pi = 0; pi < pg0_indices.size(); ++pi) {
+        plane_offsets[pi] = off;
+        off += static_cast<std::size_t>(take) *
+               planes[pg0_indices[pi]].row_stride_bytes;
+      }
+      for (const std::uint32_t l : req.layers) {
+        const std::size_t kpi = static_cast<std::size_t>(l) * 2U;
+        const std::size_t vpi = kpi + 1U;
+        const std::uint64_t krb = planes[pg0_indices[kpi]].row_stride_bytes;
+        const std::uint64_t vrb = planes[pg0_indices[vpi]].row_stride_bytes;
+        std::memcpy(k_out[l].data() + static_cast<std::size_t>(start) * krb,
+                    base + plane_offsets[kpi],
+                    static_cast<std::size_t>(take) * krb);
+        std::memcpy(v_out[l].data() + static_cast<std::size_t>(start) * vrb,
+                    base + plane_offsets[vpi],
+                    static_cast<std::size_t>(take) * vrb);
+      }
+      start += take;
+    }
+
+    for (const std::uint32_t l : req.layers) {
+      if (!write_bin(dir / ("layer" + std::to_string(l) + "_k_cache.bin"),
+                     k_out[l]) ||
+          !write_bin(dir / ("layer" + std::to_string(l) + "_v_cache.bin"),
+                     v_out[l])) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const std::vector<std::uint32_t> seq_37 = {
+      151644, 872,  198,  3838, 374,  279,  220,   17,   15,  15,
+      339,    315,  9338, 323,  1246, 1558, 432,   1671, 304, 5484,
+      11,     198,  785,  6864, 374,  459,  220,   19,   15,  11,
+      481,    5707, 389,  279,  1495, 30,   151645};
+  const std::vector<std::uint32_t> dec_4 = {198, 151644, 77091, 198};
+  std::vector<std::uint32_t> seq_40(seq_37.begin(), seq_37.begin() + 36);
+  seq_40.insert(seq_40.end(), dec_4.begin(), dec_4.end());
+
+  std::uint32_t exported = 0;
+  std::vector<std::string> mem_entries;
+
+  auto export_prefill = [&](const std::string& name, const CaseSpec& cs,
+                            std::span<const std::uint32_t> kv_layers,
+                            std::string* out_plan_id = nullptr) -> bool {
+    auto pc = prepare_case(cs);
+    if (!pc) {
+      std::cerr << name << " prepare failed: " << pc.error().detail << "\n";
+      return false;
+    }
+    if (out_plan_id != nullptr) *out_plan_id = pc->plan_id;
+    const std::vector<std::uint32_t> pages = {0, 1, 2};
+    metal::DecoderStackRow r{};
+    r.turn_id = 1;
+    r.slot_index = 0;
+    r.backing_id = 1;
+    r.start_position = 0;
+    r.valid_tokens = static_cast<std::uint32_t>(seq_37.size());
+    r.padded_tokens = r.valid_tokens;
+    r.page_table = pages;
+    r.page_table_version = 1;
+    r.input_tokens = seq_37;
+    std::vector<std::byte> out_buf;
+    if (!run_rows(*pc, runtime::ExecutionPhase::kPrefill, std::span(&r, 1),
+                  out_buf)) {
+      return false;
+    }
+    const fs::path dir = opt.export_dir / name;
+    fs::create_directories(dir);
+    if (!write_bin(dir / "final_hidden.bin", out_buf)) return false;
+    if (!pc->cap->layer_in.empty()) {
+      if (!write_bin(dir / "probe_layer_in.bin", pc->cap->layer_in) ||
+          !write_bin(dir / "probe_layer_in_norm.bin", pc->cap->layer_in_norm) ||
+          !write_bin(dir / "probe_layer_post_attn_res.bin",
+                     pc->cap->layer_post_attn_res) ||
+          !write_bin(dir / "probe_layer_ffn_norm.bin",
+                     pc->cap->layer_ffn_norm) ||
+          !write_bin(dir / "probe_layer_out.bin", pc->cap->layer_out)) {
+        return false;
+      }
+      if (!pc->cap->next_in_norm.empty()) {
+        if (!write_bin(dir / "probe_next_in_norm.bin", pc->cap->next_in_norm)) {
+          return false;
+        }
+      }
+    }
+    if (!gather_layers_kv(
+            *pc,
+            KvGatherSpec{.count = static_cast<std::uint32_t>(seq_37.size()),
+                         .pages = pages,
+                         .layers = kv_layers},
+            dir)) {
+      return false;
+    }
+    std::ofstream mf(dir / "meta.json");
+    mf << "{\"case\":\"" << name << "\",\"kind\":\"prefill\","
+       << "\"layers\":" << pc->layer_count << ","
+       << "\"residual_mode\":\""
+       << metal::decoder_residual_mode_name(cs.residual_mode) << "\","
+       << "\"layers_per_cb\":" << cs.layers_per_cb << ","
+       << "\"capture_layer\":"
+       << (cs.capture_layer < pc->layer_count ? std::to_string(cs.capture_layer)
+                                              : "null")
+       << ",\"has_next_norm\":"
+       << (!pc->cap->next_in_norm.empty() ? "true" : "false") << ","
+       << "\"kv_layers\":" << format_u32_list(kv_layers) << ","
+       << "\"plan_id\":\"" << pc->plan_id << "\","
+       << "\"reused_plan\":" << (pc->reused_plan ? "true" : "false") << ","
+       << "\"prepared_assets\":" << pc->prepared_assets << ","
+       << "\"tokens\":" << format_u32_list(seq_37) << "}\n";
+    mem_entries.push_back(
+        "{\"case\":\"" + name +
+        "\",\"layers\":" + std::to_string(pc->layer_count) +
+        ",\"scratch_metal_bytes\":" + std::to_string(pc->scratch_metal_bytes) +
+        ",\"kv_state_bytes\":" + std::to_string(pc->kv_state_bytes) +
+        ",\"cmd_alloc_bytes\":" + std::to_string(pc->cmd_alloc_bytes) +
+        ",\"steady_metal_bytes\":" + std::to_string(pc->steady_metal_bytes) +
+        "}");
+    ++exported;
+    return true;
+  };
+
+  auto export_resumed_decode =
+      [&](const std::string& name, const CaseSpec& cs,
+          std::span<const std::uint32_t> kv_layers) -> bool {
+    auto pc = prepare_case(cs);
+    if (!pc) {
+      std::cerr << name << " prepare failed: " << pc.error().detail << "\n";
+      return false;
+    }
+    const std::vector<std::uint32_t> pages = {0, 1, 2};
+    std::vector<std::byte> all_out;
+    std::vector<std::byte> all_post_attn;
+    std::vector<std::byte> all_ffn_norm;
+    std::vector<std::byte> all_layer_out;
+    std::vector<std::byte> all_next_norm;
+    auto append_cap = [&](const std::vector<std::byte>& out_buf) {
+      all_out.insert(all_out.end(), out_buf.begin(), out_buf.end());
+      all_post_attn.insert(all_post_attn.end(),
+                           pc->cap->layer_post_attn_res.begin(),
+                           pc->cap->layer_post_attn_res.end());
+      all_ffn_norm.insert(all_ffn_norm.end(), pc->cap->layer_ffn_norm.begin(),
+                          pc->cap->layer_ffn_norm.end());
+      all_layer_out.insert(all_layer_out.end(), pc->cap->layer_out.begin(),
+                           pc->cap->layer_out.end());
+      all_next_norm.insert(all_next_norm.end(), pc->cap->next_in_norm.begin(),
+                           pc->cap->next_in_norm.end());
+    };
+
+    std::uint32_t pos = 0;
+    std::uint64_t pt_ver = 1;
+    for (const std::uint32_t len : {11U, 17U, 8U}) {
+      metal::DecoderStackRow r{};
+      r.turn_id = 1;
+      r.slot_index = 0;
+      r.backing_id = 1;
+      r.start_position = pos;
+      r.valid_tokens = len;
+      r.padded_tokens = len;
+      r.page_table = pages;
+      r.page_table_version = pt_ver++;
+      r.input_tokens = std::span(seq_40.data() + pos, len);
+      std::vector<std::byte> out_buf;
+      if (!run_rows(*pc, runtime::ExecutionPhase::kPrefill, std::span(&r, 1),
+                    out_buf)) {
+        return false;
+      }
+      append_cap(out_buf);
+      pos += len;
+    }
+    for (std::uint32_t d = 0; d < 4U; ++d) {
+      const std::uint32_t tok = seq_40[pos];
+      metal::DecoderStackRow r{};
+      r.turn_id = 1;
+      r.slot_index = 0;
+      r.backing_id = 1;
+      r.start_position = pos;
+      r.valid_tokens = 1;
+      r.padded_tokens = 1;
+      r.page_table = pages;
+      r.page_table_version = pt_ver++;
+      r.input_tokens = std::span(&tok, 1);
+      std::vector<std::byte> out_buf;
+      if (!run_rows(*pc, runtime::ExecutionPhase::kDecode, std::span(&r, 1),
+                    out_buf)) {
+        return false;
+      }
+      append_cap(out_buf);
+      ++pos;
+    }
+
+    const fs::path dir = opt.export_dir / name;
+    fs::create_directories(dir);
+    if (!write_bin(dir / "final_hidden.bin", all_out)) return false;
+    if (!all_post_attn.empty()) {
+      if (!write_bin(dir / "probe_layer_post_attn_res.bin", all_post_attn) ||
+          !write_bin(dir / "probe_layer_ffn_norm.bin", all_ffn_norm) ||
+          !write_bin(dir / "probe_layer_out.bin", all_layer_out)) {
+        return false;
+      }
+      if (!all_next_norm.empty()) {
+        if (!write_bin(dir / "probe_next_in_norm.bin", all_next_norm)) {
+          return false;
+        }
+      }
+    }
+    if (!gather_layers_kv(
+            *pc,
+            KvGatherSpec{.count = static_cast<std::uint32_t>(seq_40.size()),
+                         .pages = pages,
+                         .layers = kv_layers},
+            dir)) {
+      return false;
+    }
+    std::ofstream mf(dir / "meta.json");
+    mf << "{\"case\":\"" << name << "\",\"kind\":\"resumed_decode\","
+       << "\"layers\":" << pc->layer_count << ","
+       << "\"residual_mode\":\""
+       << metal::decoder_residual_mode_name(cs.residual_mode) << "\","
+       << "\"layers_per_cb\":" << cs.layers_per_cb << ","
+       << "\"capture_layer\":"
+       << (cs.capture_layer < pc->layer_count ? std::to_string(cs.capture_layer)
+                                              : "null")
+       << ",\"has_next_norm\":" << (!all_next_norm.empty() ? "true" : "false")
+       << ",\"kv_layers\":" << format_u32_list(kv_layers) << ","
+       << "\"tokens\":" << format_u32_list(seq_40) << "}\n";
+    ++exported;
+    return true;
+  };
+
+  if (opt.long_decode_tokens_file.empty()) {
+    const std::array<std::uint32_t, 1> kv_l0 = {0U};
+    const std::array<std::uint32_t, 2> kv_l01 = {0U, 1U};
+    const std::array<std::uint32_t, 3> kv_l28 = {0U, 13U, 27U};
+
+    // Milestone 1: 1 layer (layer 0).
+    if (!export_prefill(
+            "m1_l1_prefill_standalone",
+            {.layers = 1,
+             .residual_mode = metal::DecoderResidualMode::kStandalone,
+             .capture_layer = 0},
+            kv_l0) ||
+        !export_prefill(
+            "m1_l1_prefill_fused_rms",
+            {.layers = 1,
+             .residual_mode = metal::DecoderResidualMode::kFusedResidualRmsNorm,
+             .capture_layer = 0},
+            kv_l0) ||
+        !export_prefill(
+            "m1_l1_prefill_fused_proj",
+            {.layers = 1,
+             .residual_mode =
+                 metal::DecoderResidualMode::kFusedProjectionResidual,
+             .capture_layer = 0},
+            kv_l0) ||
+        !export_resumed_decode(
+            "m1_l1_resumed_decode",
+            {.layers = 1,
+             .residual_mode = metal::DecoderResidualMode::kFusedResidualRmsNorm,
+             .dec_mode = metal::AttentionDecodeMode::kSinglePass,
+             .capture_layer = 0},
+            kv_l0)) {
+      return 1;
+    }
+
+    // Milestone 2: 2 adjacent layers (layers 0..1).
+    if (!export_prefill(
+            "m2_l2_prefill_standalone",
+            {.layers = 2,
+             .residual_mode = metal::DecoderResidualMode::kStandalone,
+             .capture_layer = 0},
+            kv_l01) ||
+        !export_prefill(
+            "m2_l2_prefill_fused_rms",
+            {.layers = 2,
+             .residual_mode = metal::DecoderResidualMode::kFusedResidualRmsNorm,
+             .capture_layer = 0},
+            kv_l01) ||
+        !export_prefill(
+            "m2_l2_prefill_fused_proj",
+            {.layers = 2,
+             .residual_mode =
+                 metal::DecoderResidualMode::kFusedProjectionResidual,
+             .capture_layer = 0},
+            kv_l01) ||
+        !export_resumed_decode(
+            "m2_l2_resumed_decode",
+            {.layers = 2,
+             .residual_mode = metal::DecoderResidualMode::kFusedResidualRmsNorm,
+             .dec_mode = metal::AttentionDecodeMode::kSinglePass,
+             .capture_layer = 0},
+            kv_l01)) {
+      return 1;
+    }
+
+    // Milestone 3: All 28 resolved layers (decoder_layer_count = 0 -> 28).
+    std::string default_plan_id;
+    if (!export_prefill(
+            "m3_l28_prefill_standalone",
+            {.layers = 0,
+             .residual_mode = metal::DecoderResidualMode::kStandalone,
+             .capture_layer = 27},
+            kv_l28) ||
+        !export_prefill(
+            "m3_l28_prefill_fused_rms",
+            {.layers = 0,
+             .residual_mode = metal::DecoderResidualMode::kFusedResidualRmsNorm,
+             .capture_layer = 27},
+            kv_l28) ||
+        !export_prefill(
+            "m3_l28_prefill_fused_proj",
+            {.layers = 0,
+             .residual_mode =
+                 metal::DecoderResidualMode::kFusedProjectionResidual,
+             .capture_layer = 27},
+            kv_l28) ||
+        !export_prefill(
+            "m3_l28_prefill_cb4",
+            {.layers = 0,
+             .residual_mode = metal::DecoderResidualMode::kFusedResidualRmsNorm,
+             .layers_per_cb = 4,
+             .capture_layer = 27},
+            kv_l28) ||
+        !export_resumed_decode(
+            "m3_l28_resumed_decode_single",
+            {.layers = 0,
+             .residual_mode = metal::DecoderResidualMode::kFusedResidualRmsNorm,
+             .dec_mode = metal::AttentionDecodeMode::kSinglePass,
+             .capture_layer = 27},
+            kv_l28) ||
+        !export_resumed_decode(
+            "m3_l28_resumed_decode_split_kv",
+            {.layers = 0,
+             .residual_mode = metal::DecoderResidualMode::kFusedResidualRmsNorm,
+             .dec_mode = metal::AttentionDecodeMode::kSplitKv,
+             .split_parts = 4,
+             .capture_layer = 27},
+            kv_l28) ||
+        !export_prefill("m3_l28_prefill_default",
+                        {.layers = 0,
+                         .residual_mode = metal::DecoderResidualMode::kDefault,
+                         .capture_layer = UINT32_MAX},
+                        kv_l28, &default_plan_id) ||
+        !export_prefill("m3_l28_reopen_persisted_plan",
+                        {.layers = 0,
+                         .residual_mode = metal::DecoderResidualMode::kDefault,
+                         .capture_layer = UINT32_MAX,
+                         .reopen_only = true},
+                        kv_l28)) {
+      return 1;
+    }
+
+    std::ofstream memf(opt.export_dir / "memory_stats.json");
+    memf << "[\n";
+    for (std::size_t i = 0; i < mem_entries.size(); ++i) {
+      memf << "  " << mem_entries[i] << (i + 1U < mem_entries.size() ? "," : "")
+           << "\n";
+    }
+    memf << "]\n";
+  } else {
+    // Long-context 28-layer prefill + decode from populated history.
+    std::ifstream tf(opt.long_decode_tokens_file);
+    if (!tf) {
+      std::cerr << "failed to open --long-decode-tokens-file: "
+                << opt.long_decode_tokens_file << "\n";
+      return 1;
+    }
+    const std::string raw((std::istreambuf_iterator<char>(tf)), {});
+    std::string_view sv(raw);
+    if (const std::size_t kp = sv.find("\"tokens\"");
+        kp != std::string_view::npos) {
+      const std::size_t lb = sv.find('[', kp);
+      const std::size_t rb = (lb != std::string_view::npos)
+                                 ? sv.find(']', lb)
+                                 : std::string_view::npos;
+      if (lb == std::string_view::npos || rb == std::string_view::npos) {
+        return 1;
+      }
+      sv = sv.substr(lb + 1, rb - lb - 1);
+    }
+    std::vector<std::uint32_t> long_tokens;
+    for (std::size_t i = 0; i < sv.size();) {
+      while (i < sv.size() &&
+             !std::isdigit(static_cast<unsigned char>(sv[i]))) {
+        ++i;
+      }
+      if (i >= sv.size()) break;
+      std::uint64_t val = 0;
+      while (i < sv.size() && std::isdigit(static_cast<unsigned char>(sv[i]))) {
+        val = val * 10ULL + static_cast<std::uint64_t>(sv[i] - '0');
+        ++i;
+      }
+      long_tokens.push_back(static_cast<std::uint32_t>(val));
+    }
+    if (long_tokens.size() < 2U) return 1;
+    const auto n_total = static_cast<std::uint32_t>(long_tokens.size());
+    const std::uint32_t n_prefill = n_total - 1U;
+    const std::uint32_t max_ctx =
+        std::max<std::uint32_t>(4608U, n_total + 512U);
+    const std::uint32_t total_pages = (n_total + 15U) / 16U;
+    std::vector<std::uint32_t> all_pages(total_pages);
+    for (std::uint32_t p = 0; p < total_pages; ++p) all_pages[p] = p;
+    const std::array<std::uint32_t, 3> kv_l28 = {0U, 13U, 27U};
+
+    auto export_long = [&](const std::string& name,
+                           metal::AttentionDecodeMode dm_mode,
+                           std::uint32_t sp) -> bool {
+      auto pc = prepare_case(CaseSpec{
+          .layers = 0,
+          .residual_mode = metal::DecoderResidualMode::kDefault,
+          .dec_mode = dm_mode,
+          .split_parts = sp,
+          .capture_layer = UINT32_MAX,
+          .max_context = max_ctx,
+          .cache_budget = 2ULL << 30U,
+      });
+      if (!pc) {
+        std::cerr << name << " prepare failed: " << pc.error().detail << "\n";
+        return false;
+      }
+      std::vector<std::byte> all_out;
+      std::uint64_t pt_ver = 1;
+      for (std::uint32_t start = 0; start < n_prefill; start += 128U) {
+        const std::uint32_t len =
+            std::min<std::uint32_t>(128U, n_prefill - start);
+        const std::uint32_t pages_needed = (start + len + 15U) / 16U;
+        metal::DecoderStackRow r{};
+        r.turn_id = 1;
+        r.slot_index = 0;
+        r.backing_id = 1;
+        r.start_position = start;
+        r.valid_tokens = len;
+        r.padded_tokens = len;
+        r.page_table = std::span(all_pages.data(), pages_needed);
+        r.page_table_version = pt_ver++;
+        r.input_tokens = std::span(long_tokens.data() + start, len);
+        std::vector<std::byte> out_buf;
+        if (!run_rows(*pc, runtime::ExecutionPhase::kPrefill, std::span(&r, 1),
+                      out_buf)) {
+          return false;
+        }
+        all_out.insert(all_out.end(), out_buf.begin(), out_buf.end());
+      }
+      {
+        const std::uint32_t tok = long_tokens[n_prefill];
+        metal::DecoderStackRow r{};
+        r.turn_id = 1;
+        r.slot_index = 0;
+        r.backing_id = 1;
+        r.start_position = n_prefill;
+        r.valid_tokens = 1;
+        r.padded_tokens = 1;
+        r.page_table = all_pages;
+        r.page_table_version = pt_ver++;
+        r.input_tokens = std::span(&tok, 1);
+        std::vector<std::byte> out_buf;
+        if (!run_rows(*pc, runtime::ExecutionPhase::kDecode, std::span(&r, 1),
+                      out_buf)) {
+          return false;
+        }
+        all_out.insert(all_out.end(), out_buf.begin(), out_buf.end());
+      }
+      const fs::path dir = opt.export_dir / name;
+      fs::create_directories(dir);
+      if (!write_bin(dir / "final_hidden.bin", all_out)) return false;
+      if (!gather_layers_kv(
+              *pc,
+              KvGatherSpec{
+                  .count = n_total, .pages = all_pages, .layers = kv_l28},
+              dir)) {
+        return false;
+      }
+      std::ofstream mf(dir / "meta.json");
+      mf << "{\"case\":\"" << name << "\",\"kind\":\"long_decode\","
+         << "\"layers\":" << pc->layer_count << ",\"kv_layers\":[0,13,27],"
+         << "\"tokens\":" << format_u32_list(long_tokens) << "}\n";
+      ++exported;
+      return true;
+    };
+
+    if (!export_long("m3_l28_long_decode_single",
+                     metal::AttentionDecodeMode::kSinglePass, 0) ||
+        !export_long("m3_l28_long_decode_split_kv",
+                     metal::AttentionDecodeMode::kSplitKv, 16)) {
+      return 1;
+    }
+  }
+
+  std::cout << "decoder_oracle_suite: exported " << exported << " cases to "
+            << opt.export_dir << "\n";
   return 0;
 }
 

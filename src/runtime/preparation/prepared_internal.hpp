@@ -52,6 +52,12 @@ struct PreparedModel::State {
   mutable std::mutex drain_mutex;
   mutable std::condition_variable drain_cv;
 
+  // Opaque coherent mutable execution state shared across Metal executors and
+  // runners bound to this PreparedModel (initialized lazily under
+  // `metal_execution_mutex`, destroyed with `PreparedModel::State`).
+  mutable std::mutex metal_execution_mutex;
+  mutable std::shared_ptr<void> metal_execution_state;
+
   ~State() {
     for (MTL::Buffer* buffer : buffers) {
       buffer->release();

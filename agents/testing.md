@@ -53,15 +53,60 @@ static analysis for each preset. Report the commands, results and gaps.
 
 ## Inference validation
 
-Inference validation uses an established external engine such as vLLM. Match
-weights, tokenizer, inputs, chat template, precision, and generation settings.
-Compare logits or probabilities when exposed; define tolerances for the actual
-outputs. Deterministic generation does not guarantee exact agreement across engines.
-See [oracle layout](../tests/oracle/README.md).
+Use an established external engine and the same weights, tokenizer, template,
+input IDs, positions, cache history, precision and generation settings. Record
+the model revision, engine version, device, chunking and paths exercised. Run
+comparisons offline from the serving path. Keep numerical checks and captures
+out of Release and performance builds. See [oracle layout](../tests/oracle/README.md).
 
-Do not create a CPU inference backend or parallel CPU implementations of kernels.
-Oracle checks are separate from ordinary builds and require a running reference
-engine and model. Report missing GPU/oracle access to the user as missing coverage.
+Keep three questions separate.
+
+- **Kernel correctness.** Compare an individual operation on identical inputs
+  and history against its external counterpart. Enforce the operation's frozen
+  shape, finiteness, pointwise, relative L2 and cosine requirements. Never
+  implement a parallel CPU reference.
+- **Execution correctness.** Require cache isolation, position and visibility
+  semantics, copy-on-write preservation, batch ordering, safe lifetimes and
+  plan reopen parity. Require exact results where arithmetic order and
+  precision are preserved.
+- **Oracle alignment.** Score next-token distributions. Intermediate
+  activations, residuals and KV values from independently accumulated histories
+  are diagnostic only. Use them to localize failures and understand drift.
+  They never decide alignment or excuse an output failure.
+
+### Frozen Qwen3-0.6B BF16 alignment criteria
+
+Use stock MLX-LM with 128-token prefill chunks as the reference. Measure its
+self-agreement on the same corpus with 64-token chunks, holding everything
+else fixed. Feed identical tokens at every position, including decode. Score
+raw logits before sampling, filtering or temperature scaling. For a decoder-only
+comparison, apply the same MLX-LM final normalization and vocabulary projection
+to both outputs and label the result decoder-only. Full inference acceptance
+requires the native output path.
+
+| Measure | Required result |
+| --- | --- |
+| Top-1 agreement where the reference's two highest logits differ by at least 1 | 100% |
+| Overall top-1 agreement | At least MLX-LM self-agreement minus 0.5 percentage points |
+| Mean Jensen-Shannon divergence | ≤ 0.001 nats |
+| 99th percentile Jensen-Shannon divergence | ≤ 0.005 nats |
+| Mean next-token negative log-likelihood increase over the reference | ≤ 0.01 nats per token |
+
+Use the lowest token ID to break exact ties. Compute Jensen-Shannon divergence
+over the full vocabulary with equal mixture weights and natural logs. Pool
+positions across the corpus separately for each execution path. Use the linear
+99th percentile and compare unrounded values. For negative log-likelihood,
+score the actual next input token and omit the final row of each sequence.
+Keep every row for the other four measures. Report counts, including confident
+disagreements, and break down results by workload and phase.
+
+Freeze the corpus manifest, paths, comparator and limits before evaluation.
+Keep calibration inputs separate from held-out evaluation. Require all five
+criteria on each path. Fail on missing cases, mismatched inputs, invalid
+shapes, non-finite results or an empty required population. Preserve failures
+and return a nonzero exit status. Any change to the criteria requires explicit
+agreement and a new held-out run. Report missing GPU or oracle access as
+missing coverage.
 
 ## CI and pushing
 
