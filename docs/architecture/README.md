@@ -47,6 +47,9 @@ encoding, paged prefill and decode, and split-KV reduction.
 See [metal-decoder](metal-decoder.md) for residual connections, cross-layer
 fusion, activation reuse and submission of the decoder stack.
 
+See [metal-output-and-sampling](metal-output-and-sampling.md) for vocabulary
+projection, GPU token selection and the generation loop.
+
 | Boundary | Responsibility |
 | --- | --- |
 | `include/metallm/`, `src/` | Native C++23 library interface, inference, and execution |

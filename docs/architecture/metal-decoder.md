@@ -103,6 +103,8 @@ flowchart TD
     step --> result
 ```
 
+The [output program](metal-output-and-sampling.md) consumes the final
+normalized row and returns the selected ID for each prediction.
 One command buffer covers the stack by default. A prepared grouping can
 divide it across command buffers with explicit GPU dependencies. The CPU
 submits the group without waiting between layers. Chunk size controls how

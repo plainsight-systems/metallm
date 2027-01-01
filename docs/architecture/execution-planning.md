@@ -34,6 +34,21 @@ limits. The **load plan** answers whether those resources fit on this Mac
 alongside the other loaded models. Unloading another model changes the
 capacity available for a reservation. The execution schedule stays valid.
 
+### Shared execution and model configuration
+
+The framework owns batching, state lifetimes, sampling policy and completion
+across model families. Each model adapter describes the computation and
+binds checkpoint tensors. A new model with the same operations can use
+the existing [Metal kernels](metal-execution-runtime.md#default-kernel-coverage).
+A new operation requires an implementation of its semantics.
+
+Configuration specializes the plan for the resolved graph, precision,
+installed device and workload limits. Kernel compatibility follows the
+operation contract. Reusing a tuning decision also requires matching the
+geometry, layout, device and measured workload range. For example, two
+models can share a [top-k reduction](metal-output-and-sampling.md#exact-block-selection)
+while using different vocabulary projection kernels and weight bindings.
+
 ### Interfaces and ownership
 
 | Owner | Inputs and result | Responsibility |

@@ -95,9 +95,9 @@ the selected consumers share it and the measured workload benefits.
 - **Attention output and down projections.** A projection can add the
   [residual](metal-decoder.md#residuals-and-fusion) in its final write when
   the selected path preserves rounding and every consumer of the projection.
-- **Vocabulary.** Project the final hidden row for each sequence needing
-  a prediction. The GPU consumes the logits for sampling. A request with
-  reusable logits can skip projection.
+- **Vocabulary.** Project the final normalized row for each sequence needing
+  fresh logits. [GPU selection](metal-output-and-sampling.md) also accepts
+  retained logits from an exact prefix hit.
 
 The [memory layout](memory-management.md#scratch-and-accelerator-handoffs)
 covers every permitted variant. A fused path releases storage for eliminated
@@ -146,7 +146,7 @@ The input and output widths describe the matrix product before activation.
 | Gate and up, separate activation | 1,024 → 6,144 | 1–12 | 13+ |
 | Gate and up with SwiGLU | 1,024 → 6,144 | 1–16 | 17+ |
 | Down | 3,072 → 1,024 | 1–32 | 33+ |
-| Vocabulary | 1,024 → 151,936 | 1–8 | 9+ |
+| Vocabulary | 1,024 → 151,936 | 1–4 | 5+ |
 
 The combined QKV result has widths 2,048, 1,024 and 1,024. Fused SwiGLU
 writes 3,072 features. The planner clips ranges to the configured limits
