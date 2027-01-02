@@ -41,12 +41,18 @@ sequenceDiagram
     R->>G: Prefill the suffix or use retained logits
     loop Generation
         G-->>R: Completed work and selected ID
+        R->>R: Confirm eligible results in order
         R-->>S: Processed position and sampled ID
         S->>T: Decode for this request
         T-->>S: Stable text and text-stop signal
         S-->>App: Publish visible bytes through the stream ring
         opt Generation continues
-            R->>G: Decode with selected ID
+            S-->>R: Accept continuation
+            alt Successor queued
+                R->>R: Promote the queued decode
+            else Ordinary decode
+                R->>G: Decode with selected ID
+            end
         end
     end
     alt Normal stop or token limit
@@ -92,7 +98,10 @@ last use.
 Generated IDs and visible text are distinct. A stop marker may be hidden and
 the last sampled ID may still await its forward pass. The runtime advances the
 processed position only when execution has incorporated the corresponding
-inputs. Reuse also requires the new prompt to contain those exact IDs.
+inputs and the scheduler has confirmed that range. A worker stop discards
+any [queued successor](scheduling-and-execution.md#single-request-decode-lookahead)
+before the session retains its state. Reuse also requires the new prompt
+to contain those exact IDs.
 
 ## Finding the resume position
 

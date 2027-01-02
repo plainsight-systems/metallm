@@ -49,13 +49,16 @@ flowchart TD
     norm --> project["Project participating rows"]
     project --> model["Apply model logit transforms"]
     model --> raw["Raw prediction logits"]
-    raw -->|Retention granted| cache["Publish immutable GPU row with matching state"]
+    raw -->|Retention granted| cache["Retain GPU row privately until state is confirmed"]
     raw --> policy["Apply request policy on Metal"]
-    policy --> token["Return selected ID and status"]
-    token --> host{"Stream worker decision"}
-    host -->|Continue| next["Scheduler forms next batch"]
-    next --> step
-    host -->|Stop| finish["Finalize turn"]
+    policy --> token["Write selected ID and status"]
+    token --> confirmed["Coordinator confirms prediction in order"]
+    confirmed --> host{"Stream worker decision"}
+    host -->|Continue| queued{"Successor already submitted?"}
+    queued -->|Yes| promote["Promote successor and collect its result"]
+    promote --> confirmed
+    queued -->|No| step
+    host -->|Stop| finish["Drain any successor and finalize turn"]
 ```
 
 Intermediate prefill chunks advance state without producing predictions.
@@ -66,6 +69,10 @@ the same normalized row through the [handoff](execution-planning.md#state-handof
 First-token projection and sampling use a separate Metal submission.
 Decode includes the stack, final normalization, projection and selection
 in one submission.
+
+When the scheduler [queues a successor](scheduling-and-execution.md#single-request-decode-lookahead),
+the GPU consumes the selected ID while the worker decides whether to
+continue. Promotion uses that submission exactly once.
 
 Compact the rows that need fresh logits and preserve their turn mapping.
 Choose the [projection kernel](metal-linear-algebra.md) by that row count.
@@ -99,7 +106,9 @@ The random stream belongs to the turn. Address draws by seed and generation
 index, with a distinct subcounter per draw or vocabulary ID. Worker
 identity, batch order and padding never enter the stream. Advance the
 generation index once per accepted prediction. Retrying an uncommitted
-step reuses its draw coordinates.
+step reuses its draw coordinates. A queued successor uses the next
+index provisionally. Discarding its output leaves the
+accepted stream unchanged.
 
 ### Exact block selection
 

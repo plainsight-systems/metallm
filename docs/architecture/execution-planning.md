@@ -88,6 +88,23 @@ each layer's state owners and accounts for command capacity across the
 entire scheduled stack. Fusion may span adjacent layers before the planner
 calculates activation lifetimes.
 
+### Decode lookahead
+
+Configuration can prepare [one queued successor](scheduling-and-execution.md#single-request-decode-lookahead)
+for measured single-row Metal decode ranges. The plan binds the selected
+ID directly to the next embedding lookup and orders both the ID and state
+dependencies. Each state owner must support a private append that preserves
+the confirmed position. Full-history KV qualifies after any required
+copy-on-write. An in-place recurrent update or a window eviction that
+destroys the prior state requires ordinary scheduling.
+
+Prepare both schedules when the two submissions fit the
+[reservation](memory-management.md#scratch-and-accelerator-handoffs).
+Resolve sampling eligibility at admission. A successor needs its policy
+and draw coordinates before the worker handles the preceding ID. Policies
+that depend on new host input wait for that decision. The scheduler uses
+the prepared eligibility, current shape and live capacity at dispatch.
+
 ## ANE prefill policy
 
 New model configurations default to **Auto**. The library owns the decision

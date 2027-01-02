@@ -215,6 +215,13 @@ Logits stay on the GPU. Shared results carry selected IDs, status,
 one progress update per row and any independent state changes. Identity
 and random state follow each turn across changes in batch order.
 
+For [one-step lookahead](scheduling-and-execution.md#single-request-decode-lookahead),
+the input binding can name the preceding submission's selected-ID slot.
+The coordinator passes the producer lease, row identity and next position.
+The executor binds the device address to embedding lookup and commits on
+the same queue. Each submission retains its own row map and completion.
+The ordinary binding accepts an ID already returned to the CPU.
+
 ## Synchronization and completion
 
 [Metal 4](https://developer.apple.com/documentation/metal/understanding-the-metal-4-core-api)
@@ -225,6 +232,7 @@ Independent reads can proceed together.
 | Dependency | Enforcement |
 | --- | --- |
 | Dispatches in one compute pass | Encode an intrapass barrier between conflicting stages. |
+| Dependent decode submissions | Order the producer's selection and KV writes before the successor's embedding and attention reads with a queue barrier. Retain the ID through CPU collection and the final GPU read. |
 | Passes or command buffers on the queue | Use a producer/consumer barrier or fence for a live GPU dependency. A completed submission already satisfies its dependency. |
 | CPU and GPU sharing a slot | Finish CPU input writes before commit. Read output after [commit feedback](https://developer.apple.com/documentation/metal/mtl4commitfeedback). The CPU remains free between submission and completion. |
 | ANE to Metal | Admit projection after the state and final row are ready. Only the dependent turn waits. |
@@ -234,7 +242,8 @@ Metal 4 command buffers borrow their resources. Residency keeps allocations
 accessible, and the owners keep the backing alive. Reset a slot's allocator
 only after all GPU work using it finishes. Reuse the slot after the
 coordinator consumes the results. Handoff storage stays leased through its
-last reader.
+last reader. A dependent read can outlive producer feedback. Keep its
+storage leased independently so the command slot can return to the pool.
 
 If `submit_batch` refuses work, it leaves the completion handle untouched.
 The coordinator releases provisional leases immediately. On acceptance,

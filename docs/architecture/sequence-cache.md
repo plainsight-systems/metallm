@@ -147,7 +147,7 @@ sequenceDiagram
     loop Ready chunk or decode step
         C->>D: Submit row with position and valid inputs
         D-->>C: Status, progress and changed state
-        C->>C: Advance successful row by consumed inputs
+        C->>C: Advance confirmed row by consumed inputs
     end
     alt Successful commit
         C->>C: Publish eligible snapshot and replace private handle
@@ -164,13 +164,21 @@ A submission keeps its bindings stable through completion, including an
 ANE handoff to Metal. Reclaim bytes only after the final reference and
 device use retire.
 
+With [decode lookahead](scheduling-and-execution.md#single-request-decode-lookahead),
+the private append can be one position beyond confirmed progress. Keep
+that tail, its logits and any checkpoint private until promotion and
+successful completion. On stop, drain the GPU reads and writes, retain
+the confirmed length and release any pages used only by the discarded
+tail. In a partially filled page the length excludes the discarded entry.
+The next append overwrites it before use.
+
 ## Hot path
 
 - **Admission** uses prepared owner bindings and published restore positions.
   The scheduler consumes the pinned plan directly. Owner discovery and
   sorting happen at configuration. Unchanged private history uses the
   tokenizer's exact match length.
-- **Decode** advances one processed position per successful row. Prebound
+- **Decode** advances one processed position per confirmed row. Prebound
   owners that advance together inherit it. Apply only independent changes,
   such as a newly retained checkpoint. This removes per-token owner setup,
   completeness scans, record copies and redundant position verification.

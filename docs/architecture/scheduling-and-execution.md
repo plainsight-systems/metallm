@@ -48,7 +48,10 @@ flowchart TD
     prefill -->|Final row ready| project["Metal projection"]
     project --> select
     select --> sink["Worker handles selected ID and stream output"]
-    sink -->|Continue| decode["Decode the selected ID"]
+    sink -->|Continue| queued{"Successor queued?"}
+    queued -->|Yes| promote["Promote and confirm successful successor"]
+    promote --> sink
+    queued -->|No| decode["Decode the selected ID"]
     decode --> project
     sink -->|Stop| finish["Finalize turn and release active capacity"]
 ```
@@ -62,13 +65,13 @@ generations and refresh expired matches. When a smaller turn bypasses the
 oldest waiting turn, give that oldest turn first claim on returning capacity.
 Only admit more work that leaves its required capacity available.
 
-Track the processed position, outstanding input range and last selected ID
-separately. Sampling leaves the selected ID pending until decode consumes
-it. An exact prefix hit without usable logits replays enough input to produce
+Track the confirmed position, outstanding input ranges and last selected
+ID separately. A selected ID stays pending until its decode is confirmed.
+An exact prefix hit without usable logits replays enough input to produce
 the next prediction. Intermediate prefill chunks advance state without
 sampling.
 
-Bind state owners at load. On successful completion, advance the row once
+Bind state owners at load. On confirmed completion, advance the row once
 by the consumed input count. Owners sharing that progress inherit the row
 position. Record independent changes only when they occur. This replaces
 per-token owner initialization, completeness checks and copying with a
@@ -151,11 +154,65 @@ Configuration sizes the row tables, ready queues, completion records and
 result storage. Engine creation allocates them from the planned host
 budget. Each outstanding submission owns a fixed row map and a completion
 record. Each participating turn has space for its result before dispatch.
-A turn has at most one pending input range. Other turns can advance while
-its worker processes output. The worker reports prefill completion once,
-passes each sampled ID to `on_token` and publishes the final processed
-state through `on_state_update`. A false return from `on_token` ends
-that row's participation.
+Each turn has one current range. An eligible Metal decode can also have
+one provisional successor. Other turns can advance while the worker
+processes output. The worker reports prefill completion once,
+passes each confirmed prediction to `on_token` and publishes the final
+processed state through `on_state_update`. A false return from `on_token`
+ends that row's participation.
+
+### Single-request decode lookahead
+
+The first prediction follows the ordinary worker decision. During a run
+of single-row decodes the CPU can encode the next step while the GPU
+executes the current one. The GPU reads the actual selected ID from the
+[producer's result slot](metal-execution-runtime.md#synchronization-and-completion).
+The worker still decides whether that input belongs to the turn.
+
+```mermaid
+sequenceDiagram
+    participant C as Coordinator
+    participant G as Metal queue
+    participant W as Stream worker
+    C->>G: Decode accepted ID at position P
+    C->>G: Queue provisional decode at P+1 from the GPU result
+    G->>G: Write KV at P and select X before consuming X
+    G-->>C: Current step succeeded, selected X
+    C->>C: Confirm processed length P+1
+    C-->>W: Deliver X once
+    alt Worker accepts continuation
+        W-->>C: Continue
+        C->>C: Promote the successor to current
+        C->>C: Collect successor completion or use its buffered result
+        C->>C: Confirm P+2 on success and deliver the next prediction
+    else Stop on X
+        W-->>C: Stop
+        C->>C: Drain successor and discard its result and KV tail
+        C->>C: Finish at P+1
+    end
+```
+
+The coordinator offers the extra slot only when the plan permits it,
+the current step is a single decode, another prediction fits the request
+and context limits, and the turn has output capacity. Give ready batches,
+first predictions and the round's prompt opportunity priority. Reserve
+the dependent submission, private append range and completion space
+together. If a resource is busy or submission is refused, keep the current
+step and use its returned ID through ordinary scheduling.
+
+Charge the successor to the turn's next decode opportunity. If competing
+work arrives, let an accepted successor drain and return the turn to
+rotation before issuing more work. One turn can occupy at most two
+submission records and one worker. A blocked worker holds at most one
+provisional result. Only a continue decision permits another successor.
+
+Retire results in generation order even when callbacks arrive out of
+order. Promotion requires both producer success and the worker's continue
+decision. Completion alone never publishes a provisional ID, consumes
+an output allowance or advances [reusable state](sequence-cache.md#execution-and-retirement).
+On producer failure, discard both results and drain their uses. A failed
+successor follows ordinary failure handling if promoted. A stop discards
+the unneeded successor. Cancellation suppresses both outstanding results.
 
 ## Overlap and projection ownership
 
@@ -201,7 +258,7 @@ cannot monopolize a resource needed to retire an earlier submission.
 The coordinator holds a `PreparedModel::ActiveUse` lease, state, bindings and
 submission record through device completion. The [Metal executor](metal-execution-runtime.md#synchronization-and-completion)
 owns the accepted completion handle. The coordinator consumes the published
-status, applies successful state updates, copies selected IDs into the
+status, applies confirmed state updates, copies selected IDs into the
 reserved per-turn results and releases finished device uses. Logits remain
 on the GPU. Workers call the sink outside scheduler locks.
 

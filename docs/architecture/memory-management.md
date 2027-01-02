@@ -192,6 +192,17 @@ other ready work. Pool exhaustion never triggers heap growth.
 
 ### Scratch and accelerator handoffs
 
+For [decode lookahead](execution-planning.md#decode-lookahead), reserve
+two live submissions for one logical sequence. Each has its own command
+resources, completion record, row metadata and stable page-table view.
+Use distinct writable scratch wherever lifetimes overlap. Budget selected
+IDs separately from reusable command resources so a successor can read
+its predecessor's ID while writing its own. Both steps address the same
+KV pages and use the turn's reserved private growth. A page boundary
+can extend the successor's table while the producer still reads its view.
+If the next private append or table view is unavailable, use the ordinary
+schedule. All records and views come from the prepared pools.
+
 The planner places larger temporaries first into the smallest compatible
 aligned gap. Bindings that require a whole buffer get dedicated slots.
 A submission selects a preallocated slot and applies the stored offsets.
