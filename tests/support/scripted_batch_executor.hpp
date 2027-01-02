@@ -89,6 +89,7 @@ struct ObservedBatchRow {
   std::vector<inference::BatchStateCopy> pending_copies;
   std::vector<inference::BatchStateOwnerBinding> private_owners;
   std::optional<inference::BatchScratchLease> handoff_lease;
+  inference::ResolvedSamplingPolicy sampling{};
 };
 
 struct ObservedSubmission {
@@ -548,6 +549,7 @@ class ScriptedBatchExecutor final : public inference::BatchExecutor {
       orow.private_owners.assign(r.private_state.owners.begin(),
                                  r.private_state.owners.end());
       orow.handoff_lease = r.handoff_lease;
+      orow.sampling = r.sampling;
       obs.rows.push_back(std::move(orow));
     }
     obs.scratch_leases.assign(sub.scratch_leases.begin(),

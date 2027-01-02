@@ -3374,6 +3374,359 @@ void run_metal_decoder_alloc_diag_suite(HarnessState& hs) {
               metallm::metal::DecoderResidualMode::kFusedProjectionResidual, 2);
 }
 
+void run_metal_full_model_alloc_diag_suite(HarnessState& hs) {
+  auto dev = metallm::runtime::query_default_device();
+  if (!dev || !metallm::metal::check_metal4_device_support(*dev)) {
+    std::cout << "[INFO] skipping Metal 4 full-model steady-state allocation "
+                 "scenarios (no Metal 4 GPU available)\n";
+    return;
+  }
+
+  testing::SyntheticAttentionModelSpec spec{};
+  spec.family = "alloc-diag-full-model";
+  spec.layers = 2;
+  spec.hidden = 128;
+  spec.query_heads = 4;
+  spec.kv_heads = 2;
+  spec.head_dim = 32;
+  spec.rope_dim = 32;
+  spec.ffn = 256;
+  spec.vocab = 317;
+  spec.tied_output_head = true;
+  spec.seed = 31337;
+
+  auto run_full_variant = [&](const std::string& prefix,
+                              metallm::metal::OutputNormMode norm_mode) {
+    auto fx = testing::build_synthetic_attention_fixture(spec);
+    metallm::metal::MetalExecutionOptions opts{};
+    opts.execution_scope = metallm::metal::ExecutionScope::kFullModel;
+    opts.output_norm_mode = norm_mode;
+    opts.enable_retained_logits = true;
+    opts.max_in_flight_submissions = 2;
+    opts.command_slots = 3;
+
+    metallm::runtime::WorkloadSettings settings{};
+    settings.worker_limit = 4;
+    settings.max_context_tokens = 256;
+    settings.cache_budget_bytes = 512ULL << 20U;
+    settings.max_batch_tokens = 64;
+
+    auto exec_impl = metallm::metal::make_metal_execution(opts);
+    metallm::runtime::ExecutionRegistry reg;
+    reg.add(exec_impl);
+    std::stop_source stop;
+    auto outcome = metallm::runtime::configure_model(
+        fx.store, fx.model, *dev, reg, settings, stop.get_token());
+    if (!outcome || !outcome->plan.has_value()) {
+      throw std::runtime_error("full-model alloc diag configure failed: " +
+                               (outcome ? "no plan" : outcome.error().detail));
+    }
+    const metallm::runtime::ReservationLedger ledger(
+        dev->recommended_max_working_set);
+    const auto assessed =
+        metallm::runtime::assess(*outcome->plan, fx.model, *dev, reg, ledger);
+    if (assessed.status != metallm::runtime::Assessment::Status::kEligible ||
+        !assessed.plan.has_value()) {
+      throw std::runtime_error("full-model alloc diag assess failed");
+    }
+    auto reservation = ledger.reserve(*assessed.plan);
+    if (!reservation) {
+      throw std::runtime_error("full-model alloc diag reserve failed: " +
+                               reservation.error().detail);
+    }
+    auto prep = metallm::runtime::prepare(fx.model, *assessed.plan,
+                                          std::move(*reservation), *exec_impl,
+                                          fx.store, stop.get_token());
+    if (!prep) {
+      throw std::runtime_error("full-model alloc diag prepare failed: " +
+                               prep.error().detail);
+    }
+    auto runner = metallm::metal::MetalPredictionRunner::create(*prep);
+    if (!runner) {
+      throw std::runtime_error("full-model alloc diag runner failed: " +
+                               runner.error().detail);
+    }
+
+    std::array<std::uint32_t, 12> prompt_a{};
+    std::array<std::uint32_t, 12> prompt_b{};
+    for (std::size_t i = 0; i < 12U; ++i) {
+      prompt_a[i] = static_cast<std::uint32_t>(3U + i * 5U);
+      prompt_b[i] = static_cast<std::uint32_t>(7U + i * 7U);
+    }
+    std::array<std::uint32_t, 4> pages_a = {0, 1, 2, 3};
+    std::array<std::uint32_t, 4> pages_b = {4, 5, 6, 7};
+
+    auto make_pol = [](metallm::inference::ResolvedSamplingPolicy pol) {
+      return pol;
+    };
+
+    // Warmup prefill -> handoff -> project_and_sample (retaining logits) +
+    // decode + general sampling + retained-only replay outside measurement.
+    metallm::metal::HandoffRowLease warm_h;
+    metallm::metal::RetainedLogitsLease retained_pin;
+    {
+      metallm::metal::PredictionPrefillRow pr{};
+      pr.turn_id = 1;
+      pr.slot_index = 0;
+      pr.backing_id = 1;
+      pr.start_position = 0;
+      pr.valid_tokens = 12;
+      pr.is_final_chunk = true;
+      pr.input_tokens = prompt_a;
+      pr.page_table = std::span(pages_a.data(), 2);
+      pr.page_table_version = 1;
+      pr.handoff_out = &warm_h;
+      metallm::metal::PredictionRowResult pres{};
+      if (!(*runner)->prefill_chunk(std::span(&pr, 1), std::span(&pres, 1))) {
+        throw std::runtime_error("full-model alloc diag warmup prefill failed");
+      }
+      metallm::metal::PredictionSampleRow sr{};
+      sr.turn_id = 1;
+      sr.slot_index = 0;
+      sr.handoff_row = &warm_h;
+      sr.sampling = make_pol({.temperature = 0.6F,
+                              .top_k = 20U,
+                              .top_p = 0.95F,
+                              .seed = 11ULL,
+                              .generation_index = 0ULL});
+      sr.retain_logits_out = &retained_pin;
+      metallm::metal::PredictionRowResult sres{};
+      if (!(*runner)->project_and_sample(std::span(&sr, 1),
+                                         std::span(&sres, 1))) {
+        throw std::runtime_error("full-model alloc diag warmup sample failed");
+      }
+      warm_h.release();
+
+      metallm::metal::PredictionDecodeRow dr{};
+      dr.turn_id = 1;
+      dr.slot_index = 0;
+      dr.backing_id = 1;
+      dr.start_position = 12;
+      dr.input_token = sres.selected_token_id;
+      dr.page_table = std::span(pages_a.data(), 2);
+      dr.page_table_version = 1;
+      dr.sampling = make_pol({.temperature = 0.8F,
+                              .top_k = 0U,
+                              .top_p = 0.9F,
+                              .seed = 11ULL,
+                              .generation_index = 1ULL});
+      metallm::metal::PredictionRowResult dres{};
+      if (!(*runner)->decode_step(std::span(&dr, 1), std::span(&dres, 1))) {
+        throw std::runtime_error("full-model alloc diag warmup decode failed");
+      }
+    }
+
+    const auto alloc_before =
+        metallm::metal::detail::query_prediction_runner_allocator_sizes(
+            **runner);
+
+    // 1. Steady-state prefill-to-first-prediction (batched handoff + fresh
+    //    project_and_sample with greedy + top-k=20 + retained publish).
+    {
+      bool ok = true;
+      std::array<metallm::metal::HandoffRowLease, 2> hs_leases;
+      std::array<metallm::metal::RetainedLogitsLease, 1> ret_tmp;
+      std::array<metallm::metal::PredictionPrefillRow, 2> pre{};
+      std::array<metallm::metal::PredictionSampleRow, 2> samp{};
+      std::array<metallm::metal::PredictionRowResult, 2> res{};
+      auto snap = measure_scenario([&] {
+        for (std::uint32_t it = 0; it < 6U; ++it) {
+          pre[0] = {};
+          pre[0].turn_id = 10;
+          pre[0].slot_index = 0;
+          pre[0].backing_id = 10;
+          pre[0].valid_tokens = 12;
+          pre[0].is_final_chunk = true;
+          pre[0].input_tokens = prompt_a;
+          pre[0].page_table = std::span(pages_a.data(), 2);
+          pre[0].page_table_version = 1;
+          pre[0].handoff_out = &hs_leases[0];
+
+          pre[1] = {};
+          pre[1].turn_id = 11;
+          pre[1].slot_index = 1;
+          pre[1].backing_id = 11;
+          pre[1].valid_tokens = 12;
+          pre[1].is_final_chunk = true;
+          pre[1].input_tokens = prompt_b;
+          pre[1].page_table = std::span(pages_b.data(), 2);
+          pre[1].page_table_version = 1;
+          pre[1].handoff_out = &hs_leases[1];
+
+          if (!(*runner)->prefill_chunk(pre, res)) {
+            ok = false;
+            return;
+          }
+
+          samp[0] = {.turn_id = 10,
+                     .slot_index = 0,
+                     .handoff_row = &hs_leases[0],
+                     .sampling = make_pol({.temperature = 0.0F,
+                                           .top_k = 0U,
+                                           .top_p = 1.0F,
+                                           .seed = 0ULL,
+                                           .generation_index = 0ULL}),
+                     .retain_logits_out = &ret_tmp[0]};
+          samp[1] = {.turn_id = 11,
+                     .slot_index = 1,
+                     .handoff_row = &hs_leases[1],
+                     .sampling = make_pol({.temperature = 0.6F,
+                                           .top_k = 20U,
+                                           .top_p = 0.95F,
+                                           .seed = 77ULL,
+                                           .generation_index = it})};
+          if (!(*runner)->project_and_sample(samp, res)) {
+            ok = false;
+            return;
+          }
+          hs_leases[0].release();
+          hs_leases[1].release();
+          ret_tmp[0].release();
+        }
+      });
+      const auto alloc_after =
+          metallm::metal::detail::query_prediction_runner_allocator_sizes(
+              **runner);
+      const bool stable = (alloc_before == alloc_after);
+      hs.report_gpu(prefix + "_prefill_to_first_prediction", snap,
+                    g_cpp_new_calls.load(std::memory_order_relaxed),
+                    g_cpp_new_bytes.load(std::memory_order_relaxed),
+                    ok && stable,
+                    "ok=" + std::to_string(ok) +
+                        " cmd_alloc_stable=" + std::to_string(stable));
+    }
+
+    // 2. Steady-state single-submission batched decode (greedy + k=20 + k=64 +
+    //    general top_p in one batch + retained logits publish).
+    {
+      bool ok = true;
+      std::array<metallm::metal::RetainedLogitsLease, 1> ret_tmp;
+      std::array<metallm::metal::PredictionDecodeRow, 2> dec{};
+      std::array<metallm::metal::PredictionRowResult, 2> res{};
+      std::uint32_t tok0 = 15;
+      std::uint32_t tok1 = 23;
+      auto snap = measure_scenario([&] {
+        for (std::uint32_t step = 0; step < 12U; ++step) {
+          dec[0] = {};
+          dec[0].turn_id = 10;
+          dec[0].slot_index = 0;
+          dec[0].backing_id = 10;
+          dec[0].start_position = 12ULL + step;
+          dec[0].input_token = tok0;
+          dec[0].page_table = std::span(pages_a.data(), 3);
+          dec[0].page_table_version = 2;
+          dec[0].sampling = (step % 2U == 0U)
+                                ? make_pol({.temperature = 0.6F,
+                                            .top_k = 20U,
+                                            .top_p = 0.95F,
+                                            .seed = 100ULL,
+                                            .generation_index = step})
+                                : make_pol({.temperature = 0.8F,
+                                            .top_k = 64U,
+                                            .top_p = 0.92F,
+                                            .seed = 100ULL,
+                                            .generation_index = step});
+          dec[0].retain_logits_out = &ret_tmp[0];
+
+          dec[1] = {};
+          dec[1].turn_id = 11;
+          dec[1].slot_index = 1;
+          dec[1].backing_id = 11;
+          dec[1].start_position = 12ULL + step;
+          dec[1].input_token = tok1;
+          dec[1].page_table = std::span(pages_b.data(), 3);
+          dec[1].page_table_version = 2;
+          dec[1].sampling = (step % 2U == 0U)
+                                ? make_pol({.temperature = 0.0F,
+                                            .top_k = 0U,
+                                            .top_p = 1.0F,
+                                            .seed = 0ULL,
+                                            .generation_index = step})
+                                : make_pol({.temperature = 0.75F,
+                                            .top_k = 0U,
+                                            .top_p = 0.9F,
+                                            .seed = 200ULL,
+                                            .generation_index = step});
+          if (!(*runner)->decode_step(dec, res)) {
+            ok = false;
+            return;
+          }
+          tok0 = res[0].selected_token_id;
+          tok1 = res[1].selected_token_id;
+          ret_tmp[0].release();
+        }
+      });
+      const auto alloc_after =
+          metallm::metal::detail::query_prediction_runner_allocator_sizes(
+              **runner);
+      const bool stable = (alloc_before == alloc_after);
+      hs.report_gpu(prefix + "_decode_mixed_and_general", snap,
+                    g_cpp_new_calls.load(std::memory_order_relaxed),
+                    g_cpp_new_bytes.load(std::memory_order_relaxed),
+                    ok && stable,
+                    "ok=" + std::to_string(ok) +
+                        " cmd_alloc_stable=" + std::to_string(stable));
+    }
+
+    // 3. Steady-state retained-only replay (zero fresh projection, general +
+    //    temperature-only + bounded top-k policies).
+    {
+      bool ok = true;
+      std::array<metallm::metal::PredictionSampleRow, 3> replay{};
+      std::array<metallm::metal::PredictionRowResult, 3> res{};
+      auto snap = measure_scenario([&] {
+        for (std::uint32_t it = 0; it < 12U; ++it) {
+          replay[0] = {.turn_id = 20,
+                       .slot_index = 0,
+                       .retained_logits = &retained_pin,
+                       .sampling = make_pol({.temperature = 0.7F,
+                                             .top_k = 0U,
+                                             .top_p = 1.0F,
+                                             .seed = 300ULL,
+                                             .generation_index = it})};
+          replay[1] = {.turn_id = 21,
+                       .slot_index = 1,
+                       .retained_logits = &retained_pin,
+                       .sampling = make_pol({.temperature = 0.9F,
+                                             .top_k = 80U,
+                                             .top_p = 0.95F,
+                                             .seed = 301ULL,
+                                             .generation_index = it})};
+          replay[2] = {.turn_id = 22,
+                       .slot_index = 2,
+                       .retained_logits = &retained_pin,
+                       .sampling = make_pol({.temperature = 0.6F,
+                                             .top_k = 20U,
+                                             .top_p = 0.95F,
+                                             .seed = 302ULL,
+                                             .generation_index = it})};
+          if (!(*runner)->project_and_sample(replay, res)) {
+            ok = false;
+            return;
+          }
+        }
+      });
+      const auto alloc_after =
+          metallm::metal::detail::query_prediction_runner_allocator_sizes(
+              **runner);
+      const bool stable = (alloc_before == alloc_after);
+      hs.report_gpu(prefix + "_retained_only_replay_and_general", snap,
+                    g_cpp_new_calls.load(std::memory_order_relaxed),
+                    g_cpp_new_bytes.load(std::memory_order_relaxed),
+                    ok && stable,
+                    "ok=" + std::to_string(ok) +
+                        " cmd_alloc_stable=" + std::to_string(stable));
+    }
+
+    retained_pin.release();
+  };
+
+  run_full_variant("metal4_full_model_standalone",
+                   metallm::metal::OutputNormMode::kStandalone);
+  run_full_variant("metal4_full_model_fused_final_norm",
+                   metallm::metal::OutputNormMode::kFusedFinalResidualRmsNorm);
+}
+
 int main(int argc, char** argv) try {
   fs::path fixtures_root = fs::current_path() / "research-raw";
   bool require_real_fixtures = false;
@@ -3388,9 +3741,9 @@ int main(int argc, char** argv) try {
 
   std::cout
       << "metallm_alloc_diag: interpose_mode=dyld_interpose+operator_new\n"
-      << "UNMEASURED: Metal/device inference execution kernels do not "
-         "exist yet; device allocation counters cover host-side "
-         "METALLM_DIAG_DEVICE_ALLOC hooks only.\n";
+      << "MEASURED: host heap, METALLM_DIAG_DEVICE_ALLOC, and live Metal 4 "
+         "MTL4CommandAllocator heap stability across cache, attention, "
+         "decoder, and full-model output/sampling steady-state paths.\n";
 
   // 0. Positive control: deliberate heap allocations MUST be detected.
   {
@@ -3448,6 +3801,7 @@ int main(int argc, char** argv) try {
     run_cache_memory_layout_diag_suite(hs, read_buf, synth_q4.tokenizer);
     run_metal_attention_alloc_diag_suite(hs);
     run_metal_decoder_alloc_diag_suite(hs);
+    run_metal_full_model_alloc_diag_suite(hs);
   }
 
   // Part 2: Real pinned model fixtures when available.

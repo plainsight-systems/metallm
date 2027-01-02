@@ -1616,6 +1616,11 @@ class Qwen4MoeAdapter final : public ModelAdapter {
           .file_indices = collect_tensor_files(*tensors, mtp_tensors)});
     }
 
+    auto gen_defaults = resolve_generation_defaults(artifact, m, provenance);
+    if (!gen_defaults) {
+      return std::unexpected(gen_defaults.error());
+    }
+
     return ResolvedModel{
         .artifact = artifact,
         .selection = selection,
@@ -1634,7 +1639,8 @@ class Qwen4MoeAdapter final : public ModelAdapter {
         .layers = std::move(layers),
         .bindings = std::move(bindings),
         .state = std::move(state),
-        .tokenizer = std::move(*tokenizer)};
+        .tokenizer = std::move(*tokenizer),
+        .generation_defaults = *gen_defaults};
   }
 };
 

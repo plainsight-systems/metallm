@@ -3702,27 +3702,53 @@ TEST_F(PlannerTest, Metal4ProductionExecutionWithholdsIncompletePlan) {
   const auto metal_impl = metal::make_metal_execution();
   ASSERT_NE(metal_impl, nullptr);
 
-  const auto req = metal_impl->requirements(*bf16_model, m4_dev);
-  ASSERT_FALSE(req);
-  EXPECT_EQ(req.error().code, ErrorCode::kUnsupported);
+  // Full-model Metal 4 execution covers a valid dense BF16 model and budgets
+  // its FP32 retained-logits pool, handoff slots, and projection/sampling
+  // scratch.
+  const auto valid_req = metal_impl->requirements(*bf16_model, m4_dev);
+  ASSERT_TRUE(valid_req) << valid_req.error().detail;
+  if (!valid_req->retained_logits.has_value()) {
+    FAIL() << "expected retained_logits requirement";
+  }
+  EXPECT_EQ(valid_req->retained_logits.value().encoding, Encoding::kF32);
 
   ReservationLedger ledger(8 * kGiB, 8 * kGiB);
   ExecutionRegistry metal_reg;
   metal_reg.add(metal_impl);
-  const Assessment a =
+  const Assessment valid_a =
       assess(*bf16_model, m4_dev, metal_reg, settings(kGiB, 1, 64), ledger);
+  ASSERT_EQ(valid_a.status, Assessment::Status::kEligible)
+      << (valid_a.reasons.empty() ? "" : valid_a.reasons.front().message);
+  if (!valid_a.plan.has_value()) {
+    FAIL() << "expected eligible full-model plan";
+  }
+  EXPECT_GT(valid_a.plan.value().retained_logits_pool().slot_count, 0U);
+  EXPECT_EQ(valid_a.plan.value().retained_logits_pool().encoding,
+            Encoding::kF32);
+
+  // Models requiring uncovered output-head operations (such as logit
+  // soft-capping) remain honestly refused with kUnsupported and never publish
+  // an incomplete plan.
+  models::ResolvedModel unsupported_model = *bf16_model;
+  unsupported_model.output.logit_softcapping = 30.0;
+  const auto bad_req = metal_impl->requirements(unsupported_model, m4_dev);
+  ASSERT_FALSE(bad_req);
+  EXPECT_EQ(bad_req.error().code, ErrorCode::kUnsupported);
+
+  const Assessment a = assess(unsupported_model, m4_dev, metal_reg,
+                              settings(kGiB, 1, 64), ledger);
   EXPECT_EQ(a.status, Assessment::Status::kIneligible);
   EXPECT_FALSE(a.plan.has_value());
   ASSERT_FALSE(a.reasons.empty());
   EXPECT_EQ(a.reasons.front().code, ErrorCode::kUnsupported);
 
   // Configuration refuses to publish an incomplete production plan.
-  const auto cfg = configure_model(store_, *bf16_model, m4_dev, metal_reg,
+  const auto cfg = configure_model(store_, unsupported_model, m4_dev, metal_reg,
                                    settings(kGiB, 1, 64), std::stop_token{});
   EXPECT_FALSE(cfg);
   const auto readiness = inspect_configuration_readiness(
-      store_, bf16_model->artifact.manifest.id, bf16_model->selection, m4_dev,
-      &metal_reg);
+      store_, unsupported_model.artifact.manifest.id,
+      unsupported_model.selection, m4_dev, &metal_reg);
   ASSERT_TRUE(readiness);
   EXPECT_EQ(readiness->status, ConfigurationReadiness::Status::kMissing);
 }

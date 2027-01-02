@@ -800,21 +800,23 @@ class Qwen3Adapter final : public ModelAdapter {
       return adaptation_error(artifact, ErrorCode::kInconsistent,
                               "untied model has no output head tensor");
     }
-    const bool tied = !has_head;
+    const bool tied = h->tied.value_or(!has_head);
+    if (has_head) {
+      // Some tied checkpoints serialize both matrices. Validate and inventory
+      // the stored head even when the embedding owns the projection weights.
+      if (auto ok = bind(TensorRole::kOutputHead, std::nullopt,
+                         naming.output_head, table);
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+    } else {
+      bindings.emplace_back();
+    }
     if (tied) {
-      bindings.push_back(TensorBinding{.component = ComponentKind::kTextDecoder,
-                                       .role = TensorRole::kOutputHead,
-                                       .layer = std::nullopt,
-                                       .group = std::nullopt,
-                                       .tensor = bindings.front().tensor,
-                                       .logical_shape = table,
-                                       .view = std::nullopt,
-                                       .alias_of_binding = 0U,
-                                       .auxiliaries = {}});
-    } else if (auto ok = bind(TensorRole::kOutputHead, std::nullopt,
-                              naming.output_head, table);
-               !ok) {
-      return std::unexpected(ok.error());
+      auto& head = bindings.back();
+      head = bindings.front();
+      head.role = TensorRole::kOutputHead;
+      head.alias_of_binding = 0U;
     }
 
     const NormSpec rms_norm{.kind = NormSpec::Kind::kRmsNorm,
@@ -920,6 +922,10 @@ class Qwen3Adapter final : public ModelAdapter {
     if (!tokenizer) {
       return std::unexpected(tokenizer.error());
     }
+    auto gen_defaults = resolve_generation_defaults(artifact, m, provenance);
+    if (!gen_defaults) {
+      return std::unexpected(gen_defaults.error());
+    }
 
     return ResolvedModel{
         .artifact = artifact,
@@ -939,7 +945,8 @@ class Qwen3Adapter final : public ModelAdapter {
         .layers = std::move(layers),
         .bindings = std::move(bindings),
         .state = std::move(state),
-        .tokenizer = std::move(*tokenizer)};
+        .tokenizer = std::move(*tokenizer),
+        .generation_defaults = *gen_defaults};
   }
 };
 

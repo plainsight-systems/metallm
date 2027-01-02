@@ -41,6 +41,7 @@ using detail::DecoderLayerProgramMeta;
 using detail::DecoderProgramMeta;
 using detail::DispatchStepKind;
 using detail::DispatchStepSpec;
+using detail::HandoffGatherRowSource;
 using detail::kAttnKvEncF16;
 using detail::kAttnNormRms;
 using detail::kBindingBranchIn;
@@ -63,12 +64,19 @@ using detail::kMaxCowCopiesPerSubmission;
 using detail::kMaxHandoffBatchRows;
 using detail::kParamsSliceBytes;
 using detail::LinearDispatchParams;
+using detail::LogitsCopyPair;
 using detail::MetalDispatchProgram;
+using detail::OutputHeadProgramMeta;
+using detail::OutputNormRowTarget;
+using detail::OutputNormSelectedParams;
 using detail::own_mtl;
 using detail::OwnedMtl;
 using detail::PreparedMetalProgramAsset;
 using detail::ProgramDispatchCapacities;
 using detail::RowRangeVariant;
+using detail::SamplingDispatchParams;
+using detail::SamplingRowDesc;
+using detail::ScorePair;
 using detail::SegmentDispatchParams;
 using detail::SegmentExecutionMode;
 using detail::SegmentWorkloadKind;
@@ -374,9 +382,16 @@ struct SharedMetalMutableState {
   std::vector<std::uint8_t> staging_slot_in_use;
   std::vector<std::uint8_t> decode_output_slot_in_use;
   std::vector<std::uint8_t> decode_staging_slot_in_use;
+  std::vector<std::uint8_t> project_output_slot_in_use;
+  std::vector<std::uint8_t> project_staging_slot_in_use;
+  std::vector<std::uint8_t> retained_logits_slot_in_use;
+  std::vector<std::uint32_t> retained_logits_readers;
+  std::vector<std::uint8_t> retained_logits_pending_release;
   std::vector<PageTableSlotCache> page_table_cache;
   std::vector<inference::scheduler_internal::TrackedScratchPlacement>
       runner_placements;
+  std::vector<std::uint32_t> handoff_readers;
+  std::vector<std::uint8_t> handoff_pending_release;
   std::uint64_t next_lease_tag = 1;
   std::uint32_t total_in_flight = 0;
   std::uint32_t exec_prefill_in_flight = 0;
@@ -393,6 +408,9 @@ struct SharedMetalStateSizes {
   std::size_t stg_slots = 0;
   std::size_t dec_out_slots = 0;
   std::size_t dec_stg_slots = 0;
+  std::size_t proj_out_slots = 0;
+  std::size_t proj_stg_slots = 0;
+  std::size_t retained_logits_slots = 0;
   std::size_t pt_slots = 0;
 };
 
@@ -423,6 +441,20 @@ std::shared_ptr<SharedMetalMutableState> get_or_init_shared_metal_state(
     if (shared->decode_staging_slot_in_use.size() < sizes.dec_stg_slots) {
       shared->decode_staging_slot_in_use.resize(sizes.dec_stg_slots, 0U);
     }
+    if (shared->project_output_slot_in_use.size() < sizes.proj_out_slots) {
+      shared->project_output_slot_in_use.resize(sizes.proj_out_slots, 0U);
+    }
+    if (shared->project_staging_slot_in_use.size() < sizes.proj_stg_slots) {
+      shared->project_staging_slot_in_use.resize(sizes.proj_stg_slots, 0U);
+    }
+    if (shared->retained_logits_slot_in_use.size() <
+        sizes.retained_logits_slots) {
+      shared->retained_logits_slot_in_use.resize(sizes.retained_logits_slots,
+                                                 0U);
+      shared->retained_logits_readers.resize(sizes.retained_logits_slots, 0U);
+      shared->retained_logits_pending_release.resize(
+          sizes.retained_logits_slots, 0U);
+    }
     if (shared->page_table_cache.size() < sizes.pt_slots) {
       shared->page_table_cache.resize(sizes.pt_slots);
     }
@@ -432,7 +464,9 @@ std::shared_ptr<SharedMetalMutableState> get_or_init_shared_metal_state(
 
 std::shared_ptr<SharedMetalMutableState> get_or_init_shared_runner_state(
     const runtime::PreparedModel::State& state) {
-  auto shared = get_or_init_shared_metal_state(state, {});
+  auto shared = get_or_init_shared_metal_state(
+      state, SharedMetalStateSizes{.retained_logits_slots =
+                                       state.retained_logits_pool.slot_count});
   const runtime::ScratchLayoutPlan& slayout = state.plan.scratch_layout();
   const std::scoped_lock lock(shared->mutex);
   if (!shared->runner_placements_initialized) {
@@ -454,9 +488,85 @@ std::shared_ptr<SharedMetalMutableState> get_or_init_shared_runner_state(
               .owner_tag = 0,
           });
     }
+    shared->handoff_readers.assign(slayout.placements.size(), 0U);
+    shared->handoff_pending_release.assign(slayout.placements.size(), 0U);
     shared->runner_placements_initialized = true;
   }
   return shared;
+}
+
+std::shared_ptr<SharedMetalMutableState> find_shared_metal_state(
+    const runtime::PreparedModel::State& state) noexcept {
+  const std::scoped_lock lock(state.metal_execution_mutex);
+  if (!state.metal_execution_state) {
+    return nullptr;
+  }
+  return std::static_pointer_cast<SharedMetalMutableState>(
+      state.metal_execution_state);
+}
+
+void release_handoff_lease_on_model(const runtime::PreparedModel& model,
+                                    std::uint32_t placement_index,
+                                    std::uint64_t owner_tag) noexcept {
+  const runtime::PreparedModel::State& pstate =
+      runtime::preparation_internal::PreparedModelAccess::state(model);
+  auto shared = find_shared_metal_state(pstate);
+  if (!shared) {
+    return;
+  }
+  bool freed_now = false;
+  {
+    const std::scoped_lock lock(shared->mutex);
+    if (placement_index < shared->runner_placements.size() &&
+        shared->runner_placements[placement_index].owner_tag == owner_tag &&
+        owner_tag != 0ULL) {
+      if (placement_index < shared->handoff_readers.size() &&
+          shared->handoff_readers[placement_index] > 0U) {
+        shared->handoff_pending_release[placement_index] = 1U;
+      } else {
+        shared->runner_placements[placement_index].owner_tag = 0ULL;
+        if (placement_index < shared->handoff_pending_release.size()) {
+          shared->handoff_pending_release[placement_index] = 0U;
+        }
+        freed_now = true;
+      }
+    }
+  }
+  if (freed_now) {
+    runtime::preparation_internal::PreparedModelAccess::
+        release_direct_runner_use(model);
+  }
+}
+
+void release_retained_lease_on_model(const runtime::PreparedModel& model,
+                                     std::uint32_t slot_id) noexcept {
+  const runtime::PreparedModel::State& pstate =
+      runtime::preparation_internal::PreparedModelAccess::state(model);
+  auto shared = find_shared_metal_state(pstate);
+  if (!shared) {
+    return;
+  }
+  bool freed_now = false;
+  {
+    const std::scoped_lock lock(shared->mutex);
+    if (slot_id < shared->retained_logits_slot_in_use.size() &&
+        shared->retained_logits_slot_in_use[slot_id] != 0U) {
+      if (slot_id < shared->retained_logits_readers.size() &&
+          shared->retained_logits_readers[slot_id] > 0U) {
+        shared->retained_logits_pending_release[slot_id] = 1U;
+      } else {
+        shared->retained_logits_slot_in_use[slot_id] = 0U;
+        if (slot_id < shared->retained_logits_pending_release.size()) {
+          shared->retained_logits_pending_release[slot_id] = 0U;
+        }
+        freed_now = true;
+      }
+    }
+  }
+  if (freed_now) {
+    runtime::preparation_internal::PreparedModelAccess::
+        release_direct_runner_use(model);
+  }
 }
 
 template <bool kRecordBenchmarkGpuTime>
@@ -493,6 +603,12 @@ class MetalBatchExecutorCore
       kDiagLayerFfnNorm = 24,
       kDiagLayerOut = 25,
       kDiagNextInNorm = 26,
+      kOutCompactInput = 27,
+      kOutLogits = 28,
+      kOutPairA = 29,
+      kOutPairB = 30,
+      kOutResultTokens = 31,
+      kOutSampleParams = 32,
     };
     Kind kind = Kind::kNone;
     bool is_decode = false;
@@ -575,6 +691,45 @@ class MetalBatchExecutorCore
     std::uint32_t max_cow_copies = 0;
     std::vector<DecoderLayerStaticBindings> layers;
     std::vector<DecoderCowBufferBatch> cow_batches;
+  };
+
+  struct OutputHeadStaticBindings {
+    bool enabled = false;
+    MTL::GPUAddress output_norm_weight_gpu = 0;
+    MTL::GPUAddress output_head_weight_gpu = 0;
+    MTL::GPUAddress retained_logits_pool_gpu = 0;
+    std::uint64_t retained_logits_base_offset = 0;
+    std::uint64_t retained_logits_row_stride_bytes = 0;
+    std::uint64_t retained_logits_total_bytes = 0;
+    std::uint32_t retained_logits_slot_count = 0;
+    std::uint32_t retained_logits_buffer_index = 0;
+    std::uint64_t norm_targets_offset = 0;
+    std::uint64_t gather_sources_offset = 0;
+    std::uint64_t copy_pairs_offset = 0;
+    std::uint64_t row_descs_offset = 0;
+    std::uint64_t dispatch_params_offset = 0;
+    std::uint32_t max_sample_params_slices = 0;
+    std::uint64_t prefill_norm_targets_offset = 0;
+  };
+
+  struct ProjectOutputSlot {
+    MTL::GPUAddress compact_input_gpu = 0;
+    MTL::GPUAddress logits_gpu = 0;
+    MTL::GPUAddress pair_a_gpu = 0;
+    MTL::GPUAddress pair_b_gpu = 0;
+    MTL::GPUAddress result_tokens_gpu = 0;
+    std::uint32_t* result_tokens_cpu = nullptr;
+    std::uint64_t result_tokens_capacity_bytes = 0;
+#ifdef METALLM_DIAGNOSTICS
+    const float* logits_cpu = nullptr;
+    std::uint64_t logits_capacity_bytes = 0;
+#endif
+  };
+
+  struct ProjectStagingSlot {
+    MTL::GPUAddress sample_params_gpu = 0;
+    std::byte* sample_params_cpu = nullptr;
+    std::uint64_t sample_params_capacity_bytes = 0;
   };
 
   struct HandoffInputSlot {
@@ -674,11 +829,16 @@ class MetalBatchExecutorCore
 
     bool in_use = false;
     bool active_is_decode = false;
+    bool active_is_project_only = false;
+    bool active_has_project_slots = false;
     bool active_tracks_phase = false;
     std::uint32_t active_output_slot = 0;
     std::uint32_t active_staging_slot = 0;
+    std::uint32_t active_proj_output_slot = 0;
+    std::uint32_t active_proj_staging_slot = 0;
     std::uint64_t submission_id = 0;
     std::uint32_t token_count = 0;
+    std::uint32_t fresh_projected_count = 0;
     bool has_projected_turns = false;
     std::vector<std::uint64_t> projected_turn_ids;
     std::vector<std::uint32_t> active_pt_slots;
@@ -688,6 +848,10 @@ class MetalBatchExecutorCore
     std::array<std::uint64_t, kMaxAttentionBatchRows> row_turn_ids{};
     std::array<std::uint32_t, kMaxAttentionBatchRows> row_slot_indices{};
     std::array<std::uint64_t, kMaxAttentionBatchRows> row_start_positions{};
+    std::array<std::uint32_t, kMaxAttentionBatchRows> row_valid_tokens{};
+    std::array<std::uint64_t, kMaxAttentionBatchRows> row_storage_gens{};
+    std::array<std::uint32_t, kMaxAttentionBatchRows> row_retained_slots{};
+    std::array<std::uint8_t, kMaxAttentionBatchRows> row_retained_written{};
     std::uint32_t row_count = 0;
     inference::BatchCompletion completion;
     std::shared_ptr<const MetalBatchExecutorCore> in_flight_core;
@@ -706,11 +870,16 @@ class MetalBatchExecutorCore
           bound_staging_slot(other.bound_staging_slot),
           in_use(other.in_use),
           active_is_decode(other.active_is_decode),
+          active_is_project_only(other.active_is_project_only),
+          active_has_project_slots(other.active_has_project_slots),
           active_tracks_phase(other.active_tracks_phase),
           active_output_slot(other.active_output_slot),
           active_staging_slot(other.active_staging_slot),
+          active_proj_output_slot(other.active_proj_output_slot),
+          active_proj_staging_slot(other.active_proj_staging_slot),
           submission_id(other.submission_id),
           token_count(other.token_count),
+          fresh_projected_count(other.fresh_projected_count),
           has_projected_turns(other.has_projected_turns),
           projected_turn_ids(std::move(other.projected_turn_ids)),
           active_pt_slots(std::move(other.active_pt_slots)),
@@ -720,6 +889,10 @@ class MetalBatchExecutorCore
           row_turn_ids(other.row_turn_ids),
           row_slot_indices(other.row_slot_indices),
           row_start_positions(other.row_start_positions),
+          row_valid_tokens(other.row_valid_tokens),
+          row_storage_gens(other.row_storage_gens),
+          row_retained_slots(other.row_retained_slots),
+          row_retained_written(other.row_retained_written),
           row_count(other.row_count),
           completion(std::move(other.completion)),
           in_flight_core(std::move(other.in_flight_core)) {}
@@ -752,6 +925,7 @@ class MetalBatchExecutorCore
     bool has_decoder_diag_capture = false;
     AttentionStaticBindings attn;
     DecoderStaticBindings decoder;
+    OutputHeadStaticBindings output_head;
   };
 
   MetalBatchExecutorCore(
@@ -767,8 +941,10 @@ class MetalBatchExecutorCore
       std::vector<StagingSlot> staging_slots,
       std::vector<OutputSlot> decode_output_slots,
       std::vector<StagingSlot> decode_staging_slots,
+      std::vector<ProjectOutputSlot> project_output_slots,
+      std::vector<ProjectStagingSlot> project_staging_slots,
       std::vector<CommandSlot> slots, std::atomic<double>* last_gpu_us,
-      bool stop_at_segment_boundary
+      bool stop_at_segment_boundary, bool from_runner
 #ifdef METALLM_DIAGNOSTICS
       ,
       SegmentCaptureSink capture_sink
@@ -789,9 +965,12 @@ class MetalBatchExecutorCore
         staging_slots_(std::move(staging_slots)),
         decode_output_slots_(std::move(decode_output_slots)),
         decode_staging_slots_(std::move(decode_staging_slots)),
+        project_output_slots_(std::move(project_output_slots)),
+        project_staging_slots_(std::move(project_staging_slots)),
         slots_(std::move(slots)),
         last_gpu_us_(last_gpu_us),
-        stop_at_segment_boundary_(stop_at_segment_boundary)
+        stop_at_segment_boundary_(stop_at_segment_boundary),
+        from_runner_(from_runner)
 #ifdef METALLM_DIAGNOSTICS
         ,
         capture_sink_(capture_sink)
@@ -869,6 +1048,9 @@ class MetalBatchExecutorCore
   inference::BatchCapabilities capabilities() const {
     const bool block_table =
         bindings_.attn.enabled || bindings_.decoder.enabled;
+    const bool retained_logits =
+        bindings_.output_head.enabled &&
+        bindings_.output_head.retained_logits_slot_count > 0U;
     const std::uint32_t max_rows =
         bindings_.decoder.enabled
             ? bindings_.decoder.max_sequences
@@ -876,7 +1058,7 @@ class MetalBatchExecutorCore
     return inference::BatchCapabilities{
         .max_in_flight_submissions = max_in_flight_,
         .supports_mixed_prefill_decode_batch = false,
-        .supports_retained_logits = false,
+        .supports_retained_logits = retained_logits,
         .supports_block_table_state = block_table,
         .variant_compatibility_key = 0,
         .max_rows_per_batch = max_rows,
@@ -1238,6 +1420,12 @@ class MetalBatchExecutorCore
         case BufferLookupEntry::Kind::kDiagLayerFfnNorm:
         case BufferLookupEntry::Kind::kDiagLayerOut:
         case BufferLookupEntry::Kind::kDiagNextInNorm:
+        case BufferLookupEntry::Kind::kOutCompactInput:
+        case BufferLookupEntry::Kind::kOutLogits:
+        case BufferLookupEntry::Kind::kOutPairA:
+        case BufferLookupEntry::Kind::kOutPairB:
+        case BufferLookupEntry::Kind::kOutResultTokens:
+        case BufferLookupEntry::Kind::kOutSampleParams:
         case BufferLookupEntry::Kind::kNone:
           break;
       }
@@ -2092,6 +2280,12 @@ class MetalBatchExecutorCore
         case BufferLookupEntry::Kind::kDiagLayerFfnNorm:
         case BufferLookupEntry::Kind::kDiagLayerOut:
         case BufferLookupEntry::Kind::kDiagNextInNorm:
+        case BufferLookupEntry::Kind::kOutCompactInput:
+        case BufferLookupEntry::Kind::kOutLogits:
+        case BufferLookupEntry::Kind::kOutPairA:
+        case BufferLookupEntry::Kind::kOutPairB:
+        case BufferLookupEntry::Kind::kOutResultTokens:
+        case BufferLookupEntry::Kind::kOutSampleParams:
         case BufferLookupEntry::Kind::kNone:
           break;
       }
@@ -3005,45 +3199,1160 @@ class MetalBatchExecutorCore
     return encoded;
   }
 
-  Result<void> submit_decoder_batch(
+  Result<MTL::GPUAddress> validate_retained_logits_binding(
+      const inference::BatchRetainedLogitsBinding& b) const noexcept {
+    const OutputHeadStaticBindings& ob = bindings_.output_head;
+    const OutputHeadProgramMeta& oh = asset_->program().output_head;
+    if (!ob.enabled || ob.retained_logits_slot_count == 0U ||
+        ob.retained_logits_pool_gpu == 0ULL) {
+      return internal::fail_static(
+          kStage, ErrorCode::kUnsupported,
+          "retained logits pool is not enabled on this PreparedModel");
+    }
+    if (b.slot_id >= ob.retained_logits_slot_count ||
+        b.buffer_index != ob.retained_logits_buffer_index ||
+        b.encoding != Encoding::kF32 ||
+        b.size_bytes != ob.retained_logits_row_stride_bytes ||
+        b.size_bytes < static_cast<std::uint64_t>(oh.vocab_size) * 4ULL) {
+      return internal::fail_static(
+          kStage, ErrorCode::kInvalidArgument,
+          "BatchRetainedLogitsBinding does not match prepared Metal FP32 "
+          "retained-logits pool");
+    }
+    const std::uint64_t expected_offset =
+        ob.retained_logits_base_offset +
+        static_cast<std::uint64_t>(b.slot_id) *
+            ob.retained_logits_row_stride_bytes;
+    if (b.offset != expected_offset) {
+      return internal::fail_static(
+          kStage, ErrorCode::kInvalidArgument,
+          "BatchRetainedLogitsBinding offset does not match slot placement");
+    }
+    return ob.retained_logits_pool_gpu +
+           static_cast<std::uint64_t>(b.slot_id) *
+               ob.retained_logits_row_stride_bytes;
+  }
+
+  Result<std::pair<std::uint32_t, MTL::GPUAddress>> resolve_handoff_lease(
+      const inference::BatchScratchLease& hl,
+      std::span<const inference::BatchScratchLease> submission_leases)
+      const noexcept {
+    const std::uint64_t min_bytes =
+        static_cast<std::uint64_t>(asset_->program().hidden_size) * 2ULL;
+    if (hl.target != runtime::ExecutionTarget::kMetal ||
+        hl.phase != runtime::ExecutionPhase::kHandoff ||
+        hl.role != runtime::ScratchBufferRole::kOutputHandoff ||
+        hl.buffer_id >= buffer_lookup_.size()) {
+      return internal::fail_static(
+          kStage, ErrorCode::kInvalidArgument,
+          "handoff lease does not reference a planned Metal kHandoff slot");
+    }
+    const BufferLookupEntry& entry = buffer_lookup_[hl.buffer_id];
+    if (entry.kind != BufferLookupEntry::Kind::kHandoffInput ||
+        hl.arena_id != entry.arena_id || hl.offset != entry.offset ||
+        hl.size_bytes != entry.size_bytes || entry.size_bytes < min_bytes ||
+        entry.index >= handoff_slots_.size()) {
+      return internal::fail_static(
+          kStage, ErrorCode::kInvalidArgument,
+          "handoff lease range does not match planned Metal kHandoff slot");
+    }
+    bool listed = false;
+    for (const inference::BatchScratchLease& sl : submission_leases) {
+      if (sl.target == hl.target && sl.buffer_id == hl.buffer_id &&
+          sl.arena_id == hl.arena_id && sl.offset == hl.offset &&
+          sl.size_bytes == hl.size_bytes) {
+        listed = true;
+        break;
+      }
+    }
+    if (!listed) {
+      return internal::fail_static(
+          kStage, ErrorCode::kInvalidArgument,
+          "row handoff lease is not retained in submission scratch_leases");
+    }
+    return std::pair<std::uint32_t, MTL::GPUAddress>{
+        entry.index, handoff_slots_[entry.index].gpu_address};
+  }
+
+  const RowRangeVariant* find_vocab_row_range(
+      std::uint32_t rows) const noexcept {
+    for (const RowRangeVariant& rr :
+         asset_->program().output_head.vocab_row_ranges) {
+      if (rows >= rr.min_rows && rows <= rr.max_rows) {
+        return &rr;
+      }
+    }
+    return nullptr;
+  }
+
+  struct VocabProjectionArgs {
+    MTL4::ComputeCommandEncoder* encoder = nullptr;
+    CommandSlot* slot = nullptr;
+    const ProjectOutputSlot* pout = nullptr;
+    const ProjectStagingSlot* pstg = nullptr;
+    std::span<const inference::BatchRow> rows;
+    MTL::GPUAddress fresh_input_gpu = 0;
+    std::uint32_t fresh_count = 0;
+    std::span<const MTL::GPUAddress> row_logits_gpu;
+    std::span<const LogitsCopyPair> copy_pairs;
+    bool barrier_before_proj = false;
+  };
+
+  void encode_vocab_projection_and_sampling(
+      const VocabProjectionArgs& args) const noexcept {
+    MTL4::ComputeCommandEncoder* encoder = args.encoder;
+    CommandSlot& slot = *args.slot;
+    const ProjectOutputSlot& pout = *args.pout;
+    const ProjectStagingSlot& pstg = *args.pstg;
+    const std::span<const inference::BatchRow> rows = args.rows;
+    const MTL::GPUAddress fresh_input_gpu = args.fresh_input_gpu;
+    const std::uint32_t fresh_count = args.fresh_count;
+    const std::span<const MTL::GPUAddress> row_logits_gpu = args.row_logits_gpu;
+    const std::span<const LogitsCopyPair> copy_pairs = args.copy_pairs;
+    const bool barrier_before_proj = args.barrier_before_proj;
+    const MetalDispatchProgram& program = asset_->program();
+    const OutputHeadProgramMeta& oh = program.output_head;
+    const OutputHeadStaticBindings& ob = bindings_.output_head;
+    const std::uint32_t num_rows = static_cast<std::uint32_t>(rows.size());
+    const std::uint32_t vocab_size = oh.vocab_size;
+
+    std::byte* sp_base = pstg.sample_params_cpu + ob.dispatch_params_offset;
+    const MTL::GPUAddress sp_gpu_base =
+        pstg.sample_params_gpu + ob.dispatch_params_offset;
+    std::uint32_t next_sp_slice = 0;
+
+    auto write_sp = [&](const auto& pod) noexcept -> MTL::GPUAddress {
+      const std::uint32_t s = next_sp_slice++;
+      std::memcpy(sp_base + static_cast<std::size_t>(s) * kParamsSliceBytes,
+                  &pod, sizeof(pod));
+      return sp_gpu_base + static_cast<std::uint64_t>(s) * kParamsSliceBytes;
+    };
+
+    bool prior_work = barrier_before_proj;
+    if (fresh_count > 0U) {
+      if (prior_work) {
+        encoder->barrierAfterEncoderStages(MTL::StageDispatch,
+                                           MTL::StageDispatch,
+                                           MTL4::VisibilityOptionDevice);
+      }
+      const RowRangeVariant& rr = *find_vocab_row_range(fresh_count);
+      const LinearDispatchParams lp{
+          .rows = fresh_count,
+          .input_stride = program.hidden_size,
+          .output_stride = oh.logits_stride_elems,
+          .flags = 0,
+      };
+      const MTL::GPUAddress lp_gpu = write_sp(lp);
+      slot.arg_table->setAddress(fresh_input_gpu, kLinearBindingInput);
+      slot.arg_table->setAddress(ob.output_head_weight_gpu,
+                                 kLinearBindingWeight);
+      slot.arg_table->setAddress(pout.logits_gpu, kLinearBindingOutput);
+      slot.arg_table->setAddress(lp_gpu, kLinearBindingParams);
+      const std::uint32_t gx = (vocab_size + rr.tile_n - 1U) / rr.tile_n;
+      const std::uint32_t gy = (fresh_count + rr.tile_m - 1U) / rr.tile_m;
+      encoder->setComputePipelineState(asset_->pipeline(rr.pipeline_id));
+      encoder->dispatchThreadgroups(
+          MTL::Size::Make(gx, gy, 1),
+          MTL::Size::Make(rr.threads_per_group, 1, 1));
+      prior_work = true;
+    }
+
+    if (!copy_pairs.empty()) {
+      encoder->barrierAfterEncoderStages(MTL::StageDispatch, MTL::StageDispatch,
+                                         MTL4::VisibilityOptionDevice);
+      const auto copy_count = static_cast<std::uint32_t>(copy_pairs.size());
+      std::memcpy(
+          pstg.sample_params_cpu + ob.copy_pairs_offset, copy_pairs.data(),
+          static_cast<std::size_t>(copy_count) * sizeof(LogitsCopyPair));
+      const OutputNormSelectedParams cp{
+          .row_count = copy_count,
+          .epsilon = 0.0F,
+          .hidden_stride = vocab_size,
+          .reserved = 0,
+      };
+      const MTL::GPUAddress cp_gpu = write_sp(cp);
+      const std::uint32_t copy_tg =
+          program.pipelines[oh.copy_retained_logits_pipeline_id]
+              .threads_per_group;
+      const std::uint32_t gx = (vocab_size + copy_tg - 1U) / copy_tg;
+      slot.arg_table->setAddress(cp_gpu, 0);
+      slot.arg_table->setAddress(pstg.sample_params_gpu + ob.copy_pairs_offset,
+                                 1);
+      encoder->setComputePipelineState(
+          asset_->pipeline(oh.copy_retained_logits_pipeline_id));
+      encoder->dispatchThreadgroups(MTL::Size::Make(gx, copy_count, 1),
+                                    MTL::Size::Make(copy_tg, 1, 1));
+      prior_work = true;
+    }
+
+    // Partition rows into policy buckets without altering per-row identity,
+    // random stream coordinates, or output order (`orig_row_index = r`).
+    enum BucketKind : std::uint8_t {
+      kBucketGreedy = 0,
+      kBucketTempOnly = 1,
+      kBucketTopK20 = 2,
+      kBucketTopK64 = 3,
+      kBucketGeneral = 4,
+      kBucketCount = 5,
+    };
+    std::array<std::uint32_t, kBucketCount> bucket_counts{};
+    std::array<std::uint8_t, kMaxAttentionBatchRows> row_bucket{};
+    const bool use_specialized =
+        (oh.resolved_sampling_mode == SamplingKernelMode::kDefault);
+
+    for (std::uint32_t r = 0; r < num_rows; ++r) {
+      const inference::ResolvedSamplingPolicy& s = rows[r].sampling;
+      std::uint8_t bk = kBucketGeneral;
+      if (s.temperature == 0.0F) {
+        bk = kBucketGreedy;
+      } else if (use_specialized) {
+        if (s.top_k == 0U && s.top_p >= 1.0F) {
+          bk = kBucketTempOnly;
+        } else if (s.top_k >= 1U && s.top_k <= oh.topk_small_cap) {
+          bk = kBucketTopK20;
+        } else if (s.top_k > oh.topk_small_cap &&
+                   s.top_k <= oh.topk_large_cap) {
+          bk = kBucketTopK64;
+        }
+      }
+      row_bucket[r] = bk;
+      ++bucket_counts[bk];
+    }
+
+    std::array<std::uint32_t, kBucketCount> bucket_offsets{};
+    std::uint32_t cursor = 0;
+    for (std::uint32_t b = 0; b < kBucketCount; ++b) {
+      bucket_offsets[b] = cursor;
+      cursor += bucket_counts[b];
+    }
+    std::array<std::uint32_t, kBucketCount> bucket_write = bucket_offsets;
+    auto* desc_dst = reinterpret_cast<SamplingRowDesc*>(pstg.sample_params_cpu +
+                                                        ob.row_descs_offset);
+    for (std::uint32_t r = 0; r < num_rows; ++r) {
+      const std::uint8_t bk = row_bucket[r];
+      const std::uint32_t idx = bucket_write[bk]++;
+      const inference::ResolvedSamplingPolicy& s = rows[r].sampling;
+      desc_dst[idx] = SamplingRowDesc{
+          .logits_gpu_addr = row_logits_gpu[r],
+          .seed = s.seed,
+          .generation_index = s.generation_index,
+          .temperature = s.temperature,
+          .top_k = s.top_k,
+          .top_p = s.top_p,
+          .orig_row_index = r,
+          .reserved0 = 0,
+          .reserved1 = 0,
+      };
+    }
+
+    const MTL::GPUAddress descs_gpu_base =
+        pstg.sample_params_gpu + ob.row_descs_offset;
+    bool scratch_in_use = prior_work;
+
+    auto ensure_barrier = [&]() noexcept {
+      if (scratch_in_use) {
+        encoder->barrierAfterEncoderStages(MTL::StageDispatch,
+                                           MTL::StageDispatch,
+                                           MTL4::VisibilityOptionDevice);
+      }
+      scratch_in_use = true;
+    };
+
+    struct BucketRange {
+      std::uint32_t offset = 0;
+      std::uint32_t count = 0;
+    };
+    auto encode_argmax_bucket = [&](BucketRange br, bool gumbel) noexcept {
+      if (br.count == 0U) {
+        return;
+      }
+      ensure_barrier();
+      const std::uint32_t cnt = br.count;
+      const MTL::GPUAddress b_descs_gpu =
+          descs_gpu_base +
+          static_cast<std::uint64_t>(br.offset) * sizeof(SamplingRowDesc);
+      const std::uint32_t tiles256 = (vocab_size + 255U) / 256U;
+      const SamplingDispatchParams tp{
+          .row_count = cnt,
+          .item_count = vocab_size,
+          .out_chunks = tiles256,
+          .kept_blocks = 0,
+          .out_stride = oh.pair_scratch_stride_pairs,
+          .in_stride = 0,
+          .flags = gumbel ? 1U : 0U,
+          .reserved = 0,
+      };
+      const MTL::GPUAddress tp_gpu = write_sp(tp);
+      slot.arg_table->setAddress(tp_gpu, 0);
+      slot.arg_table->setAddress(b_descs_gpu, 1);
+      slot.arg_table->setAddress(pout.pair_a_gpu, 2);
+      slot.arg_table->setAddress(pout.result_tokens_gpu, 3);
+      encoder->setComputePipelineState(
+          asset_->pipeline(oh.sample_argmax_tile_pipeline_id));
+      encoder->dispatchThreadgroups(
+          MTL::Size::Make((tiles256 + 3U) / 4U, cnt, 1),
+          MTL::Size::Make(128, 1, 1));
+      if (tiles256 > 1U) {
+        encoder->barrierAfterEncoderStages(MTL::StageDispatch,
+                                           MTL::StageDispatch,
+                                           MTL4::VisibilityOptionDevice);
+        const SamplingDispatchParams fp{
+            .row_count = cnt,
+            .item_count = tiles256,
+            .out_chunks = 1U,
+            .kept_blocks = 0,
+            .out_stride = 0,
+            .in_stride = oh.pair_scratch_stride_pairs,
+            .flags = 0,
+            .reserved = 0,
+        };
+        const MTL::GPUAddress fp_gpu = write_sp(fp);
+        const std::uint32_t f_tg =
+            program.pipelines[oh.sample_argmax_final_pipeline_id]
+                .threads_per_group;
+        slot.arg_table->setAddress(fp_gpu, 0);
+        slot.arg_table->setAddress(b_descs_gpu, 1);
+        slot.arg_table->setAddress(pout.pair_a_gpu, 2);
+        slot.arg_table->setAddress(pout.result_tokens_gpu, 3);
+        encoder->setComputePipelineState(
+            asset_->pipeline(oh.sample_argmax_final_pipeline_id));
+        encoder->dispatchThreadgroups(MTL::Size::Make(cnt, 1, 1),
+                                      MTL::Size::Make(f_tg, 1, 1));
+      }
+    };
+
+    struct TopKBucketSpec {
+      BucketRange range{};
+      std::uint32_t k_cap = 0;
+      std::uint32_t blk_w = 0;
+      std::uint32_t tile_pid = 0;
+      std::uint32_t merge_pid = 0;
+      std::uint32_t blk_max_pid = 0;
+      std::uint32_t blk_gather_pid = 0;
+      std::uint32_t draw_pid = 0;
+    };
+    auto encode_topk_bucket = [&](const TopKBucketSpec& ts) noexcept {
+      const std::uint32_t cnt = ts.range.count;
+      if (cnt == 0U) {
+        return;
+      }
+      const std::uint32_t k_cap = ts.k_cap;
+      const std::uint32_t blk_w = ts.blk_w;
+      const std::uint32_t tile_pid = ts.tile_pid;
+      const std::uint32_t merge_pid = ts.merge_pid;
+      const std::uint32_t blk_max_pid = ts.blk_max_pid;
+      const std::uint32_t blk_gather_pid = ts.blk_gather_pid;
+      const std::uint32_t draw_pid = ts.draw_pid;
+      ensure_barrier();
+      const MTL::GPUAddress b_descs_gpu =
+          descs_gpu_base +
+          static_cast<std::uint64_t>(ts.range.offset) * sizeof(SamplingRowDesc);
+      MTL::GPUAddress cur_buf = pout.pair_a_gpu;
+      MTL::GPUAddress alt_buf = pout.pair_b_gpu;
+
+      auto run_merges = [&](std::uint32_t cur_items,
+                            std::uint32_t stride) noexcept {
+        while (cur_items > k_cap) {
+          const std::uint32_t chunks = (cur_items + 255U) / 256U;
+          encoder->barrierAfterEncoderStages(MTL::StageDispatch,
+                                             MTL::StageDispatch,
+                                             MTL4::VisibilityOptionDevice);
+          const SamplingDispatchParams mp{
+              .row_count = cnt,
+              .item_count = cur_items,
+              .out_chunks = chunks,
+              .kept_blocks = 0,
+              .out_stride = stride,
+              .in_stride = stride,
+              .flags = 0,
+              .reserved = 0,
+          };
+          const MTL::GPUAddress mp_gpu = write_sp(mp);
+          slot.arg_table->setAddress(mp_gpu, 0);
+          slot.arg_table->setAddress(cur_buf, 1);
+          slot.arg_table->setAddress(alt_buf, 2);
+          encoder->setComputePipelineState(asset_->pipeline(merge_pid));
+          encoder->dispatchThreadgroups(
+              MTL::Size::Make((chunks + 3U) / 4U, cnt, 1),
+              MTL::Size::Make(128, 1, 1));
+          std::swap(cur_buf, alt_buf);
+          cur_items = chunks * k_cap;
+          if (chunks <= 1U) {
+            break;
+          }
+        }
+      };
+
+      const std::uint32_t row_stride =
+          (cnt == 1U) ? 0U : oh.pair_scratch_stride_pairs;
+      if (cnt == 1U) {
+        const std::uint32_t tiles256 = (vocab_size + 255U) / 256U;
+        const SamplingDispatchParams tp{
+            .row_count = 1U,
+            .item_count = vocab_size,
+            .out_chunks = tiles256,
+            .kept_blocks = 0,
+            .out_stride = 0U,
+            .in_stride = 0U,
+            .flags = 0,
+            .reserved = 0,
+        };
+        const MTL::GPUAddress tp_gpu = write_sp(tp);
+        slot.arg_table->setAddress(tp_gpu, 0);
+        slot.arg_table->setAddress(b_descs_gpu, 1);
+        slot.arg_table->setAddress(cur_buf, 2);
+        encoder->setComputePipelineState(asset_->pipeline(tile_pid));
+        encoder->dispatchThreadgroups(
+            MTL::Size::Make((tiles256 + 3U) / 4U, 1, 1),
+            MTL::Size::Make(128, 1, 1));
+        if (tiles256 > 1U) {
+          run_merges(tiles256 * k_cap, 0U);
+        }
+      } else {
+        const std::uint32_t num_blocks = (vocab_size + blk_w - 1U) / blk_w;
+        const SamplingDispatchParams bp{
+            .row_count = cnt,
+            .item_count = vocab_size,
+            .out_chunks = num_blocks,
+            .kept_blocks = 0,
+            .out_stride = row_stride,
+            .in_stride = 0U,
+            .flags = 0,
+            .reserved = 0,
+        };
+        const MTL::GPUAddress bp_gpu = write_sp(bp);
+        slot.arg_table->setAddress(bp_gpu, 0);
+        slot.arg_table->setAddress(b_descs_gpu, 1);
+        slot.arg_table->setAddress(cur_buf, 2);
+        encoder->setComputePipelineState(asset_->pipeline(blk_max_pid));
+        encoder->dispatchThreadgroups(
+            MTL::Size::Make((num_blocks + 3U) / 4U, cnt, 1),
+            MTL::Size::Make(128, 1, 1));
+        if (num_blocks > k_cap) {
+          run_merges(num_blocks, row_stride);
+        }
+        const std::uint32_t kept_blocks = std::min(num_blocks, k_cap);
+        const std::uint32_t gather_items = kept_blocks * blk_w;
+        const std::uint32_t gather_chunks = (gather_items + 255U) / 256U;
+        encoder->barrierAfterEncoderStages(MTL::StageDispatch,
+                                           MTL::StageDispatch,
+                                           MTL4::VisibilityOptionDevice);
+        const SamplingDispatchParams gp{
+            .row_count = cnt,
+            .item_count = gather_items,
+            .out_chunks = gather_chunks,
+            .kept_blocks = kept_blocks,
+            .out_stride = row_stride,
+            .in_stride = row_stride,
+            .flags = 0,
+            .reserved = 0,
+        };
+        const MTL::GPUAddress gp_gpu = write_sp(gp);
+        slot.arg_table->setAddress(gp_gpu, 0);
+        slot.arg_table->setAddress(b_descs_gpu, 1);
+        slot.arg_table->setAddress(cur_buf, 2);
+        slot.arg_table->setAddress(alt_buf, 3);
+        encoder->setComputePipelineState(asset_->pipeline(blk_gather_pid));
+        encoder->dispatchThreadgroups(
+            MTL::Size::Make((gather_chunks + 3U) / 4U, cnt, 1),
+            MTL::Size::Make(128, 1, 1));
+        std::swap(cur_buf, alt_buf);
+        if (gather_chunks > 1U) {
+          run_merges(gather_chunks * k_cap, row_stride);
+        }
+      }
+
+      encoder->barrierAfterEncoderStages(MTL::StageDispatch, MTL::StageDispatch,
+                                         MTL4::VisibilityOptionDevice);
+      const SamplingDispatchParams dp{
+          .row_count = cnt,
+          .item_count = k_cap,
+          .out_chunks = 1U,
+          .kept_blocks = 0,
+          .out_stride = 0,
+          .in_stride = row_stride,
+          .flags = 0,
+          .reserved = 0,
+      };
+      const MTL::GPUAddress dp_gpu = write_sp(dp);
+      slot.arg_table->setAddress(dp_gpu, 0);
+      slot.arg_table->setAddress(b_descs_gpu, 1);
+      slot.arg_table->setAddress(cur_buf, 2);
+      slot.arg_table->setAddress(pout.result_tokens_gpu, 3);
+      encoder->setComputePipelineState(asset_->pipeline(draw_pid));
+      encoder->dispatchThreadgroups(MTL::Size::Make(cnt, 1, 1),
+                                    MTL::Size::Make(32, 1, 1));
+    };
+
+    encode_argmax_bucket({.offset = bucket_offsets[kBucketGreedy],
+                          .count = bucket_counts[kBucketGreedy]},
+                         false);
+    if (use_specialized) {
+      encode_argmax_bucket({.offset = bucket_offsets[kBucketTempOnly],
+                            .count = bucket_counts[kBucketTempOnly]},
+                           true);
+      encode_topk_bucket(TopKBucketSpec{
+          .range = {.offset = bucket_offsets[kBucketTopK20],
+                    .count = bucket_counts[kBucketTopK20]},
+          .k_cap = oh.topk_small_cap,
+          .blk_w = oh.topk_small_block_width,
+          .tile_pid = oh.sample_topk20_tile_pipeline_id,
+          .merge_pid = oh.sample_topk20_merge_pipeline_id,
+          .blk_max_pid = oh.sample_block_max_128_pipeline_id,
+          .blk_gather_pid = oh.sample_block_gather_20_128_pipeline_id,
+          .draw_pid = oh.sample_topk20_draw_pipeline_id,
+      });
+      encode_topk_bucket(TopKBucketSpec{
+          .range = {.offset = bucket_offsets[kBucketTopK64],
+                    .count = bucket_counts[kBucketTopK64]},
+          .k_cap = oh.topk_large_cap,
+          .blk_w = oh.topk_large_block_width,
+          .tile_pid = oh.sample_topk64_tile_pipeline_id,
+          .merge_pid = oh.sample_topk64_merge_pipeline_id,
+          .blk_max_pid = oh.sample_block_max_256_pipeline_id,
+          .blk_gather_pid = oh.sample_block_gather_64_256_pipeline_id,
+          .draw_pid = oh.sample_topk64_draw_pipeline_id,
+      });
+    }
+
+    if (bucket_counts[kBucketGeneral] > 0U) {
+      if (prior_work) {
+        encoder->barrierAfterEncoderStages(MTL::StageDispatch,
+                                           MTL::StageDispatch,
+                                           MTL4::VisibilityOptionDevice);
+      }
+      const std::uint32_t cnt = bucket_counts[kBucketGeneral];
+      const MTL::GPUAddress b_descs_gpu =
+          descs_gpu_base +
+          static_cast<std::uint64_t>(bucket_offsets[kBucketGeneral]) *
+              sizeof(SamplingRowDesc);
+      const SamplingDispatchParams gp{
+          .row_count = cnt,
+          .item_count = vocab_size,
+          .out_chunks = 1U,
+          .kept_blocks = 0,
+          .out_stride = 0,
+          .in_stride = 0,
+          .flags = 0,
+          .reserved = 0,
+      };
+      const MTL::GPUAddress gp_gpu = write_sp(gp);
+      const std::uint32_t gen_tg =
+          program.pipelines[oh.sample_general_pipeline_id].threads_per_group;
+      slot.arg_table->setAddress(gp_gpu, 0);
+      slot.arg_table->setAddress(b_descs_gpu, 1);
+      slot.arg_table->setAddress(pout.result_tokens_gpu, 3);
+      encoder->setComputePipelineState(
+          asset_->pipeline(oh.sample_general_pipeline_id));
+      encoder->dispatchThreadgroups(MTL::Size::Make(cnt, 1, 1),
+                                    MTL::Size::Make(gen_tg, 1, 1));
+    }
+  }
+
+  Result<void> submit_full_model_project_and_sample(
       const inference::BatchSubmission& submission,
       inference::BatchCompletion&& completion) const {
     const MetalDispatchProgram& program = asset_->program();
-    const DecoderProgramMeta& dm = program.decoder;
-    const DecoderStaticBindings& db = bindings_.decoder;
+    const OutputHeadProgramMeta& oh = program.output_head;
+    const OutputHeadStaticBindings& ob = bindings_.output_head;
 
-    const bool is_decode =
-        (submission.phase == runtime::ExecutionPhase::kDecode);
-    if (!is_decode && submission.phase != runtime::ExecutionPhase::kPrefill) {
+    if (submission.total_valid_tokens != 0U ||
+        submission.total_padded_tokens != 0U) {
       return internal::fail_static(
-          kStage, ErrorCode::kUnsupported,
-          "Metal decoder stack supports kPrefill and kDecode phases only");
+          kStage, ErrorCode::kInvalidArgument,
+          "kProjectAndSample submission must carry zero consumed tokens");
     }
-    if (submission.rows.size() > db.max_sequences ||
+    if (submission.rows.size() > oh.max_prediction_rows ||
         submission.rows.size() > kMaxAttentionBatchRows) {
       return internal::fail_static(
           kStage, ErrorCode::kLimitExceeded,
-          "BatchSubmission row count exceeds prepared max_sequences");
-    }
-    const std::uint32_t max_phase_tokens =
-        is_decode ? dm.max_decode_tokens : program.max_batch_tokens;
-    if (submission.total_valid_tokens == 0 ||
-        submission.total_valid_tokens > max_phase_tokens) {
-      return internal::fail_static(
-          kStage, ErrorCode::kLimitExceeded,
-          "BatchSubmission valid token count exceeds prepared decoder phase "
-          "capacity");
+          "kProjectAndSample row count exceeds prepared max_prediction_rows");
     }
 
+    const auto num_rows = static_cast<std::uint32_t>(submission.rows.size());
+    std::array<MTL::GPUAddress, kMaxAttentionBatchRows> row_logits_gpu{};
+    std::array<HandoffGatherRowSource, kMaxAttentionBatchRows> fresh_sources{};
+    std::array<std::uint32_t, kMaxAttentionBatchRows> fresh_orig_row{};
+    std::array<std::uint64_t, kMaxAttentionBatchRows> fresh_turn_ids{};
+    std::array<std::uint32_t, kMaxAttentionBatchRows> row_ret_slots{};
+    std::array<std::uint8_t, kMaxAttentionBatchRows> row_ret_written{};
+    std::array<MTL::GPUAddress, kMaxAttentionBatchRows> copy_dst_gpu{};
+    std::array<std::uint32_t, kMaxAttentionBatchRows> copy_fresh_idx{};
+    std::array<std::uint32_t, kMaxAttentionBatchRows> read_ret_slots{};
+    std::uint32_t read_ret_count = 0;
+    std::uint32_t fresh_count = 0;
+    std::uint32_t copy_count = 0;
+
+    const bool policy_prevalidated = inference::scheduler_internal::
+        BatchCompletionFactory::policy_prevalidated(completion);
+
+    for (std::uint32_t r = 0; r < num_rows; ++r) {
+      const inference::BatchRow& row = submission.rows[r];
+      if (row.phase != inference::BatchRowPhase::kProjectAndSample ||
+          !row.input_tokens.empty() || row.valid_tokens != 0U ||
+          row.padded_tokens != 0U) {
+        return internal::fail_static(
+            kStage, ErrorCode::kInvalidArgument,
+            "kProjectAndSample row must carry empty input tokens and zero "
+            "token counts");
+      }
+      if (!policy_prevalidated) {
+        if (auto ok = inference::validate_sampling_policy(row.sampling); !ok) {
+          return internal::fail_static(
+              kStage, ErrorCode::kInvalidArgument,
+              "kProjectAndSample row has invalid ResolvedSamplingPolicy");
+        }
+      }
+      if (row.uses_retained_logits) {
+        if (!row.base_retained_logits_binding.has_value()) {
+          return internal::fail_static(
+              kStage, ErrorCode::kInvalidArgument,
+              "retained-logits row is missing base_retained_logits_binding");
+        }
+        if (row.handoff_lease.has_value()) {
+          return internal::fail_static(
+              kStage, ErrorCode::kInvalidArgument,
+              "retained-logits row must not also bind a handoff_lease");
+        }
+        auto addr =
+            validate_retained_logits_binding(*row.base_retained_logits_binding);
+        if (!addr) {
+          return std::unexpected(addr.error());
+        }
+        row_logits_gpu[r] = *addr;
+        read_ret_slots[read_ret_count++] =
+            row.base_retained_logits_binding->slot_id;
+      } else {
+        if (!row.handoff_lease.has_value()) {
+          return internal::fail_static(
+              kStage, ErrorCode::kInvalidArgument,
+              "fresh projection row is missing required handoff_lease");
+        }
+        auto h_res = resolve_handoff_lease(*row.handoff_lease,
+                                           submission.scratch_leases);
+        if (!h_res) {
+          return std::unexpected(h_res.error());
+        }
+        fresh_sources[fresh_count].src_gpu_addr = h_res->second;
+        fresh_orig_row[fresh_count] = r;
+        fresh_turn_ids[fresh_count] = row.turn_id;
+
+        if (row.private_state.retained_logits_binding.has_value()) {
+          auto dst_addr = validate_retained_logits_binding(
+              *row.private_state.retained_logits_binding);
+          if (!dst_addr) {
+            return std::unexpected(dst_addr.error());
+          }
+          const std::uint32_t dst_slot =
+              row.private_state.retained_logits_binding->slot_id;
+          for (std::uint32_t c = 0; c < r; ++c) {
+            if (row_ret_written[c] != 0U && row_ret_slots[c] == dst_slot) {
+              return internal::fail_static(
+                  kStage, ErrorCode::kInvalidArgument,
+                  "two projection rows target the same retained_logits slot");
+            }
+          }
+          row_ret_slots[r] = dst_slot;
+          row_ret_written[r] = 1U;
+          copy_dst_gpu[copy_count] = *dst_addr;
+          copy_fresh_idx[copy_count] = fresh_count;
+          ++copy_count;
+        }
+        ++fresh_count;
+      }
+    }
+    // Ensure no retained write aliases a retained read in the same submission.
+    for (std::uint32_t r = 0; r < num_rows; ++r) {
+      if (row_ret_written[r] == 0U) {
+        continue;
+      }
+      for (std::uint32_t i = 0; i < read_ret_count; ++i) {
+        if (read_ret_slots[i] == row_ret_slots[r]) {
+          return internal::fail_static(
+              kStage, ErrorCode::kInvalidArgument,
+              "retained logits destination aliases a slot read in the same "
+              "batch");
+        }
+      }
+    }
+
+    constexpr std::uint32_t kUnset = UINT32_MAX;
+    std::uint32_t leased_compact = kUnset;
+    std::uint32_t leased_logits = kUnset;
+    std::uint32_t leased_pa = kUnset;
+    std::uint32_t leased_pb = kUnset;
+    std::uint32_t leased_res = kUnset;
+    std::uint32_t leased_sp = kUnset;
+
+    for (const inference::BatchScratchLease& lease :
+         submission.scratch_leases) {
+      if (lease.target != runtime::ExecutionTarget::kMetal ||
+          lease.buffer_id >= buffer_lookup_.size()) {
+        continue;
+      }
+      const BufferLookupEntry& entry = buffer_lookup_[lease.buffer_id];
+      if (entry.kind == BufferLookupEntry::Kind::kNone ||
+          (lease.phase == runtime::ExecutionPhase::kHandoff &&
+           lease.role == runtime::ScratchBufferRole::kOutputHandoff)) {
+        continue;
+      }
+      if (lease.phase != runtime::ExecutionPhase::kProjectAndSample) {
+        return internal::fail_static(
+            kStage, ErrorCode::kInvalidArgument,
+            "kProjectAndSample submission contains wrong-phase scratch lease");
+      }
+      if (lease.arena_id != entry.arena_id || lease.offset != entry.offset ||
+          lease.size_bytes != entry.size_bytes) {
+        return internal::fail_static(
+            kStage, ErrorCode::kInvalidArgument,
+            "BatchScratchLease range does not match prepared Metal placement");
+      }
+      auto set_or_conflict = [&](std::uint32_t& dst) -> bool {
+        if (dst != kUnset && dst != entry.index) {
+          return false;
+        }
+        dst = entry.index;
+        return true;
+      };
+      bool ok = true;
+      switch (entry.kind) {
+        case BufferLookupEntry::Kind::kOutCompactInput:
+          ok = set_or_conflict(leased_compact);
+          break;
+        case BufferLookupEntry::Kind::kOutLogits:
+          ok = set_or_conflict(leased_logits);
+          break;
+        case BufferLookupEntry::Kind::kOutPairA:
+          ok = set_or_conflict(leased_pa);
+          break;
+        case BufferLookupEntry::Kind::kOutPairB:
+          ok = set_or_conflict(leased_pb);
+          break;
+        case BufferLookupEntry::Kind::kOutResultTokens:
+          ok = set_or_conflict(leased_res);
+          break;
+        case BufferLookupEntry::Kind::kOutSampleParams:
+          ok = set_or_conflict(leased_sp);
+          break;
+        default:
+          ok = false;
+          break;
+      }
+      if (!ok) {
+        return internal::fail_static(
+            kStage, ErrorCode::kInvalidArgument,
+            "kProjectAndSample contains conflicting or unexpected leases");
+      }
+    }
+
+    if (leased_compact == kUnset || leased_logits == kUnset ||
+        leased_pa == kUnset || leased_pb == kUnset || leased_res == kUnset ||
+        leased_compact != leased_logits || leased_compact != leased_pa ||
+        leased_compact != leased_pb || leased_compact != leased_res ||
+        leased_compact >= project_output_slots_.size()) {
+      return internal::fail_static(
+          kStage, ErrorCode::kInvalidArgument,
+          "kProjectAndSample missing required Metal projection workspace "
+          "leases");
+    }
+    if (leased_sp == kUnset || leased_sp >= project_staging_slots_.size()) {
+      return internal::fail_static(
+          kStage, ErrorCode::kInvalidArgument,
+          "kProjectAndSample missing required Metal sampling staging lease");
+    }
+    const std::uint32_t chosen_proj_out = leased_compact;
+    const std::uint32_t chosen_proj_stg = leased_sp;
+
+    std::uint32_t chosen_slot = kUnset;
+    {
+      const std::scoped_lock lock(slot_mutex_, shared_->mutex);
+      if (shutting_down_) {
+        return internal::fail_static(kStage, ErrorCode::kCancelled,
+                                     "MetalBatchExecutor is shutting down",
+                                     Retryability::kTransient);
+      }
+      if (in_flight_count_ >= max_in_flight_) {
+        return internal::fail_static(
+            kStage, ErrorCode::kBusy,
+            "MetalBatchExecutor reached max_in_flight_submissions",
+            Retryability::kTransient);
+      }
+      if (!allow_prefill_decode_overlap_ &&
+          shared_->exec_prefill_in_flight > 0U) {
+        return internal::fail_static(
+            kStage, ErrorCode::kBusy,
+            "prefill and decode/projection overlap is not enabled by the "
+            "execution plan",
+            Retryability::kTransient);
+      }
+      if (shared_->project_output_slot_in_use[chosen_proj_out] != 0U ||
+          shared_->project_staging_slot_in_use[chosen_proj_stg] != 0U) {
+        return internal::fail_static(
+            kStage, ErrorCode::kBusy,
+            "leased Metal projection output or staging slot is already in "
+            "flight",
+            Retryability::kTransient);
+      }
+      if (!from_runner_ &&
+          !runtime::preparation_internal::PreparedModelAccess::is_engine_bound(
+              *prepared_model_)) {
+        for (std::uint32_t r = 0; r < num_rows; ++r) {
+          if (row_ret_written[r] != 0U &&
+              row_ret_slots[r] < shared_->retained_logits_slot_in_use.size() &&
+              shared_->retained_logits_slot_in_use[row_ret_slots[r]] != 0U) {
+            return internal::fail_static(
+                kStage, ErrorCode::kBusy,
+                "retained logits destination slot is owned by a live runner "
+                "lease",
+                Retryability::kTransient);
+          }
+        }
+      }
+      for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        const std::uint32_t idx = (next_slot_ + i) % slots_.size();
+        if (!slots_[idx].in_use) {
+          chosen_slot = idx;
+          next_slot_ = (idx + 1U) % slots_.size();
+          break;
+        }
+      }
+      if (chosen_slot == kUnset) {
+        return internal::fail_static(kStage, ErrorCode::kBusy,
+                                     "no free Metal 4 command slot available",
+                                     Retryability::kTransient);
+      }
+      shared_->project_output_slot_in_use[chosen_proj_out] = 1U;
+      shared_->project_staging_slot_in_use[chosen_proj_stg] = 1U;
+      ++shared_->total_in_flight;
+      ++shared_->exec_decode_in_flight;
+
+      CommandSlot& sl = slots_[chosen_slot];
+      sl.in_use = true;
+      sl.active_is_decode = true;
+      sl.active_is_project_only = true;
+      sl.active_has_project_slots = true;
+      sl.active_tracks_phase = true;
+      sl.active_output_slot = 0;
+      sl.active_staging_slot = 0;
+      sl.active_proj_output_slot = chosen_proj_out;
+      sl.active_proj_staging_slot = chosen_proj_stg;
+      sl.submission_id = submission.submission_id;
+      sl.token_count = fresh_count;
+      sl.fresh_projected_count = fresh_count;
+      sl.has_projected_turns = (fresh_count > 0U);
+      sl.active_pt_slot_count = 0;
+      sl.row_count = num_rows;
+      for (std::uint32_t r = 0; r < num_rows; ++r) {
+        sl.row_turn_ids[r] = submission.rows[r].turn_id;
+        sl.row_slot_indices[r] = submission.rows[r].slot_index;
+        sl.row_start_positions[r] = submission.rows[r].start_position;
+        sl.row_valid_tokens[r] = 0U;
+        sl.row_storage_gens[r] =
+            submission.rows[r].private_state.storage_generation;
+        sl.row_retained_slots[r] = row_ret_slots[r];
+        sl.row_retained_written[r] = row_ret_written[r];
+      }
+      if (fresh_count > 0U && fresh_count <= sl.projected_turn_ids.size()) {
+        std::memcpy(
+            sl.projected_turn_ids.data(), fresh_turn_ids.data(),
+            static_cast<std::size_t>(fresh_count) * sizeof(std::uint64_t));
+      }
+      sl.completion = std::move(completion);
+      sl.in_flight_core = this->shared_from_this();
+      ++in_flight_count_;
+    }
+
+    CommandSlot& slot = slots_[chosen_slot];
+    const ProjectOutputSlot& pout = project_output_slots_[chosen_proj_out];
+    const ProjectStagingSlot& pstg = project_staging_slots_[chosen_proj_stg];
+    const std::uint64_t logits_row_bytes =
+        static_cast<std::uint64_t>(oh.logits_stride_elems) * sizeof(float);
+
+    for (std::uint32_t f = 0; f < fresh_count; ++f) {
+      row_logits_gpu[fresh_orig_row[f]] =
+          pout.logits_gpu + static_cast<std::uint64_t>(f) * logits_row_bytes;
+    }
+    std::array<LogitsCopyPair, kMaxAttentionBatchRows> copy_pairs{};
+    for (std::uint32_t c = 0; c < copy_count; ++c) {
+      copy_pairs[c] = LogitsCopyPair{
+          .src_gpu_addr =
+              pout.logits_gpu +
+              static_cast<std::uint64_t>(copy_fresh_idx[c]) * logits_row_bytes,
+          .dst_gpu_addr = copy_dst_gpu[c],
+      };
+    }
+
+    {
+      METALLM_DIAG_OWNER(kFramework);
+      const ScopedAutoreleasePool pool;
+
+      slot.allocator->reset();
+      slot.command_buffer->beginCommandBuffer(slot.allocator.get());
+      MTL4::ComputeCommandEncoder* encoder =
+          slot.command_buffer->computeCommandEncoder();
+      encoder->setArgumentTable(slot.arg_table.get());
+
+      MTL::GPUAddress fresh_in_gpu = 0ULL;
+      bool barrier_before_proj = false;
+      if (fresh_count == 1U) {
+        fresh_in_gpu = fresh_sources[0].src_gpu_addr;
+      } else if (fresh_count > 1U) {
+        std::memcpy(pstg.sample_params_cpu + ob.gather_sources_offset,
+                    fresh_sources.data(),
+                    static_cast<std::size_t>(fresh_count) *
+                        sizeof(HandoffGatherRowSource));
+        const OutputNormSelectedParams gp{
+            .row_count = fresh_count,
+            .epsilon = 0.0F,
+            .hidden_stride = program.hidden_size,
+            .reserved = 0,
+        };
+        std::memcpy(pstg.sample_params_cpu + ob.norm_targets_offset, &gp,
+                    sizeof(gp));
+        const std::uint32_t gather_tg =
+            program.pipelines[oh.handoff_gather_pipeline_id].threads_per_group;
+        slot.arg_table->setAddress(
+            pstg.sample_params_gpu + ob.norm_targets_offset, 0);
+        slot.arg_table->setAddress(
+            pstg.sample_params_gpu + ob.gather_sources_offset, 1);
+        slot.arg_table->setAddress(pout.compact_input_gpu, 2);
+        encoder->setComputePipelineState(
+            asset_->pipeline(oh.handoff_gather_pipeline_id));
+        encoder->dispatchThreadgroups(MTL::Size::Make(fresh_count, 1, 1),
+                                      MTL::Size::Make(gather_tg, 1, 1));
+        fresh_in_gpu = pout.compact_input_gpu;
+        barrier_before_proj = true;
+      }
+
+      encode_vocab_projection_and_sampling(VocabProjectionArgs{
+          .encoder = encoder,
+          .slot = &slot,
+          .pout = &pout,
+          .pstg = &pstg,
+          .rows = submission.rows,
+          .fresh_input_gpu = fresh_in_gpu,
+          .fresh_count = fresh_count,
+          .row_logits_gpu =
+              std::span<const MTL::GPUAddress>(row_logits_gpu.data(), num_rows),
+          .copy_pairs =
+              std::span<const LogitsCopyPair>(copy_pairs.data(), copy_count),
+          .barrier_before_proj = barrier_before_proj,
+      });
+
+      encoder->endEncoding();
+      slot.command_buffer->endCommandBuffer();
+
+      slot.commit_options->addFeedbackHandler(slot.feedback_block);
+      const MTL4::CommandBuffer* cbs[1] = {slot.command_buffer.get()};
+      queue_->commit(cbs, 1, slot.commit_options.get());
+    }
+    return {};
+  }
+
+  struct FullModelDecoderTailArgs {
+    MTL4::ComputeCommandEncoder* encoder = nullptr;
+    CommandSlot* slot = nullptr;
+    const OutputSlot* out_slot = nullptr;
+    const StagingSlot* stg_slot = nullptr;
+    std::byte* params_base = nullptr;
+    std::uint32_t* next_params_slice = nullptr;
+    bool is_decode = false;
+    bool fuse_final_norm = false;
+    bool encoded_in_cur_cb = false;
+    std::uint32_t active_rows = 0;
+    std::uint32_t num_rows = 0;
+    std::uint32_t chosen_proj_out = 0;
+    std::uint32_t chosen_proj_stg = 0;
+    MTL::GPUAddress last_residual_gpu = 0;
+    MTL::GPUAddress last_input_gpu = 0;
+    MTL::GPUAddress last_output_gpu = 0;
+    std::span<const OutputNormRowTarget> prefill_norm_targets;
+    std::span<const inference::BatchRow> rows;
+    std::span<const std::uint32_t> dec_copy_row_idx;
+    std::span<const MTL::GPUAddress> dec_copy_dst_gpu;
+  };
+
+  void encode_full_model_decoder_tail(
+      const FullModelDecoderTailArgs& a) const noexcept {
+    const MetalDispatchProgram& program = asset_->program();
+    const OutputHeadProgramMeta& oh = program.output_head;
+    const OutputHeadStaticBindings& ob = bindings_.output_head;
+    MTL4::ComputeCommandEncoder* encoder = a.encoder;
+    CommandSlot& slot = *a.slot;
+    const OutputSlot& out_slot = *a.out_slot;
+    const StagingSlot& stg_slot = *a.stg_slot;
+
+    if (!a.is_decode) {
+      if (!a.prefill_norm_targets.empty()) {
+        if (a.encoded_in_cur_cb) {
+          encoder->barrierAfterEncoderStages(MTL::StageDispatch,
+                                             MTL::StageDispatch,
+                                             MTL4::VisibilityOptionDevice);
+        }
+        const auto prefill_final_count =
+            static_cast<std::uint32_t>(a.prefill_norm_targets.size());
+        const std::uint64_t tgt_off = ob.prefill_norm_targets_offset;
+        const std::uint64_t par_off = tgt_off + ob.gather_sources_offset;
+        auto* meta_bytes = static_cast<std::byte*>(stg_slot.attn_meta_cpu_ptr);
+        std::memcpy(meta_bytes + tgt_off, a.prefill_norm_targets.data(),
+                    static_cast<std::size_t>(prefill_final_count) *
+                        sizeof(OutputNormRowTarget));
+        const OutputNormSelectedParams np{
+            .row_count = prefill_final_count,
+            .epsilon = oh.output_norm_eps,
+            .hidden_stride = program.hidden_size,
+            .reserved = 0,
+        };
+        std::memcpy(meta_bytes + par_off, &np, sizeof(np));
+        const MTL::GPUAddress tgt_gpu =
+            stg_slot.attn_meta_gpu_address + tgt_off;
+        const MTL::GPUAddress par_gpu =
+            stg_slot.attn_meta_gpu_address + par_off;
+        if (a.fuse_final_norm) {
+          const std::uint32_t tg =
+              program.pipelines[oh.final_fused_res_norm_selected_pipeline_id]
+                  .threads_per_group;
+          slot.arg_table->setAddress(par_gpu, 0);
+          slot.arg_table->setAddress(tgt_gpu, 1);
+          slot.arg_table->setAddress(a.last_residual_gpu, 2);
+          slot.arg_table->setAddress(a.last_input_gpu, 3);
+          slot.arg_table->setAddress(ob.output_norm_weight_gpu, 4);
+          encoder->setComputePipelineState(
+              asset_->pipeline(oh.final_fused_res_norm_selected_pipeline_id));
+          encoder->dispatchThreadgroups(
+              MTL::Size::Make(prefill_final_count, 1, 1),
+              MTL::Size::Make(tg, 1, 1));
+        } else {
+          const std::uint32_t tg =
+              program.pipelines[oh.final_rmsnorm_selected_pipeline_id]
+                  .threads_per_group;
+          slot.arg_table->setAddress(par_gpu, 0);
+          slot.arg_table->setAddress(tgt_gpu, 1);
+          slot.arg_table->setAddress(ob.output_norm_weight_gpu, 3);
+          slot.arg_table->setAddress(a.last_output_gpu, 4);
+          encoder->setComputePipelineState(
+              asset_->pipeline(oh.final_rmsnorm_selected_pipeline_id));
+          encoder->dispatchThreadgroups(
+              MTL::Size::Make(prefill_final_count, 1, 1),
+              MTL::Size::Make(tg, 1, 1));
+        }
+      }
+      return;
+    }
+
+    if (a.encoded_in_cur_cb) {
+      encoder->barrierAfterEncoderStages(MTL::StageDispatch, MTL::StageDispatch,
+                                         MTL4::VisibilityOptionDevice);
+    }
+    const std::uint32_t p_slice = (*a.next_params_slice)++;
+    const SegmentDispatchParams np{
+        .token_count = a.active_rows,
+        .epsilon = oh.output_norm_eps,
+        .hidden_stride = program.hidden_size,
+        .reserved = 0,
+    };
+    std::memcpy(
+        a.params_base + static_cast<std::size_t>(p_slice) * kParamsSliceBytes,
+        &np, sizeof(np));
+    const MTL::GPUAddress np_gpu =
+        stg_slot.params_gpu_address +
+        static_cast<std::uint64_t>(p_slice) * kParamsSliceBytes;
+    if (a.fuse_final_norm) {
+      const std::uint32_t tg =
+          program.pipelines[oh.final_fused_res_norm_decode_pipeline_id]
+              .threads_per_group;
+      slot.arg_table->setAddress(np_gpu, kBindingParams);
+      slot.arg_table->setAddress(a.last_residual_gpu, kBindingSkipIn);
+      slot.arg_table->setAddress(a.last_input_gpu, kBindingBranchIn);
+      slot.arg_table->setAddress(ob.output_norm_weight_gpu, kBindingNormWeight);
+      slot.arg_table->setAddress(a.last_output_gpu, kBindingResidualOut);
+      slot.arg_table->setAddress(out_slot.norm_out_gpu_address,
+                                 kBindingNormOut);
+      encoder->setComputePipelineState(
+          asset_->pipeline(oh.final_fused_res_norm_decode_pipeline_id));
+      encoder->dispatchThreadgroups(MTL::Size::Make(a.active_rows, 1, 1),
+                                    MTL::Size::Make(tg, 1, 1));
+    } else {
+      const std::uint32_t tg =
+          program.pipelines[oh.final_rmsnorm_decode_pipeline_id]
+              .threads_per_group;
+      slot.arg_table->setAddress(np_gpu, kBindingParams);
+      slot.arg_table->setAddress(ob.output_norm_weight_gpu, kBindingNormWeight);
+      slot.arg_table->setAddress(a.last_output_gpu, kBindingResidualOut);
+      slot.arg_table->setAddress(out_slot.norm_out_gpu_address,
+                                 kBindingNormOut);
+      encoder->setComputePipelineState(
+          asset_->pipeline(oh.final_rmsnorm_decode_pipeline_id));
+      encoder->dispatchThreadgroups(MTL::Size::Make(a.active_rows, 1, 1),
+                                    MTL::Size::Make(tg, 1, 1));
+    }
+
+    const ProjectOutputSlot& pout = project_output_slots_[a.chosen_proj_out];
+    const ProjectStagingSlot& pstg = project_staging_slots_[a.chosen_proj_stg];
+    const std::uint64_t logits_row_bytes =
+        static_cast<std::uint64_t>(oh.logits_stride_elems) * sizeof(float);
+    std::array<MTL::GPUAddress, kMaxAttentionBatchRows> row_logits_gpu{};
+    for (std::uint32_t r = 0; r < a.num_rows; ++r) {
+      row_logits_gpu[r] =
+          pout.logits_gpu + static_cast<std::uint64_t>(r) * logits_row_bytes;
+    }
+    const auto dec_copy_count =
+        static_cast<std::uint32_t>(a.dec_copy_row_idx.size());
+    std::array<LogitsCopyPair, kMaxAttentionBatchRows> copy_pairs{};
+    for (std::uint32_t c = 0; c < dec_copy_count; ++c) {
+      copy_pairs[c] = LogitsCopyPair{
+          .src_gpu_addr = pout.logits_gpu +
+                          static_cast<std::uint64_t>(a.dec_copy_row_idx[c]) *
+                              logits_row_bytes,
+          .dst_gpu_addr = a.dec_copy_dst_gpu[c],
+      };
+    }
+    encode_vocab_projection_and_sampling(VocabProjectionArgs{
+        .encoder = encoder,
+        .slot = &slot,
+        .pout = &pout,
+        .pstg = &pstg,
+        .rows = a.rows,
+        .fresh_input_gpu = out_slot.norm_out_gpu_address,
+        .fresh_count = a.num_rows,
+        .row_logits_gpu =
+            std::span<const MTL::GPUAddress>(row_logits_gpu.data(), a.num_rows),
+        .copy_pairs =
+            std::span<const LogitsCopyPair>(copy_pairs.data(), dec_copy_count),
+        .barrier_before_proj = true,
+    });
+  }
+
+  struct ValidatedDecoderBatchRows {
+    std::uint32_t cow_count = 0;
+    std::uint32_t counted_tokens = 0;
+    std::uint32_t max_row_tokens = 0;
+    std::uint32_t max_visible_len = 0;
+    std::array<OutputNormRowTarget, kMaxAttentionBatchRows>
+        prefill_norm_targets{};
+    std::array<std::uint32_t, kMaxAttentionBatchRows>
+        prefill_handoff_buffer_ids{};
+    std::uint32_t prefill_final_count = 0;
+    std::array<std::uint32_t, kMaxAttentionBatchRows> row_ret_slots{};
+    std::array<std::uint8_t, kMaxAttentionBatchRows> row_ret_written{};
+    std::array<MTL::GPUAddress, kMaxAttentionBatchRows> dec_copy_dst_gpu{};
+    std::array<std::uint32_t, kMaxAttentionBatchRows> dec_copy_row_idx{};
+    std::uint32_t dec_copy_count = 0;
+  };
+
+  Result<void> validate_decoder_batch_rows(
+      const inference::BatchSubmission& submission, bool is_decode,
+      bool is_full_model, bool policy_prevalidated,
+      ValidatedDecoderBatchRows& out) const {
+    const MetalDispatchProgram& program = asset_->program();
+    const DecoderProgramMeta& dm = program.decoder;
+    const DecoderStaticBindings& db = bindings_.decoder;
     const std::uint32_t num_rows =
         static_cast<std::uint32_t>(submission.rows.size());
     const std::uint32_t pg_count = db.physical_group_count;
     const std::uint32_t page_tokens = dm.page_tokens;
 
-    std::uint32_t cow_count = 0;
-    std::uint32_t counted_tokens = 0;
-    std::uint32_t max_row_tokens = 0;
-    std::uint32_t max_visible_len = 0;
+    std::array<std::uint32_t, kMaxAttentionBatchRows> prefill_handoff_indices{};
 
     for (std::uint32_t r = 0; r < num_rows; ++r) {
       const inference::BatchRow& row = submission.rows[r];
@@ -3129,8 +4438,9 @@ class MetalBatchExecutorCore
               kStage, ErrorCode::kInvalidArgument,
               "BatchRow page_table does not cover all visible/written pages");
         }
-        max_visible_len = std::max(
-            max_visible_len, static_cast<std::uint32_t>(kv_end - vis_start));
+        out.max_visible_len =
+            std::max(out.max_visible_len,
+                     static_cast<std::uint32_t>(kv_end - vis_start));
       }
 
       for (const inference::BatchStateCopy& cp :
@@ -3162,24 +4472,150 @@ class MetalBatchExecutorCore
               "decoder pending CoW partial-tail copy has invalid page IDs or "
               "token count");
         }
-        if (cow_count >= db.max_cow_copies) {
+        if (out.cow_count >= db.max_cow_copies) {
           return internal::fail_static(
               kStage, ErrorCode::kLimitExceeded,
               "decoder submission exceeds max CoW copies per submission");
         }
-        ++cow_count;
+        ++out.cow_count;
       }
 
-      counted_tokens += row.valid_tokens;
-      max_row_tokens = std::max(max_row_tokens, row.valid_tokens);
+      if (is_full_model) {
+        if (!is_decode && row.is_final_chunk) {
+          if (!row.handoff_lease.has_value()) {
+            return internal::fail_static(
+                kStage, ErrorCode::kInvalidArgument,
+                "final prefill chunk row is missing required handoff_lease");
+          }
+          auto h_res = resolve_handoff_lease(*row.handoff_lease,
+                                             submission.scratch_leases);
+          if (!h_res) {
+            return std::unexpected(h_res.error());
+          }
+          for (std::uint32_t k = 0; k < out.prefill_final_count; ++k) {
+            if (prefill_handoff_indices[k] == h_res->first) {
+              return internal::fail_static(
+                  kStage, ErrorCode::kInvalidArgument,
+                  "two final prefill rows target the same handoff slot");
+            }
+          }
+          prefill_handoff_indices[out.prefill_final_count] = h_res->first;
+          out.prefill_handoff_buffer_ids[out.prefill_final_count] =
+              row.handoff_lease->buffer_id;
+          out.prefill_norm_targets[out.prefill_final_count] =
+              OutputNormRowTarget{
+                  .src_row_index = out.counted_tokens + row.valid_tokens - 1U,
+                  .reserved = 0U,
+                  .dst_gpu_addr = h_res->second,
+              };
+          ++out.prefill_final_count;
+        } else if (is_decode) {
+          if (!policy_prevalidated) {
+            if (auto ok = inference::validate_sampling_policy(row.sampling);
+                !ok) {
+              return internal::fail_static(
+                  kStage, ErrorCode::kInvalidArgument,
+                  "decode row has invalid ResolvedSamplingPolicy");
+            }
+          }
+          if (row.private_state.retained_logits_binding.has_value()) {
+            auto dst_addr = validate_retained_logits_binding(
+                *row.private_state.retained_logits_binding);
+            if (!dst_addr) {
+              return std::unexpected(dst_addr.error());
+            }
+            const std::uint32_t dst_slot =
+                row.private_state.retained_logits_binding->slot_id;
+            for (std::uint32_t c = 0; c < r; ++c) {
+              if (out.row_ret_written[c] != 0U &&
+                  out.row_ret_slots[c] == dst_slot) {
+                return internal::fail_static(
+                    kStage, ErrorCode::kInvalidArgument,
+                    "two decode rows target the same retained_logits slot");
+              }
+            }
+            out.row_ret_slots[r] = dst_slot;
+            out.row_ret_written[r] = 1U;
+            out.dec_copy_dst_gpu[out.dec_copy_count] = *dst_addr;
+            out.dec_copy_row_idx[out.dec_copy_count] = r;
+            ++out.dec_copy_count;
+          }
+        }
+      }
+
+      out.counted_tokens += row.valid_tokens;
+      out.max_row_tokens = std::max(out.max_row_tokens, row.valid_tokens);
     }
 
-    if (counted_tokens != submission.total_valid_tokens) {
+    if (out.counted_tokens != submission.total_valid_tokens) {
       return internal::fail_static(
           kStage, ErrorCode::kInvalidArgument,
           "BatchSubmission total_valid_tokens does not match row token sum");
     }
-    const std::uint32_t active_rows = counted_tokens;
+    return {};
+  }
+
+  Result<void> submit_decoder_batch(
+      const inference::BatchSubmission& submission,
+      inference::BatchCompletion&& completion) const {
+    const MetalDispatchProgram& program = asset_->program();
+    const DecoderProgramMeta& dm = program.decoder;
+    const DecoderStaticBindings& db = bindings_.decoder;
+    const bool is_full_model = bindings_.output_head.enabled;
+
+    if (is_full_model &&
+        submission.phase == runtime::ExecutionPhase::kProjectAndSample) {
+      return submit_full_model_project_and_sample(submission,
+                                                  std::move(completion));
+    }
+
+    const bool is_decode =
+        (submission.phase == runtime::ExecutionPhase::kDecode);
+    if (!is_decode && submission.phase != runtime::ExecutionPhase::kPrefill) {
+      return internal::fail_static(
+          kStage, ErrorCode::kUnsupported,
+          "Metal decoder stack supports kPrefill and kDecode phases only");
+    }
+    if (submission.rows.size() > db.max_sequences ||
+        submission.rows.size() > kMaxAttentionBatchRows) {
+      return internal::fail_static(
+          kStage, ErrorCode::kLimitExceeded,
+          "BatchSubmission row count exceeds prepared max_sequences");
+    }
+    const std::uint32_t max_phase_tokens =
+        is_decode ? dm.max_decode_tokens : program.max_batch_tokens;
+    if (submission.total_valid_tokens == 0 ||
+        submission.total_valid_tokens > max_phase_tokens) {
+      return internal::fail_static(
+          kStage, ErrorCode::kLimitExceeded,
+          "BatchSubmission valid token count exceeds prepared decoder phase "
+          "capacity");
+    }
+
+    const std::uint32_t num_rows =
+        static_cast<std::uint32_t>(submission.rows.size());
+    const std::uint32_t pg_count = db.physical_group_count;
+
+    const bool policy_prevalidated = inference::scheduler_internal::
+        BatchCompletionFactory::policy_prevalidated(completion);
+
+    ValidatedDecoderBatchRows vrows{};
+    if (auto ok = validate_decoder_batch_rows(
+            submission, is_decode, is_full_model, policy_prevalidated, vrows);
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+    const std::uint32_t cow_count = vrows.cow_count;
+    const std::uint32_t max_row_tokens = vrows.max_row_tokens;
+    const std::uint32_t max_visible_len = vrows.max_visible_len;
+    const auto& prefill_norm_targets = vrows.prefill_norm_targets;
+    const std::uint32_t prefill_final_count = vrows.prefill_final_count;
+    const auto& row_ret_slots = vrows.row_ret_slots;
+    const auto& row_ret_written = vrows.row_ret_written;
+    const auto& dec_copy_dst_gpu = vrows.dec_copy_dst_gpu;
+    const auto& dec_copy_row_idx = vrows.dec_copy_row_idx;
+    const std::uint32_t dec_copy_count = vrows.dec_copy_count;
+    const std::uint32_t active_rows = vrows.counted_tokens;
 
     // Linear row-range coverage of `[1, program.max_batch_tokens]` is proven
     // once during preparation (`validate_program_pipelines`).
@@ -3208,6 +4644,12 @@ class MetalBatchExecutorCore
     std::uint32_t leased_d3 = kUnset;
     std::uint32_t leased_d4 = kUnset;
     std::uint32_t leased_d5 = kUnset;
+    std::uint32_t leased_p_compact = kUnset;
+    std::uint32_t leased_p_logits = kUnset;
+    std::uint32_t leased_p_pa = kUnset;
+    std::uint32_t leased_p_pb = kUnset;
+    std::uint32_t leased_p_res = kUnset;
+    std::uint32_t leased_p_sp = kUnset;
 
     for (const inference::BatchScratchLease& lease :
          submission.scratch_leases) {
@@ -3221,7 +4663,11 @@ class MetalBatchExecutorCore
            lease.role == runtime::ScratchBufferRole::kOutputHandoff)) {
         continue;
       }
-      if (entry.is_decode != is_decode || lease.phase != submission.phase) {
+      const bool is_proj_lease =
+          (is_full_model && is_decode &&
+           lease.phase == runtime::ExecutionPhase::kProjectAndSample);
+      if (!is_proj_lease &&
+          (entry.is_decode != is_decode || lease.phase != submission.phase)) {
         return internal::fail_static(
             kStage, ErrorCode::kInvalidArgument,
             "BatchScratchLease phase does not match Metal decoder submission "
@@ -3317,6 +4763,24 @@ class MetalBatchExecutorCore
         case BufferLookupEntry::Kind::kDiagNextInNorm:
           ok = set_or_conflict(leased_d5);
           break;
+        case BufferLookupEntry::Kind::kOutCompactInput:
+          ok = is_proj_lease && set_or_conflict(leased_p_compact);
+          break;
+        case BufferLookupEntry::Kind::kOutLogits:
+          ok = is_proj_lease && set_or_conflict(leased_p_logits);
+          break;
+        case BufferLookupEntry::Kind::kOutPairA:
+          ok = is_proj_lease && set_or_conflict(leased_p_pa);
+          break;
+        case BufferLookupEntry::Kind::kOutPairB:
+          ok = is_proj_lease && set_or_conflict(leased_p_pb);
+          break;
+        case BufferLookupEntry::Kind::kOutResultTokens:
+          ok = is_proj_lease && set_or_conflict(leased_p_res);
+          break;
+        case BufferLookupEntry::Kind::kOutSampleParams:
+          ok = is_proj_lease && set_or_conflict(leased_p_sp);
+          break;
         case BufferLookupEntry::Kind::kGatheredInput:
         case BufferLookupEntry::Kind::kHandoffInput:
         case BufferLookupEntry::Kind::kNone:
@@ -3370,6 +4834,27 @@ class MetalBatchExecutorCore
     }
     const std::uint32_t chosen_staging = leased_params;
 
+    const bool need_proj_slots = (is_full_model && is_decode);
+    std::uint32_t chosen_proj_out = 0;
+    std::uint32_t chosen_proj_stg = 0;
+    if (need_proj_slots) {
+      if (leased_p_compact == kUnset || leased_p_logits == kUnset ||
+          leased_p_pa == kUnset || leased_p_pb == kUnset ||
+          leased_p_res == kUnset || leased_p_compact != leased_p_logits ||
+          leased_p_compact != leased_p_pa || leased_p_compact != leased_p_pb ||
+          leased_p_compact != leased_p_res ||
+          leased_p_compact >= project_output_slots_.size() ||
+          leased_p_sp == kUnset ||
+          leased_p_sp >= project_staging_slots_.size()) {
+        return internal::fail_static(
+            kStage, ErrorCode::kInvalidArgument,
+            "full-model decode submission missing required kProjectAndSample "
+            "leases");
+      }
+      chosen_proj_out = leased_p_compact;
+      chosen_proj_stg = leased_p_sp;
+    }
+
     auto& phase_out_in_use = is_decode ? shared_->decode_output_slot_in_use
                                        : shared_->output_slot_in_use;
     auto& phase_stg_in_use = is_decode ? shared_->decode_staging_slot_in_use
@@ -3408,6 +4893,41 @@ class MetalBatchExecutorCore
             "leased Metal decoder staging slot is already in flight",
             Retryability::kTransient);
       }
+      if (need_proj_slots &&
+          (shared_->project_output_slot_in_use[chosen_proj_out] != 0U ||
+           shared_->project_staging_slot_in_use[chosen_proj_stg] != 0U)) {
+        return internal::fail_static(
+            kStage, ErrorCode::kBusy,
+            "leased Metal projection output or staging slot is already in "
+            "flight",
+            Retryability::kTransient);
+      }
+      if (is_full_model && !from_runner_ &&
+          !runtime::preparation_internal::PreparedModelAccess::is_engine_bound(
+              *prepared_model_)) {
+        for (std::uint32_t k = 0; k < prefill_final_count; ++k) {
+          const std::uint32_t bid = vrows.prefill_handoff_buffer_ids[k];
+          for (const auto& tp : shared_->runner_placements) {
+            if (tp.owner_tag != 0ULL && tp.lease.buffer_id == bid) {
+              return internal::fail_static(
+                  kStage, ErrorCode::kBusy,
+                  "handoff destination slot is owned by a live runner lease",
+                  Retryability::kTransient);
+            }
+          }
+        }
+        for (std::uint32_t r = 0; r < num_rows; ++r) {
+          if (row_ret_written[r] != 0U &&
+              row_ret_slots[r] < shared_->retained_logits_slot_in_use.size() &&
+              shared_->retained_logits_slot_in_use[row_ret_slots[r]] != 0U) {
+            return internal::fail_static(
+                kStage, ErrorCode::kBusy,
+                "retained logits destination slot is owned by a live runner "
+                "lease",
+                Retryability::kTransient);
+          }
+        }
+      }
       for (std::uint32_t r = 0; r < num_rows; ++r) {
         const std::uint32_t slot_id = submission.rows[r].slot_index;
         for (std::uint32_t g = 0; g < pg_count; ++g) {
@@ -3436,6 +4956,10 @@ class MetalBatchExecutorCore
 
       phase_out_in_use[chosen_out] = 1U;
       phase_stg_in_use[chosen_staging] = 1U;
+      if (need_proj_slots) {
+        shared_->project_output_slot_in_use[chosen_proj_out] = 1U;
+        shared_->project_staging_slot_in_use[chosen_proj_stg] = 1U;
+      }
       ++shared_->total_in_flight;
       if (is_decode) {
         ++shared_->exec_decode_in_flight;
@@ -3445,12 +4969,17 @@ class MetalBatchExecutorCore
       CommandSlot& sl = slots_[chosen_slot];
       sl.in_use = true;
       sl.active_is_decode = is_decode;
+      sl.active_is_project_only = false;
+      sl.active_has_project_slots = need_proj_slots;
       sl.active_tracks_phase = true;
       sl.active_output_slot = chosen_out;
       sl.active_staging_slot = chosen_staging;
+      sl.active_proj_output_slot = chosen_proj_out;
+      sl.active_proj_staging_slot = chosen_proj_stg;
       sl.submission_id = submission.submission_id;
       sl.token_count = active_rows;
-      sl.has_projected_turns = false;
+      sl.fresh_projected_count = need_proj_slots ? num_rows : 0U;
+      sl.has_projected_turns = need_proj_slots;
       sl.active_pt_slot_count = 0;
       sl.row_count = num_rows;
       for (std::uint32_t r = 0; r < num_rows; ++r) {
@@ -3463,6 +4992,14 @@ class MetalBatchExecutorCore
         sl.row_turn_ids[r] = submission.rows[r].turn_id;
         sl.row_slot_indices[r] = slot_id;
         sl.row_start_positions[r] = submission.rows[r].start_position;
+        sl.row_valid_tokens[r] = submission.rows[r].valid_tokens;
+        sl.row_storage_gens[r] =
+            submission.rows[r].private_state.storage_generation;
+        sl.row_retained_slots[r] = row_ret_slots[r];
+        sl.row_retained_written[r] = row_ret_written[r];
+        if (need_proj_slots && r < sl.projected_turn_ids.size()) {
+          sl.projected_turn_ids[r] = submission.rows[r].turn_id;
+        }
       }
       sl.in_flight_core = this->shared_from_this();
       ++in_flight_count_;
@@ -3491,6 +5028,10 @@ class MetalBatchExecutorCore
         slot.active_pt_slot_count = 0;
         phase_out_in_use[chosen_out] = 0U;
         phase_stg_in_use[chosen_staging] = 0U;
+        if (need_proj_slots) {
+          shared_->project_output_slot_in_use[chosen_proj_out] = 0U;
+          shared_->project_staging_slot_in_use[chosen_proj_stg] = 0U;
+        }
         if (shared_->total_in_flight > 0U) {
           --shared_->total_in_flight;
         }
@@ -3503,6 +5044,7 @@ class MetalBatchExecutorCore
         }
         released_core = std::move(slot.in_flight_core);
         slot.active_tracks_phase = false;
+        slot.active_has_project_slots = false;
         slot.in_use = false;
         --in_flight_count_;
         drain_cv_.notify_all();
@@ -3715,7 +5257,21 @@ class MetalBatchExecutorCore
           };
 #endif
 
-      for (std::size_t i = 0; i < program.dispatches.size(); ++i) {
+      const bool fuse_final_norm =
+          is_full_model &&
+          program.output_head.resolved_norm_mode ==
+              OutputNormMode::kFusedFinalResidualRmsNorm &&
+          !program.dispatches.empty() &&
+          program.dispatches.back().kind == DispatchStepKind::kResidualAdd
+#ifdef METALLM_DIAGNOSTICS
+          && !do_diag_cap
+#endif
+          ;
+      const std::size_t dispatch_limit = fuse_final_norm
+                                             ? (program.dispatches.size() - 1U)
+                                             : program.dispatches.size();
+
+      for (std::size_t i = 0; i < dispatch_limit; ++i) {
         const DispatchStepSpec& step = program.dispatches[i];
         const std::uint32_t target_cb_group =
             (num_cbs > 1U && step.command_buffer_group < num_cbs)
@@ -4254,6 +5810,35 @@ class MetalBatchExecutorCore
 #endif
       }
 
+      if (is_full_model) {
+        const DispatchStepSpec& last_step = program.dispatches.back();
+        encode_full_model_decoder_tail(FullModelDecoderTailArgs{
+            .encoder = encoder,
+            .slot = &slot,
+            .out_slot = &out_slot,
+            .stg_slot = &stg_slot,
+            .params_base = params_base,
+            .next_params_slice = &next_params_slice,
+            .is_decode = is_decode,
+            .fuse_final_norm = fuse_final_norm,
+            .encoded_in_cur_cb = encoded_in_cur_cb,
+            .active_rows = active_rows,
+            .num_rows = num_rows,
+            .chosen_proj_out = chosen_proj_out,
+            .chosen_proj_stg = chosen_proj_stg,
+            .last_residual_gpu = resolve_step_addr(last_step.residual_slot),
+            .last_input_gpu = resolve_step_addr(last_step.input_slot),
+            .last_output_gpu = resolve_step_addr(last_step.output_slot),
+            .prefill_norm_targets = std::span<const OutputNormRowTarget>(
+                prefill_norm_targets.data(), prefill_final_count),
+            .rows = submission.rows,
+            .dec_copy_row_idx = std::span<const std::uint32_t>(
+                dec_copy_row_idx.data(), dec_copy_count),
+            .dec_copy_dst_gpu = std::span<const MTL::GPUAddress>(
+                dec_copy_dst_gpu.data(), dec_copy_count),
+        });
+      }
+
       encoder->endEncoding();
       cur_cb->endCommandBuffer();
       const std::uint32_t committed_cbs = cur_cb_group + 1U;
@@ -4273,11 +5858,17 @@ class MetalBatchExecutorCore
     std::shared_ptr<const MetalBatchExecutorCore> core_guard;
     std::uint64_t submission_id = 0;
     std::uint32_t token_count = 0;
+    std::uint32_t fresh_projected_count = 0;
     std::uint32_t output_slot_idx = 0;
     std::uint32_t staging_slot_idx = 0;
+    std::uint32_t proj_output_slot_idx = 0;
+    std::uint32_t proj_staging_slot_idx = 0;
     bool active_is_decode = false;
+    bool active_is_project_only = false;
+    bool active_has_project_slots = false;
     bool active_tracks_phase = false;
     bool has_projected_turns = false;
+    std::uint32_t snap_row_count = 0;
     inference::BatchCompletion completion;
     {
       const std::scoped_lock lock(slot_mutex_);
@@ -4286,11 +5877,17 @@ class MetalBatchExecutorCore
       core_guard = std::move(slot.in_flight_core);
       submission_id = slot.submission_id;
       token_count = slot.token_count;
+      fresh_projected_count = slot.fresh_projected_count;
       output_slot_idx = slot.active_output_slot;
       staging_slot_idx = slot.active_staging_slot;
+      proj_output_slot_idx = slot.active_proj_output_slot;
+      proj_staging_slot_idx = slot.active_proj_staging_slot;
       active_is_decode = slot.active_is_decode;
+      active_is_project_only = slot.active_is_project_only;
+      active_has_project_slots = slot.active_has_project_slots;
       active_tracks_phase = slot.active_tracks_phase;
       has_projected_turns = slot.has_projected_turns;
+      snap_row_count = slot.row_count;
       completion = std::move(slot.completion);
     }
 
@@ -4309,107 +5906,152 @@ class MetalBatchExecutorCore
       }
     }
 
+    std::array<std::uint32_t, kMaxAttentionBatchRows> sampled_tokens{};
+    if (gpu_ok && active_has_project_slots &&
+        proj_output_slot_idx < project_output_slots_.size()) {
+      const ProjectOutputSlot& pout =
+          project_output_slots_[proj_output_slot_idx];
+      const std::uint32_t n = std::min<std::uint32_t>(
+          snap_row_count, static_cast<std::uint32_t>(sampled_tokens.size()));
+      if (pout.result_tokens_cpu != nullptr &&
+          static_cast<std::uint64_t>(n) * sizeof(std::uint32_t) <=
+              pout.result_tokens_capacity_bytes) {
+        std::memcpy(sampled_tokens.data(), pout.result_tokens_cpu,
+                    static_cast<std::size_t>(n) * sizeof(std::uint32_t));
+      }
+    }
+
 #ifdef METALLM_DIAGNOSTICS
     // Capture reads ONLY this submission's dedicated, physically disjoint
-    // leased output slot while `output_slots_[output_slot_idx].in_use` stays
-    // true.
+    // leased output slot while its slot-in-use flag stays true.
     if (gpu_ok && capture_sink_.on_capture != nullptr) {
       const MetalDispatchProgram& program = asset_->program();
-      const OutputSlot& out_slot = active_is_decode
-                                       ? decode_output_slots_[output_slot_idx]
-                                       : output_slots_[output_slot_idx];
       SegmentCaptureView view{};
       view.submission_id = submission_id;
       view.token_count = token_count;
       view.hidden_size = program.hidden_size;
       view.resolved_mode = program.resolved_mode;
 
-      if (bindings_.has_embed_norm) {
-        const std::size_t h_bytes =
-            static_cast<std::size_t>(token_count) *
-            static_cast<std::size_t>(program.hidden_size) * 2U;
-        if (out_slot.residual_cpu_ptr != nullptr &&
-            h_bytes <= out_slot.residual_capacity_bytes) {
-          view.residual_bf16 = {out_slot.residual_cpu_ptr, h_bytes};
-        }
-        if (out_slot.norm_out_cpu_ptr != nullptr &&
-            h_bytes <= out_slot.norm_out_capacity_bytes) {
-          view.normalized_bf16 = {out_slot.norm_out_cpu_ptr, h_bytes};
-        }
-      }
-      if (bindings_.has_primary_out) {
-        view.primary_cols = program.primary_output_cols;
-        view.primary_encoding = program.primary_output_encoding;
-        const std::size_t p_bytes =
-            static_cast<std::size_t>(token_count) *
-            static_cast<std::size_t>(program.primary_output_cols) *
-            static_cast<std::size_t>(
-                elem_size_bytes(program.primary_output_encoding));
-        if (out_slot.primary_cpu_ptr != nullptr &&
-            p_bytes <= out_slot.primary_capacity_bytes) {
-          view.primary_output = {out_slot.primary_cpu_ptr, p_bytes};
-        }
-      }
-      if (bindings_.has_secondary_out) {
-        view.secondary_cols = program.secondary_output_cols;
-        view.secondary_encoding = program.secondary_output_encoding;
-        const std::size_t s_bytes =
-            static_cast<std::size_t>(token_count) *
-            static_cast<std::size_t>(program.secondary_output_cols) *
-            static_cast<std::size_t>(
-                elem_size_bytes(program.secondary_output_encoding));
-        if (out_slot.secondary_cpu_ptr != nullptr &&
-            s_bytes <= out_slot.secondary_capacity_bytes) {
-          view.secondary_output = {out_slot.secondary_cpu_ptr, s_bytes};
-        }
-      }
-      if (bindings_.attn.enabled && out_slot.q_scratch_cpu_ptr != nullptr) {
-        const std::uint32_t q_cols =
-            program.attention.num_q_heads * program.attention.head_dim;
-        view.prepared_q_cols = q_cols;
-        const std::size_t q_bytes = static_cast<std::size_t>(token_count) *
-                                    static_cast<std::size_t>(q_cols) * 2U;
-        if (q_bytes <= out_slot.q_scratch_capacity_bytes) {
-          view.prepared_q_bf16 = {out_slot.q_scratch_cpu_ptr, q_bytes};
-        }
-      }
-      if (bindings_.decoder.enabled && bindings_.has_decoder_diag_capture &&
-          program.decoder.diagnostic_capture_layer <
-              program.decoder.layer_count) {
-        view.decoder_capture_layer = program.decoder.diagnostic_capture_layer;
-        const std::size_t h_bytes =
-            static_cast<std::size_t>(token_count) *
-            static_cast<std::size_t>(program.hidden_size) * 2U;
-        auto bind_cap = [&](const typename OutputSlot::DiagCaptureBuf& buf,
-                            std::span<const std::byte>& dst) {
-          if (buf.cpu_ptr != nullptr && h_bytes <= buf.capacity_bytes) {
-            dst = {buf.cpu_ptr, h_bytes};
+      if (!active_is_project_only) {
+        const OutputSlot& out_slot = active_is_decode
+                                         ? decode_output_slots_[output_slot_idx]
+                                         : output_slots_[output_slot_idx];
+        if (bindings_.has_embed_norm) {
+          const std::size_t h_bytes =
+              static_cast<std::size_t>(token_count) *
+              static_cast<std::size_t>(program.hidden_size) * 2U;
+          if (out_slot.residual_cpu_ptr != nullptr &&
+              h_bytes <= out_slot.residual_capacity_bytes) {
+            view.residual_bf16 = {out_slot.residual_cpu_ptr, h_bytes};
           }
-        };
-        bind_cap(out_slot.diag_layer_in, view.decoder_layer_input_bf16);
-        bind_cap(out_slot.diag_layer_in_norm,
-                 view.decoder_layer_input_norm_bf16);
-        bind_cap(out_slot.diag_layer_post_attn_res,
-                 view.decoder_layer_post_attn_residual_bf16);
-        bind_cap(out_slot.diag_layer_ffn_norm,
-                 view.decoder_layer_ffn_norm_bf16);
-        bind_cap(out_slot.diag_layer_out, view.decoder_layer_output_bf16);
-        if (program.decoder.diagnostic_capture_layer + 1U <
-            program.decoder.layer_count) {
-          bind_cap(out_slot.diag_next_in_norm,
-                   view.decoder_next_layer_input_norm_bf16);
+          if (out_slot.norm_out_cpu_ptr != nullptr &&
+              h_bytes <= out_slot.norm_out_capacity_bytes) {
+            view.normalized_bf16 = {out_slot.norm_out_cpu_ptr, h_bytes};
+          }
+        }
+        if (bindings_.has_primary_out) {
+          view.primary_cols = program.primary_output_cols;
+          view.primary_encoding = program.primary_output_encoding;
+          const std::size_t p_bytes =
+              static_cast<std::size_t>(token_count) *
+              static_cast<std::size_t>(program.primary_output_cols) *
+              static_cast<std::size_t>(
+                  elem_size_bytes(program.primary_output_encoding));
+          if (out_slot.primary_cpu_ptr != nullptr &&
+              p_bytes <= out_slot.primary_capacity_bytes) {
+            view.primary_output = {out_slot.primary_cpu_ptr, p_bytes};
+          }
+        }
+        if (bindings_.has_secondary_out) {
+          view.secondary_cols = program.secondary_output_cols;
+          view.secondary_encoding = program.secondary_output_encoding;
+          const std::size_t s_bytes =
+              static_cast<std::size_t>(token_count) *
+              static_cast<std::size_t>(program.secondary_output_cols) *
+              static_cast<std::size_t>(
+                  elem_size_bytes(program.secondary_output_encoding));
+          if (out_slot.secondary_cpu_ptr != nullptr &&
+              s_bytes <= out_slot.secondary_capacity_bytes) {
+            view.secondary_output = {out_slot.secondary_cpu_ptr, s_bytes};
+          }
+        }
+        if (bindings_.attn.enabled && out_slot.q_scratch_cpu_ptr != nullptr) {
+          const std::uint32_t q_cols =
+              program.attention.num_q_heads * program.attention.head_dim;
+          view.prepared_q_cols = q_cols;
+          const std::size_t q_bytes = static_cast<std::size_t>(token_count) *
+                                      static_cast<std::size_t>(q_cols) * 2U;
+          if (q_bytes <= out_slot.q_scratch_capacity_bytes) {
+            view.prepared_q_bf16 = {out_slot.q_scratch_cpu_ptr, q_bytes};
+          }
+        }
+        if (bindings_.decoder.enabled && bindings_.has_decoder_diag_capture &&
+            program.decoder.diagnostic_capture_layer <
+                program.decoder.layer_count) {
+          view.decoder_capture_layer = program.decoder.diagnostic_capture_layer;
+          const std::size_t h_bytes =
+              static_cast<std::size_t>(token_count) *
+              static_cast<std::size_t>(program.hidden_size) * 2U;
+          auto bind_cap = [&](const typename OutputSlot::DiagCaptureBuf& buf,
+                              std::span<const std::byte>& dst) {
+            if (buf.cpu_ptr != nullptr && h_bytes <= buf.capacity_bytes) {
+              dst = {buf.cpu_ptr, h_bytes};
+            }
+          };
+          bind_cap(out_slot.diag_layer_in, view.decoder_layer_input_bf16);
+          bind_cap(out_slot.diag_layer_in_norm,
+                   view.decoder_layer_input_norm_bf16);
+          bind_cap(out_slot.diag_layer_post_attn_res,
+                   view.decoder_layer_post_attn_residual_bf16);
+          bind_cap(out_slot.diag_layer_ffn_norm,
+                   view.decoder_layer_ffn_norm_bf16);
+          bind_cap(out_slot.diag_layer_out, view.decoder_layer_output_bf16);
+          if (program.decoder.diagnostic_capture_layer + 1U <
+              program.decoder.layer_count) {
+            bind_cap(out_slot.diag_next_in_norm,
+                     view.decoder_next_layer_input_norm_bf16);
+          }
         }
       }
-      if (has_projected_turns &&
-          token_count <= slots_[slot_idx].projected_turn_ids.size()) {
-        view.projected_turn_ids = std::span<const std::uint64_t>(
-            slots_[slot_idx].projected_turn_ids.data(), token_count);
+      if (bindings_.output_head.enabled && active_has_project_slots &&
+          proj_output_slot_idx < project_output_slots_.size()) {
+        const OutputHeadProgramMeta& oh = program.output_head;
+        const ProjectOutputSlot& pout =
+            project_output_slots_[proj_output_slot_idx];
+        view.vocab_size = oh.vocab_size;
+        view.dispatch_skipped =
+            (active_is_project_only && fresh_projected_count == 0U);
+        if (pout.logits_cpu != nullptr && fresh_projected_count > 0U) {
+          const std::size_t elems =
+              (fresh_projected_count == 1U)
+                  ? static_cast<std::size_t>(oh.vocab_size)
+                  : (static_cast<std::size_t>(fresh_projected_count) *
+                     static_cast<std::size_t>(oh.logits_stride_elems));
+          if (elems * sizeof(float) <= pout.logits_capacity_bytes) {
+            view.raw_logits_f32 = {pout.logits_cpu, elems};
+          }
+        }
+        if (snap_row_count > 0U) {
+          view.selected_token_ids = std::span<const std::uint32_t>(
+              sampled_tokens.data(), snap_row_count);
+          view.selected_turn_ids = std::span<const std::uint64_t>(
+              slots_[slot_idx].row_turn_ids.data(), snap_row_count);
+        }
+      }
+      if (has_projected_turns) {
+        const std::uint32_t p_cnt =
+            bindings_.output_head.enabled ? fresh_projected_count : token_count;
+        if (p_cnt <= slots_[slot_idx].projected_turn_ids.size()) {
+          view.projected_turn_ids = std::span<const std::uint64_t>(
+              slots_[slot_idx].projected_turn_ids.data(), p_cnt);
+        }
       }
       capture_sink_.on_capture(capture_sink_.ctx, view);
     }
 #else
     (void)submission_id;
     (void)token_count;
+    (void)fresh_projected_count;
     (void)has_projected_turns;
 #endif
 
@@ -4424,6 +6066,10 @@ class MetalBatchExecutorCore
     std::array<std::uint64_t, kMaxAttentionBatchRows> row_turns{};
     std::array<std::uint32_t, kMaxAttentionBatchRows> row_slots{};
     std::array<std::uint64_t, kMaxAttentionBatchRows> row_starts{};
+    std::array<std::uint32_t, kMaxAttentionBatchRows> row_valids{};
+    std::array<std::uint64_t, kMaxAttentionBatchRows> row_gens{};
+    std::array<std::uint32_t, kMaxAttentionBatchRows> row_ret_slots{};
+    std::array<std::uint8_t, kMaxAttentionBatchRows> row_ret_written{};
     std::uint32_t row_count = 0;
     {
       const std::scoped_lock lock(slot_mutex_, shared_->mutex);
@@ -4443,22 +6089,35 @@ class MetalBatchExecutorCore
         row_turns[r] = slot.row_turn_ids[r];
         row_slots[r] = slot.row_slot_indices[r];
         row_starts[r] = slot.row_start_positions[r];
+        row_valids[r] = slot.row_valid_tokens[r];
+        row_gens[r] = slot.row_storage_gens[r];
+        row_ret_slots[r] = slot.row_retained_slots[r];
+        row_ret_written[r] = slot.row_retained_written[r];
       }
       slot.row_count = 0;
       slot.submission_id = 0;
       slot.token_count = 0;
+      slot.fresh_projected_count = 0;
       slot.has_projected_turns = false;
       slot.active_is_decode = false;
+      slot.active_is_project_only = false;
+      slot.active_has_project_slots = false;
       slot.active_tracks_phase = false;
       if (!release_slot_after_complete) {
         slot.in_use = false;
       }
-      if (active_is_decode) {
-        shared_->decode_output_slot_in_use[output_slot_idx] = 0U;
-        shared_->decode_staging_slot_in_use[staging_slot_idx] = 0U;
-      } else {
-        shared_->output_slot_in_use[output_slot_idx] = 0U;
-        shared_->staging_slot_in_use[staging_slot_idx] = 0U;
+      if (!active_is_project_only) {
+        if (active_is_decode) {
+          shared_->decode_output_slot_in_use[output_slot_idx] = 0U;
+          shared_->decode_staging_slot_in_use[staging_slot_idx] = 0U;
+        } else {
+          shared_->output_slot_in_use[output_slot_idx] = 0U;
+          shared_->staging_slot_in_use[staging_slot_idx] = 0U;
+        }
+      }
+      if (active_has_project_slots) {
+        shared_->project_output_slot_in_use[proj_output_slot_idx] = 0U;
+        shared_->project_staging_slot_in_use[proj_staging_slot_idx] = 0U;
       }
       if (shared_->total_in_flight > 0U) {
         --shared_->total_in_flight;
@@ -4479,7 +6138,34 @@ class MetalBatchExecutorCore
 
     if (completion) {
       const ActiveCallbackScope cb_scope(this);
-      if (bindings_.attn.enabled || bindings_.decoder.enabled) {
+      if (bindings_.output_head.enabled) {
+        auto outs = completion.outcomes();
+        const std::size_t n = std::min<std::size_t>(
+            outs.size(), static_cast<std::size_t>(row_count));
+        for (std::size_t r = 0; r < n; ++r) {
+          outs[r].turn_id = row_turns[r];
+          outs[r].slot_index = row_slots[r];
+          outs[r].consumed_tokens =
+              (gpu_ok && !active_is_project_only) ? row_valids[r] : 0U;
+          outs[r].state_confirmed = gpu_ok;
+          outs[r].produced_token = (gpu_ok && active_has_project_slots);
+          outs[r].sampled_token_id =
+              (gpu_ok && active_has_project_slots) ? sampled_tokens[r] : 0U;
+          outs[r].sampled_token_processed = false;
+          outs[r].state_intact = true;
+          outs[r].intact_checkpoint_position = row_starts[r];
+          outs[r].has_error = !gpu_ok;
+          outs[r].storage_generation = gpu_ok ? row_gens[r] : 0ULL;
+          outs[r].has_next_token_logits =
+              (gpu_ok && active_has_project_slots && row_ret_written[r] != 0U);
+          if (outs[r].has_next_token_logits) {
+            outs[r].retained_logits_slot = row_ret_slots[r];
+          } else {
+            outs[r].retained_logits_slot.reset();
+          }
+          outs[r].owner_delta_count = 0U;
+        }
+      } else if (bindings_.attn.enabled || bindings_.decoder.enabled) {
         auto outs = completion.outcomes();
         const std::size_t n = std::min<std::size_t>(
             outs.size(), static_cast<std::size_t>(row_count));
@@ -4558,6 +6244,8 @@ class MetalBatchExecutorCore
   mutable std::vector<StagingSlot> staging_slots_;
   mutable std::vector<OutputSlot> decode_output_slots_;
   mutable std::vector<StagingSlot> decode_staging_slots_;
+  mutable std::vector<ProjectOutputSlot> project_output_slots_;
+  mutable std::vector<ProjectStagingSlot> project_staging_slots_;
   mutable std::vector<CommandSlot> slots_;
   mutable std::uint32_t next_slot_ = 0;
   mutable std::uint32_t in_flight_count_ = 0;
@@ -4566,6 +6254,7 @@ class MetalBatchExecutorCore
   bool resources_released_ = false;
   std::atomic<double>* last_gpu_us_ = nullptr;
   bool stop_at_segment_boundary_ = false;
+  bool from_runner_ = false;
 
 #ifdef METALLM_DIAGNOSTICS
   SegmentCaptureSink capture_sink_{};
@@ -4584,6 +6273,8 @@ class MetalBatchExecutorImpl final : public inference::BatchExecutor {
   using HandoffInputSlot = typename Core::HandoffInputSlot;
   using OutputSlot = typename Core::OutputSlot;
   using StagingSlot = typename Core::StagingSlot;
+  using ProjectOutputSlot = typename Core::ProjectOutputSlot;
+  using ProjectStagingSlot = typename Core::ProjectStagingSlot;
   using CommandSlot = typename Core::CommandSlot;
   using DecoderCowBufferBatch = typename Core::DecoderCowBufferBatch;
 
@@ -4624,6 +6315,7 @@ class MetalBatchExecutorImpl final : public inference::BatchExecutor {
 struct ExecutorCreateParams {
   bool scoped_attention = false;
   bool scoped_decoder = false;
+  bool from_runner = false;
   std::uint32_t max_in_flight = 0;
   std::uint32_t slot_count = 0;
   std::span<const std::byte> external_input_bf16;
@@ -5223,11 +6915,15 @@ Result<void> populate_decoder_phase_slots(
     out_slots.push_back(out);
   }
 
+  const std::uint64_t prefill_norm_meta_extra =
+      (!is_decode && program.output_head.enabled)
+          ? (cap.sample_gather_sources_offset + kParamsSliceBytes)
+          : 0ULL;
   const std::uint64_t required_attn_meta_bytes =
       bindings.decoder.row_meta_bytes +
       (is_decode ? bindings.decoder.decode_tok_meta_bytes
                  : bindings.decoder.tok_meta_bytes) +
-      cap.cow_meta_bytes;
+      cap.cow_meta_bytes + prefill_norm_meta_extra;
   stg_slots.reserve(planned_slots);
   for (std::uint32_t s = 0; s < planned_slots; ++s) {
     auto ps = record({par_ids[s], Impl::BufferLookupEntry::Kind::kParams, s, -1,
@@ -5846,6 +7542,445 @@ Result<void> validate_program_pipelines(const MetalDispatchProgram& program,
           "bound Metal 4 split-KV attention pipeline state is missing");
     }
   }
+  if (program.output_head.enabled) {
+    const OutputHeadProgramMeta& oh = program.output_head;
+    if (oh.vocab_size == 0U || oh.max_prediction_rows == 0U ||
+        oh.handoff_slot_count == 0U || oh.logits_stride_elems < oh.vocab_size ||
+        oh.pair_scratch_stride_pairs == 0U ||
+        oh.pair_scratch_total_pairs == 0ULL ||
+        asset.pipeline(oh.final_rmsnorm_decode_pipeline_id) == nullptr ||
+        asset.pipeline(oh.final_rmsnorm_selected_pipeline_id) == nullptr ||
+        asset.pipeline(oh.handoff_gather_pipeline_id) == nullptr ||
+        asset.pipeline(oh.copy_retained_logits_pipeline_id) == nullptr ||
+        asset.pipeline(oh.sample_argmax_tile_pipeline_id) == nullptr ||
+        asset.pipeline(oh.sample_argmax_final_pipeline_id) == nullptr ||
+        asset.pipeline(oh.sample_general_pipeline_id) == nullptr) {
+      return internal::fail(
+          Stage::kPreparation, ErrorCode::kIntegrity,
+          "bound Metal 4 output/sampling program is missing required pipeline "
+          "or metadata");
+    }
+    if (oh.resolved_sampling_mode == SamplingKernelMode::kDefault) {
+      if (oh.topk_small_cap == 0U || oh.topk_small_block_width == 0U ||
+          oh.topk_large_cap <= oh.topk_small_cap ||
+          oh.topk_large_block_width == 0U ||
+          asset.pipeline(oh.sample_topk20_tile_pipeline_id) == nullptr ||
+          asset.pipeline(oh.sample_topk20_merge_pipeline_id) == nullptr ||
+          asset.pipeline(oh.sample_block_max_128_pipeline_id) == nullptr ||
+          asset.pipeline(oh.sample_block_gather_20_128_pipeline_id) ==
+              nullptr ||
+          asset.pipeline(oh.sample_topk20_draw_pipeline_id) == nullptr ||
+          asset.pipeline(oh.sample_topk64_tile_pipeline_id) == nullptr ||
+          asset.pipeline(oh.sample_topk64_merge_pipeline_id) == nullptr ||
+          asset.pipeline(oh.sample_block_max_256_pipeline_id) == nullptr ||
+          asset.pipeline(oh.sample_block_gather_64_256_pipeline_id) ==
+              nullptr ||
+          asset.pipeline(oh.sample_topk64_draw_pipeline_id) == nullptr) {
+        return internal::fail(
+            Stage::kPreparation, ErrorCode::kIntegrity,
+            "bound Metal 4 specialized top-k sampling pipeline state or tuning "
+            "metadata is missing");
+      }
+    } else if (oh.topk_small_cap != 0U || oh.topk_large_cap != 0U) {
+      return internal::fail(
+          Stage::kPreparation, ErrorCode::kIntegrity,
+          "bound Metal 4 general-only sampling program carries unexpected "
+          "specialized top-k bounds");
+    }
+    if (oh.resolved_norm_mode == OutputNormMode::kFusedFinalResidualRmsNorm &&
+        (asset.pipeline(oh.final_fused_res_norm_decode_pipeline_id) ==
+             nullptr ||
+         asset.pipeline(oh.final_fused_res_norm_selected_pipeline_id) ==
+             nullptr)) {
+      return internal::fail(
+          Stage::kPreparation, ErrorCode::kIntegrity,
+          "bound Metal 4 fused final norm pipeline state is missing");
+    }
+    if (oh.vocab_row_ranges.empty() ||
+        oh.vocab_row_ranges.front().min_rows != 1U ||
+        oh.vocab_row_ranges.back().max_rows < oh.max_prediction_rows) {
+      return internal::fail(
+          Stage::kPreparation, ErrorCode::kIntegrity,
+          "bound Metal 4 vocabulary row ranges do not cover [1, "
+          "max_prediction_rows]");
+    }
+    for (std::size_t i = 0; i < oh.vocab_row_ranges.size(); ++i) {
+      const RowRangeVariant& rr = oh.vocab_row_ranges[i];
+      if (rr.min_rows > rr.max_rows ||
+          (i > 0U &&
+           rr.min_rows != oh.vocab_row_ranges[i - 1U].max_rows + 1U) ||
+          rr.tile_m == 0U || rr.tile_n == 0U || rr.threads_per_group == 0U ||
+          asset.pipeline(rr.pipeline_id) == nullptr) {
+        return internal::fail(
+            Stage::kPreparation, ErrorCode::kIntegrity,
+            "bound Metal 4 vocabulary row range is invalid or missing "
+            "pipeline");
+      }
+    }
+  }
+  return {};
+}
+
+template <typename Impl>
+Result<void> validate_and_bind_output_head_program(
+    const runtime::PreparedModel::State& state,
+    const MetalDispatchProgram& program, const ProgramDispatchCapacities& cap,
+    PlannedSlotCounts planned, typename Impl::StaticBindings& bindings) {
+  const OutputHeadProgramMeta& oh = program.output_head;
+  if (oh.handoff_row_buffer_ids.size() != oh.handoff_slot_count ||
+      oh.compact_input_buffer_ids.size() != planned.pairs ||
+      oh.logits_buffer_ids.size() != planned.pairs ||
+      oh.pair_scratch_a_buffer_ids.size() != planned.pairs ||
+      oh.pair_scratch_b_buffer_ids.size() != planned.pairs ||
+      oh.result_tokens_buffer_ids.size() != planned.pairs ||
+      oh.sample_params_buffer_ids.size() != planned.slots) {
+    return internal::fail(
+        Stage::kPreparation, ErrorCode::kIntegrity,
+        "bound Metal 4 output head buffer slot counts are incomplete");
+  }
+  auto norm_w = resolve_weight_slice(state, oh.output_norm_binding_index,
+                                     "output_final_norm");
+  if (!norm_w) {
+    return std::unexpected(norm_w.error());
+  }
+  const std::uint32_t head_binding = oh.output_head_tied_to_embed
+                                         ? program.embed_binding_index
+                                         : oh.output_head_binding_index;
+  auto head_w = resolve_weight_slice(state, head_binding, "output_head_weight");
+  if (!head_w) {
+    return std::unexpected(head_w.error());
+  }
+  if ((head_w->gpu_address % 8ULL) != 0ULL) {
+    return internal::fail(
+        Stage::kPreparation, ErrorCode::kIntegrity,
+        "output head weight GPU address is not 8-byte aligned");
+  }
+  const std::uint64_t expected_head_bytes =
+      static_cast<std::uint64_t>(oh.vocab_size) *
+      static_cast<std::uint64_t>(program.hidden_size) * 2ULL;
+  if (head_w->size_bytes < expected_head_bytes) {
+    return internal::fail(
+        Stage::kPreparation, ErrorCode::kIntegrity,
+        "output head weight slice is smaller than [vocab_size, hidden_size] "
+        "BF16");
+  }
+
+  auto& ob = bindings.output_head;
+  ob.enabled = true;
+  ob.output_norm_weight_gpu = norm_w->gpu_address;
+  ob.output_head_weight_gpu = head_w->gpu_address;
+  ob.norm_targets_offset = cap.sample_norm_targets_offset;
+  ob.gather_sources_offset = cap.sample_gather_sources_offset;
+  ob.copy_pairs_offset = cap.sample_copy_pairs_offset;
+  ob.row_descs_offset = cap.sample_row_descs_offset;
+  ob.dispatch_params_offset = cap.sample_dispatch_params_offset;
+  ob.max_sample_params_slices = cap.max_sample_params_slices;
+  ob.prefill_norm_targets_offset = bindings.decoder.row_meta_bytes +
+                                   bindings.decoder.tok_meta_bytes +
+                                   cap.cow_meta_bytes;
+
+  if (oh.enable_retained_logits && state.retained_logits_pool.slot_count > 0U) {
+    const runtime::PreparedRetainedLogitsPool& pool =
+        state.retained_logits_pool;
+    if (pool.buffer >= state.buffers.size() ||
+        state.buffers[pool.buffer] == nullptr ||
+        pool.encoding != Encoding::kF32 || pool.vocab_size != oh.vocab_size ||
+        pool.row_stride_bytes <
+            static_cast<std::uint64_t>(oh.vocab_size) * sizeof(float)) {
+      return internal::fail(
+          Stage::kPreparation, ErrorCode::kIntegrity,
+          "PreparedModel retained_logits_pool does not match FP32 vocabulary "
+          "layout");
+    }
+    MTL::Buffer* pool_buf = state.buffers[pool.buffer];
+    if (!internal::range_within(pool.offset, pool.total_bytes,
+                                pool_buf->length())) {
+      return internal::fail(
+          Stage::kPreparation, ErrorCode::kIntegrity,
+          "PreparedModel retained_logits_pool range out of bounds");
+    }
+    ob.retained_logits_pool_gpu = pool_buf->gpuAddress() + pool.offset;
+    ob.retained_logits_base_offset = pool.offset;
+    ob.retained_logits_row_stride_bytes = pool.row_stride_bytes;
+    ob.retained_logits_total_bytes = pool.total_bytes;
+    ob.retained_logits_slot_count = pool.slot_count;
+    ob.retained_logits_buffer_index = pool.buffer;
+  }
+  return {};
+}
+
+template <typename Impl, typename CheckSliceFn>
+Result<void> populate_output_head_slots(
+    const runtime::PreparedModel::State& state,
+    const MetalDispatchProgram& program, const ProgramDispatchCapacities& cap,
+    CheckSliceFn&& check_and_record_slice,
+    std::vector<typename Impl::BufferLookupEntry>& buffer_lookup,
+    std::vector<typename Impl::HandoffInputSlot>& handoff_slots,
+    std::vector<typename Impl::ProjectOutputSlot>& project_output_slots,
+    std::vector<typename Impl::ProjectStagingSlot>& project_staging_slots) {
+  const OutputHeadProgramMeta& oh = program.output_head;
+  const std::uint64_t min_handoff_bytes =
+      static_cast<std::uint64_t>(program.hidden_size) * 2ULL;
+
+  handoff_slots.reserve(oh.handoff_row_buffer_ids.size());
+  for (std::uint32_t h = 0; h < oh.handoff_row_buffer_ids.size(); ++h) {
+    auto hs = resolve_scratch_slice(state, oh.handoff_row_buffer_ids[h], false,
+                                    "full_model_handoff_row");
+    if (!hs) return std::unexpected(hs.error());
+    if ((hs->gpu_address % 8ULL) != 0ULL ||
+        hs->size_bytes < min_handoff_bytes) {
+      return internal::fail(
+          Stage::kPreparation, ErrorCode::kIntegrity,
+          "full-model handoff row placement is misaligned or undersized");
+    }
+    if (auto ok = check_and_record_slice(
+            *hs, "full-model handoff row overlaps physically", -1);
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+    buffer_lookup[hs->buffer_id] = {
+        .kind = Impl::BufferLookupEntry::Kind::kHandoffInput,
+        .is_decode = false,
+        .index = h,
+        .arena_id = hs->arena_id,
+        .offset = hs->offset,
+        .size_bytes = hs->size_bytes,
+    };
+    handoff_slots.push_back(typename Impl::HandoffInputSlot{
+        .buffer_id = hs->buffer_id,
+        .buffer = hs->buffer,
+        .offset = hs->offset,
+        .size_bytes = hs->size_bytes,
+        .gpu_address = hs->gpu_address,
+    });
+  }
+
+  const std::uint32_t planned_pairs = program.max_in_flight_submissions;
+  const auto planned_slots =
+      static_cast<std::uint32_t>(oh.sample_params_buffer_ids.size());
+  project_output_slots.reserve(planned_pairs);
+  for (std::uint32_t p = 0; p < planned_pairs; ++p) {
+    const std::int32_t sg = static_cast<std::int32_t>(p);
+    auto ci = resolve_scratch_slice(state, oh.compact_input_buffer_ids[p],
+                                    false, "out_compact_input");
+    if (!ci) return std::unexpected(ci.error());
+    auto lg = resolve_scratch_slice(state, oh.logits_buffer_ids[p],
+                                    oh.capture_logits, "out_logits");
+    if (!lg) return std::unexpected(lg.error());
+    auto pa = resolve_scratch_slice(state, oh.pair_scratch_a_buffer_ids[p],
+                                    false, "out_pair_a");
+    if (!pa) return std::unexpected(pa.error());
+    auto pb = resolve_scratch_slice(state, oh.pair_scratch_b_buffer_ids[p],
+                                    false, "out_pair_b");
+    if (!pb) return std::unexpected(pb.error());
+    auto rt = resolve_scratch_slice(state, oh.result_tokens_buffer_ids[p], true,
+                                    "out_result_tokens");
+    if (!rt) return std::unexpected(rt.error());
+    for (const auto* s : {&*ci, &*lg, &*pa, &*pb, &*rt}) {
+      if (auto ok = check_and_record_slice(
+              *s, "full-model projection scratch overlaps physically", sg);
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+    }
+    auto set_entry = [&](const ResolvedBufferSlice& sl,
+                         typename Impl::BufferLookupEntry::Kind kind) {
+      buffer_lookup[sl.buffer_id] = {
+          .kind = kind,
+          .is_decode = false,
+          .index = p,
+          .arena_id = sl.arena_id,
+          .offset = sl.offset,
+          .size_bytes = sl.size_bytes,
+      };
+    };
+    set_entry(*ci, Impl::BufferLookupEntry::Kind::kOutCompactInput);
+    set_entry(*lg, Impl::BufferLookupEntry::Kind::kOutLogits);
+    set_entry(*pa, Impl::BufferLookupEntry::Kind::kOutPairA);
+    set_entry(*pb, Impl::BufferLookupEntry::Kind::kOutPairB);
+    set_entry(*rt, Impl::BufferLookupEntry::Kind::kOutResultTokens);
+
+    typename Impl::ProjectOutputSlot pout{};
+    pout.compact_input_gpu = ci->gpu_address;
+    pout.logits_gpu = lg->gpu_address;
+    pout.pair_a_gpu = pa->gpu_address;
+    pout.pair_b_gpu = pb->gpu_address;
+    pout.result_tokens_gpu = rt->gpu_address;
+    pout.result_tokens_cpu = static_cast<std::uint32_t*>(rt->cpu_ptr);
+    pout.result_tokens_capacity_bytes = rt->size_bytes;
+#ifdef METALLM_DIAGNOSTICS
+    pout.logits_cpu = static_cast<const float*>(lg->cpu_ptr);
+    pout.logits_capacity_bytes = lg->size_bytes;
+#endif
+    project_output_slots.push_back(pout);
+  }
+
+  project_staging_slots.reserve(planned_slots);
+  for (std::uint32_t s = 0; s < planned_slots; ++s) {
+    auto sp = resolve_scratch_slice(state, oh.sample_params_buffer_ids[s], true,
+                                    "out_sample_params");
+    if (!sp) return std::unexpected(sp.error());
+    if (sp->size_bytes < cap.sample_params_buffer_bytes) {
+      return internal::fail(
+          Stage::kPreparation, ErrorCode::kIntegrity,
+          "full-model sampling staging buffer placement is undersized");
+    }
+    if (auto ok = check_and_record_slice(
+            *sp, "full-model sampling staging buffer overlaps physically", -1);
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+    buffer_lookup[sp->buffer_id] = {
+        .kind = Impl::BufferLookupEntry::Kind::kOutSampleParams,
+        .is_decode = false,
+        .index = s,
+        .arena_id = sp->arena_id,
+        .offset = sp->offset,
+        .size_bytes = sp->size_bytes,
+    };
+    project_staging_slots.push_back(typename Impl::ProjectStagingSlot{
+        .sample_params_gpu = sp->gpu_address,
+        .sample_params_cpu = static_cast<std::byte*>(sp->cpu_ptr),
+        .sample_params_capacity_bytes = sp->size_bytes,
+    });
+  }
+  return {};
+}
+
+struct SliceOverlapRecorder {
+  const MetalDispatchProgram* program = nullptr;
+  bool plan_allows_overlap = false;
+  struct RecordedSlice {
+    ResolvedBufferSlice slice;
+    std::int32_t slot_group = -1;
+    std::int32_t first_dispatch = 0;
+    std::int32_t last_dispatch = 0;
+    runtime::ExecutionPhase phase = runtime::ExecutionPhase::kPrefill;
+    runtime::ScratchBufferRole role = runtime::ScratchBufferRole::kGeneral;
+    std::uint32_t slot_index = 0;
+  };
+  std::vector<RecordedSlice> all_slices;
+
+  static bool is_prefill_side(runtime::ExecutionPhase p) noexcept {
+    return p == runtime::ExecutionPhase::kPrefill ||
+           p == runtime::ExecutionPhase::kHandoff;
+  }
+  static bool is_decode_side(runtime::ExecutionPhase p) noexcept {
+    return p == runtime::ExecutionPhase::kDecode ||
+           p == runtime::ExecutionPhase::kProjectAndSample ||
+           p == runtime::ExecutionPhase::kHandoff;
+  }
+
+  Result<void> operator()(const ResolvedBufferSlice& slice, const char* err_msg,
+                          std::int32_t slot_group = -1) {
+    const detail::ProgramBufferSpec* bspec = nullptr;
+    for (const detail::ProgramBufferSpec& b : program->buffers) {
+      if (b.buffer_id == slice.buffer_id) {
+        bspec = &b;
+        break;
+      }
+    }
+    const std::int32_t first_d = bspec ? bspec->first_dispatch : 0;
+    const std::int32_t last_d = bspec ? bspec->last_dispatch : INT32_MAX;
+    const runtime::ExecutionPhase ph =
+        bspec ? bspec->phase : runtime::ExecutionPhase::kPrefill;
+    const runtime::ScratchBufferRole rl =
+        bspec ? bspec->role : runtime::ScratchBufferRole::kGeneral;
+    const std::uint32_t sidx = bspec ? bspec->slot_index : 0U;
+    for (const RecordedSlice& prior : all_slices) {
+      if (!slices_overlap(prior.slice, slice)) {
+        continue;
+      }
+      const bool disjoint_lifetime =
+          (last_d < prior.first_dispatch || prior.last_dispatch < first_d);
+      const bool same_role_diff_slot =
+          (rl != runtime::ScratchBufferRole::kGeneral && rl == prior.role &&
+           sidx != prior.slot_index);
+      const bool cross_phase_overlap_conflict =
+          plan_allows_overlap &&
+          ((is_prefill_side(ph) && is_decode_side(prior.phase)) ||
+           (is_decode_side(ph) && is_prefill_side(prior.phase)));
+      const bool same_reusable_slot =
+          (slot_group >= 0 && prior.slot_group == slot_group);
+      const bool mutually_exclusive_phases =
+          !plan_allows_overlap &&
+          ((ph == runtime::ExecutionPhase::kPrefill &&
+            (prior.phase == runtime::ExecutionPhase::kDecode ||
+             prior.phase == runtime::ExecutionPhase::kProjectAndSample)) ||
+           ((ph == runtime::ExecutionPhase::kDecode ||
+             ph == runtime::ExecutionPhase::kProjectAndSample) &&
+            prior.phase == runtime::ExecutionPhase::kPrefill));
+      if (!disjoint_lifetime || same_role_diff_slot ||
+          cross_phase_overlap_conflict ||
+          (!same_reusable_slot && !mutually_exclusive_phases)) {
+        return internal::fail(Stage::kPreparation, ErrorCode::kIntegrity,
+                              err_msg);
+      }
+    }
+    all_slices.push_back(RecordedSlice{
+        .slice = slice,
+        .slot_group = slot_group,
+        .first_dispatch = first_d,
+        .last_dispatch = last_d,
+        .phase = ph,
+        .role = rl,
+        .slot_index = sidx,
+    });
+    return {};
+  }
+};
+
+template <typename Impl>
+Result<void> populate_standalone_handoff_slots(
+    const runtime::PreparedModel::State& state,
+    const MetalDispatchProgram& program, bool has_gathered,
+    SliceOverlapRecorder& check_and_record_slice,
+    std::vector<typename Impl::BufferLookupEntry>& buffer_lookup,
+    std::vector<typename Impl::HandoffInputSlot>& handoff_slots) {
+  if (!program.use_handoff_leases) {
+    return {};
+  }
+  if (program.handoff_input_buffer_ids.size() != program.max_batch_tokens ||
+      (program.max_batch_tokens > 1U && !has_gathered)) {
+    return internal::fail(Stage::kPreparation, ErrorCode::kIntegrity,
+                          "handoff Metal 4 dispatch program is missing "
+                          "handoff or gather scratch buffers");
+  }
+  const std::uint64_t min_row_bytes =
+      static_cast<std::uint64_t>(program.hidden_size) * 2ULL;
+  handoff_slots.reserve(program.handoff_input_buffer_ids.size());
+  for (std::uint32_t h = 0; h < program.handoff_input_buffer_ids.size(); ++h) {
+    auto h_slice = resolve_scratch_slice(
+        state, program.handoff_input_buffer_ids[h], false, "final_row_handoff");
+    if (!h_slice) {
+      return std::unexpected(h_slice.error());
+    }
+    if ((h_slice->gpu_address % 8ULL) != 0ULL ||
+        h_slice->size_bytes < min_row_bytes) {
+      return internal::fail(
+          Stage::kPreparation, ErrorCode::kIntegrity,
+          "final_row_handoff placement is misaligned or undersized");
+    }
+    if (auto ok = check_and_record_slice(
+            *h_slice, "planned Metal handoff slot overlaps physically");
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+    buffer_lookup[h_slice->buffer_id] = {
+        .kind = Impl::BufferLookupEntry::Kind::kHandoffInput,
+        .index = h,
+        .arena_id = h_slice->arena_id,
+        .offset = h_slice->offset,
+        .size_bytes = h_slice->size_bytes,
+    };
+    handoff_slots.push_back(typename Impl::HandoffInputSlot{
+        .buffer_id = h_slice->buffer_id,
+        .buffer = h_slice->buffer,
+        .offset = h_slice->offset,
+        .size_bytes = h_slice->size_bytes,
+        .gpu_address = h_slice->gpu_address,
+    });
+  }
   return {};
 }
 
@@ -6020,6 +8155,15 @@ create_metal_batch_executor_impl(
     }
   }
 
+  if (program.output_head.enabled) {
+    if (auto ok = validate_and_bind_output_head_program<Impl>(
+            state, program, cap,
+            {.pairs = planned_pairs, .slots = planned_slots}, bindings);
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+  }
+
   if (is_attention) {
     if (auto ok =
             validate_and_bind_attention_program<Impl>(state, program, bindings);
@@ -6090,53 +8234,18 @@ create_metal_batch_executor_impl(
                           "Metal dispatch program buffer ID exceeds bounds");
   }
 
+  const bool plan_allows_overlap =
+      state.plan.scratch_layout().prefill_decode_overlap;
   std::vector<typename Impl::BufferLookupEntry> buffer_lookup(
       static_cast<std::size_t>(max_buffer_id) + 1U);
-  struct RecordedSlice {
-    ResolvedBufferSlice slice;
-    std::int32_t slot_group = -1;
-    std::int32_t first_dispatch = 0;
-    std::int32_t last_dispatch = 0;
+  SliceOverlapRecorder check_and_record_slice{
+      .program = &program,
+      .plan_allows_overlap = plan_allows_overlap,
+      .all_slices = {},
   };
-  std::vector<RecordedSlice> all_slices;
-  all_slices.reserve(static_cast<std::size_t>(planned_pairs) * 10U +
-                     static_cast<std::size_t>(planned_slots) * 4U + 4U);
-
-  auto find_buf_lifetime =
-      [&](std::uint32_t buffer_id) -> std::pair<std::int32_t, std::int32_t> {
-    for (const detail::ProgramBufferSpec& b : program.buffers) {
-      if (b.buffer_id == buffer_id) {
-        return {b.first_dispatch, b.last_dispatch};
-      }
-    }
-    return {0, INT32_MAX};
-  };
-
-  auto check_and_record_slice =
-      [&](const ResolvedBufferSlice& slice, const char* err_msg,
-          std::int32_t slot_group = -1) -> Result<void> {
-    const auto [first_d, last_d] = find_buf_lifetime(slice.buffer_id);
-    for (const RecordedSlice& prior : all_slices) {
-      if (!slices_overlap(prior.slice, slice)) {
-        continue;
-      }
-      const bool same_reusable_slot =
-          (slot_group >= 0 && prior.slot_group == slot_group);
-      const bool disjoint_lifetime =
-          (last_d < prior.first_dispatch || prior.last_dispatch < first_d);
-      if (!same_reusable_slot || !disjoint_lifetime) {
-        return internal::fail(Stage::kPreparation, ErrorCode::kIntegrity,
-                              err_msg);
-      }
-    }
-    all_slices.push_back(RecordedSlice{
-        .slice = slice,
-        .slot_group = slot_group,
-        .first_dispatch = first_d,
-        .last_dispatch = last_d,
-    });
-    return {};
-  };
+  check_and_record_slice.all_slices.reserve(
+      static_cast<std::size_t>(planned_pairs) * 10U +
+      static_cast<std::size_t>(planned_slots) * 4U + 4U);
 
   const std::size_t shared_pt_slots =
       is_decoder
@@ -6147,12 +8256,23 @@ create_metal_batch_executor_impl(
       (is_decoder || is_attention) ? planned_pairs : 0U;
   const std::size_t shared_dec_slots =
       (is_decoder || is_attention) ? planned_slots : 0U;
+  const std::size_t shared_proj_pairs =
+      program.output_head.enabled ? planned_pairs : 0U;
+  const std::size_t shared_proj_slots =
+      program.output_head.enabled ? planned_slots : 0U;
+  const std::size_t shared_ret_slots =
+      program.output_head.enabled
+          ? bindings.output_head.retained_logits_slot_count
+          : 0U;
   auto shared = get_or_init_shared_metal_state(
       state, SharedMetalStateSizes{
                  .out_slots = planned_pairs,
                  .stg_slots = planned_slots,
                  .dec_out_slots = shared_dec_pairs,
                  .dec_stg_slots = shared_dec_slots,
+                 .proj_out_slots = shared_proj_pairs,
+                 .proj_stg_slots = shared_proj_slots,
+                 .retained_logits_slots = shared_ret_slots,
                  .pt_slots = shared_pt_slots,
              });
 
@@ -6282,56 +8402,19 @@ create_metal_batch_executor_impl(
   }
 
   std::vector<typename Impl::HandoffInputSlot> handoff_slots;
-  if (program.use_handoff_leases) {
-    if (program.handoff_input_buffer_ids.size() != program.max_batch_tokens ||
-        (program.max_batch_tokens > 1U && !has_gathered)) {
-      return internal::fail(Stage::kPreparation, ErrorCode::kIntegrity,
-                            "handoff Metal 4 dispatch program is missing "
-                            "handoff or gather scratch buffers");
-    }
-    const std::uint64_t min_row_bytes =
-        static_cast<std::uint64_t>(program.hidden_size) * 2ULL;
-    handoff_slots.reserve(program.handoff_input_buffer_ids.size());
-    for (std::uint32_t h = 0; h < program.handoff_input_buffer_ids.size();
-         ++h) {
-      auto h_slice =
-          resolve_scratch_slice(state, program.handoff_input_buffer_ids[h],
-                                false, "final_row_handoff");
-      if (!h_slice) {
-        return std::unexpected(h_slice.error());
-      }
-      if ((h_slice->gpu_address % 8ULL) != 0ULL ||
-          h_slice->size_bytes < min_row_bytes) {
-        return internal::fail(
-            Stage::kPreparation, ErrorCode::kIntegrity,
-            "final_row_handoff placement is misaligned or undersized");
-      }
-      if (auto ok = check_and_record_slice(
-              *h_slice, "planned Metal handoff slot overlaps physically");
-          !ok) {
-        return std::unexpected(ok.error());
-      }
-      buffer_lookup[h_slice->buffer_id] = {
-          .kind = Impl::BufferLookupEntry::Kind::kHandoffInput,
-          .index = h,
-          .arena_id = h_slice->arena_id,
-          .offset = h_slice->offset,
-          .size_bytes = h_slice->size_bytes,
-      };
-      handoff_slots.push_back(typename Impl::HandoffInputSlot{
-          .buffer_id = h_slice->buffer_id,
-          .buffer = h_slice->buffer,
-          .offset = h_slice->offset,
-          .size_bytes = h_slice->size_bytes,
-          .gpu_address = h_slice->gpu_address,
-      });
-    }
+  if (auto ok = populate_standalone_handoff_slots<Impl>(
+          state, program, has_gathered, check_and_record_slice, buffer_lookup,
+          handoff_slots);
+      !ok) {
+    return std::unexpected(ok.error());
   }
 
   std::vector<typename Impl::OutputSlot> output_slots;
   std::vector<typename Impl::OutputSlot> decode_output_slots;
   std::vector<typename Impl::StagingSlot> staging_slots;
   std::vector<typename Impl::StagingSlot> decode_staging_slots;
+  std::vector<typename Impl::ProjectOutputSlot> project_output_slots;
+  std::vector<typename Impl::ProjectStagingSlot> project_staging_slots;
 
   if (is_decoder) {
     if (auto ok = populate_decoder_phase_slots<Impl>(
@@ -6347,6 +8430,14 @@ create_metal_batch_executor_impl(
             decode_output_slots, decode_staging_slots);
         !ok) {
       return std::unexpected(ok.error());
+    }
+    if (program.output_head.enabled) {
+      if (auto ok = populate_output_head_slots<Impl>(
+              state, program, cap, check_and_record_slice, buffer_lookup,
+              handoff_slots, project_output_slots, project_staging_slots);
+          !ok) {
+        return std::unexpected(ok.error());
+      }
     }
   } else {
     output_slots.reserve(planned_pairs);
@@ -7109,6 +9200,24 @@ create_metal_batch_executor_impl(
       }
     }
 #endif
+    if (program.output_head.enabled) {
+      const OutputHeadProgramMeta& oh = program.output_head;
+      const auto& ps_slot = project_staging_slots[init_stg];
+      const auto& po_slot = project_output_slots[init_out];
+      for (std::uint32_t d = 0; d < cap.max_output_dispatches; ++d) {
+        prime_enc->barrierAfterEncoderStages(MTL::StageDispatch,
+                                             MTL::StageDispatch,
+                                             MTL4::VisibilityOptionDevice);
+        slot.arg_table->setAddress(ps_slot.sample_params_gpu, 0);
+        slot.arg_table->setAddress(ps_slot.sample_params_gpu, 1);
+        slot.arg_table->setAddress(po_slot.pair_a_gpu, 2);
+        slot.arg_table->setAddress(po_slot.result_tokens_gpu, 3);
+        prime_enc->setComputePipelineState(
+            asset->pipeline(oh.sample_argmax_tile_pipeline_id));
+        prime_enc->dispatchThreadgroups(MTL::Size::Make(1, 1, 1),
+                                        MTL::Size::Make(128, 1, 1));
+      }
+    }
     prime_enc->endEncoding();
     prime_cb->endCommandBuffer();
     slot.allocator->reset();
@@ -7123,6 +9232,9 @@ create_metal_batch_executor_impl(
 
     if (program.use_handoff_leases) {
       slot.projected_turn_ids.assign(program.max_batch_tokens, 0ULL);
+    } else if (program.output_head.enabled) {
+      slot.projected_turn_ids.assign(program.output_head.max_prediction_rows,
+                                     0ULL);
     }
 
     total_primed_command_heap +=
@@ -7166,6 +9278,7 @@ create_metal_batch_executor_impl(
 
   const bool stop_at_segment_boundary =
       !params.scoped_attention && !params.scoped_decoder &&
+      !program.output_head.enabled &&
       program.segment_mode != SegmentExecutionMode::kBenchmarkSegment;
   const bool allow_prefill_decode_overlap =
       state.plan.scratch_layout().prefill_decode_overlap;
@@ -7177,7 +9290,9 @@ create_metal_batch_executor_impl(
       std::move(bindings), std::move(buffer_lookup), std::move(handoff_slots),
       std::move(output_slots), std::move(staging_slots),
       std::move(decode_output_slots), std::move(decode_staging_slots),
-      std::move(slots), last_gpu_us, stop_at_segment_boundary
+      std::move(project_output_slots), std::move(project_staging_slots),
+      std::move(slots), last_gpu_us, stop_at_segment_boundary,
+      params.from_runner
 #ifdef METALLM_DIAGNOSTICS
       ,
       capture_sink
@@ -7570,6 +9685,7 @@ Result<std::shared_ptr<AttentionSegmentRunner>> AttentionSegmentRunner::create(
     MetalExecutorOptions options) {
   auto params = executor_params(options);
   params.scoped_attention = true;
+  params.from_runner = true;
   auto exec = create_metal_batch_executor_impl<false>(prepared_model, params);
   if (!exec) {
     return std::unexpected(exec.error());
@@ -8222,6 +10338,7 @@ Result<std::shared_ptr<DecoderStackRunner>> DecoderStackRunner::create(
     MetalExecutorOptions options) {
   auto params = executor_params(options);
   params.scoped_decoder = true;
+  params.from_runner = true;
   auto exec = create_metal_batch_executor_impl<false>(prepared_model, params);
   if (!exec) {
     return std::unexpected(exec.error());
@@ -8547,6 +10664,1486 @@ Result<void> write_diagnostic_handoff_row(
 }
 #endif
 
+struct MetalPredictionRunner::State {
+  struct SubmissionSlot {
+    bool in_use = false;
+    runtime::ExecutionPhase phase = runtime::ExecutionPhase::kPrefill;
+    std::uint64_t submission_id = 0;
+    std::uint64_t lease_tag = 0;
+    PredictionStepCallback callback = nullptr;
+    void* callback_ctx = nullptr;
+    std::span<PredictionRowResult> out_results;
+    runtime::PreparedModel::ActiveUse active_use;
+    std::shared_ptr<State> in_flight_state;
+    std::vector<std::uint32_t> lease_indices;
+    std::vector<inference::BatchScratchLease> leases;
+    std::vector<inference::BatchRow> rows;
+    std::vector<inference::BatchPhysicalGroupBinding> pgs;
+    std::vector<inference::BatchRowOutcome> outcomes;
+    std::vector<std::uint32_t> decode_tokens;
+    std::size_t row_count = 0;
+    // Provisional handoff placements acquired for final prefill chunks.
+    std::vector<HandoffRowLease*> handoff_outs;
+    std::vector<std::uint32_t> handoff_placement_indices;
+    std::vector<std::uint64_t> handoff_owner_tags;
+    std::vector<inference::BatchScratchLease> handoff_leases;
+    // Provisional retained-logits write slots acquired for fresh predictions.
+    std::vector<RetainedLogitsLease*> retain_outs;
+    std::vector<std::uint32_t> retain_write_slots;
+    std::vector<std::uint8_t> retain_write_active;
+    // Retained-logits and handoff slots pinned for reading during this
+    // submission.
+    std::vector<std::uint32_t> retain_read_slots;
+    std::size_t retain_read_count = 0;
+    std::vector<std::uint32_t> handoff_read_placements;
+    std::size_t handoff_read_count = 0;
+    std::vector<inference::BatchScratchLease> all_leases;
+    std::size_t all_lease_count = 0;
+  };
+
+  std::shared_ptr<const runtime::PreparedModel> prepared_model;
+  std::shared_ptr<const PreparedMetalProgramAsset> asset;
+  std::shared_ptr<SharedMetalMutableState> shared;
+  std::shared_ptr<const inference::BatchExecutor> executor;
+  const runtime::PhaseSchedule* prefill_schedule = nullptr;
+  const runtime::PhaseSchedule* decode_schedule = nullptr;
+  bool allow_prefill_decode_overlap = false;
+  std::uint32_t max_in_flight = 1;
+  std::uint32_t layer_count = 0;
+  std::uint32_t vocab_size = 0;
+  std::uint32_t max_sequences = 1;
+  std::uint32_t max_batch_tokens = 1;
+  std::uint32_t max_decode_tokens = 1;
+  std::uint32_t page_tokens = 16;
+  std::uint32_t default_physical_group_id = 0;
+  std::uint32_t physical_group_count = 1;
+  std::optional<runtime::PreparedRetainedLogitsPool> retained_pool;
+
+  mutable std::mutex mutex;
+  mutable std::condition_variable drain_cv;
+  std::vector<SubmissionSlot> sub_slots;
+  std::uint64_t next_submission_id = 1;
+  std::uint32_t in_flight_count = 0;
+  std::uint32_t active_callbacks = 0;
+  bool shutting_down = false;
+
+  void drain_on_handle_destroy() noexcept {
+    const bool on_cb = ActiveCallbackScope::is_active(this);
+    {
+      std::unique_lock lock(mutex);
+      shutting_down = true;
+      if (!on_cb) {
+        drain_cv.wait(lock, [this]() noexcept {
+          return in_flight_count == 0U && active_callbacks == 0U;
+        });
+      }
+    }
+    if (!on_cb) {
+      executor.reset();
+      asset.reset();
+      shared.reset();
+      prepared_model.reset();
+    }
+  }
+
+  inference::BatchRetainedLogitsBinding make_retained_binding(
+      std::uint32_t slot_id) const noexcept {
+    if (!retained_pool.has_value()) {
+      return inference::BatchRetainedLogitsBinding{};
+    }
+    const auto& pool = *retained_pool;
+    return inference::BatchRetainedLogitsBinding{
+        .slot_id = slot_id,
+        .buffer_index = pool.buffer,
+        .offset = pool.offset +
+                  static_cast<std::uint64_t>(slot_id) * pool.row_stride_bytes,
+        .size_bytes = pool.row_stride_bytes,
+        .alignment = pool.alignment,
+        .encoding = pool.encoding,
+    };
+  }
+
+  static const inference::BatchExecutor* executor_of(
+      const MetalPredictionRunner& runner) noexcept {
+    return runner.state_ ? runner.state_->executor.get() : nullptr;
+  }
+
+  static void on_completion_trampoline(
+      void* ctx, inference::BatchSubmissionKey key,
+      const inference::BatchCompletionStatus& status) noexcept {
+    auto* self = static_cast<State*>(ctx);
+    std::shared_ptr<State> self_guard;
+    std::shared_ptr<const runtime::PreparedModel> pm_guard;
+    PredictionStepCallback cb = nullptr;
+    void* cb_ctx = nullptr;
+    Result<void> result;
+    if (!status.ok) {
+      result = internal::fail_static(Stage::kInference, status.error_code,
+                                     "Metal 4 prediction step execution failed",
+                                     status.retryability);
+    }
+
+    // Defer moving into caller-owned lease targets until after releasing
+    // `shared->mutex` so overwriting a previously live lease never re-locks.
+    std::array<HandoffRowLease*, kMaxAttentionBatchRows> pub_h_dst{};
+    std::array<std::uint32_t, kMaxAttentionBatchRows> pub_h_pidx{};
+    std::array<std::uint64_t, kMaxAttentionBatchRows> pub_h_tag{};
+    std::array<inference::BatchScratchLease, kMaxAttentionBatchRows>
+        pub_h_lease{};
+    std::uint32_t pub_h_count = 0;
+
+    std::array<RetainedLogitsLease*, kMaxAttentionBatchRows> pub_r_dst{};
+    std::array<inference::BatchRetainedLogitsBinding, kMaxAttentionBatchRows>
+        pub_r_bind{};
+    std::uint32_t pub_r_count = 0;
+    std::uint32_t uses_to_release = 0;
+
+    {
+      const std::scoped_lock lock(self->mutex, self->shared->mutex);
+      ++self->active_callbacks;
+      if (key.slot < self->sub_slots.size()) {
+        SubmissionSlot& sl = self->sub_slots[key.slot];
+        if (sl.in_use && sl.submission_id == key.id) {
+          self_guard = std::move(sl.in_flight_state);
+          pm_guard = self->prepared_model;
+          uses_to_release = 1U;  // Submission use itself.
+          const std::size_t n = sl.row_count;
+          for (std::size_t i = 0; i < n; ++i) {
+            const inference::BatchRowOutcome& bo = sl.outcomes[i];
+            if (i < sl.out_results.size()) {
+              sl.out_results[i] = PredictionRowResult{
+                  .turn_id = bo.turn_id,
+                  .slot_index = bo.slot_index,
+                  .consumed_tokens = bo.consumed_tokens,
+                  .produced_token = bo.produced_token,
+                  .selected_token_id = bo.sampled_token_id,
+                  .sampled_token_processed = bo.sampled_token_processed,
+                  .state_confirmed = bo.state_confirmed,
+                  .retained_logits_written = bo.has_next_token_logits,
+                  .has_error = bo.has_error,
+                  .error_code = bo.error_code,
+              };
+            }
+            if (sl.handoff_outs[i] != nullptr) {
+              if (status.ok && !bo.has_error) {
+                pub_h_dst[pub_h_count] = sl.handoff_outs[i];
+                pub_h_pidx[pub_h_count] = sl.handoff_placement_indices[i];
+                pub_h_tag[pub_h_count] = sl.handoff_owner_tags[i];
+                pub_h_lease[pub_h_count] = sl.handoff_leases[i];
+                ++pub_h_count;
+              } else {
+                const std::uint32_t pidx = sl.handoff_placement_indices[i];
+                if (pidx < self->shared->runner_placements.size() &&
+                    self->shared->runner_placements[pidx].owner_tag ==
+                        sl.handoff_owner_tags[i]) {
+                  self->shared->runner_placements[pidx].owner_tag = 0ULL;
+                  if (pidx < self->shared->handoff_pending_release.size()) {
+                    self->shared->handoff_pending_release[pidx] = 0U;
+                  }
+                }
+                ++uses_to_release;
+              }
+              sl.handoff_outs[i] = nullptr;
+            }
+            if (sl.retain_write_active[i] != 0U) {
+              const std::uint32_t rslot = sl.retain_write_slots[i];
+              if (status.ok && !bo.has_error && bo.has_next_token_logits &&
+                  sl.retain_outs[i] != nullptr) {
+                pub_r_dst[pub_r_count] = sl.retain_outs[i];
+                pub_r_bind[pub_r_count] = self->make_retained_binding(rslot);
+                ++pub_r_count;
+              } else {
+                if (rslot < self->shared->retained_logits_slot_in_use.size()) {
+                  self->shared->retained_logits_slot_in_use[rslot] = 0U;
+                  if (rslot <
+                      self->shared->retained_logits_pending_release.size()) {
+                    self->shared->retained_logits_pending_release[rslot] = 0U;
+                  }
+                }
+                ++uses_to_release;
+              }
+              sl.retain_outs[i] = nullptr;
+              sl.retain_write_active[i] = 0U;
+            }
+          }
+          for (std::size_t ri = 0; ri < sl.retain_read_count; ++ri) {
+            const std::uint32_t rslot = sl.retain_read_slots[ri];
+            if (rslot < self->shared->retained_logits_readers.size() &&
+                self->shared->retained_logits_readers[rslot] > 0U) {
+              --self->shared->retained_logits_readers[rslot];
+              if (self->shared->retained_logits_readers[rslot] == 0U &&
+                  self->shared->retained_logits_pending_release[rslot] != 0U) {
+                self->shared->retained_logits_pending_release[rslot] = 0U;
+                if (rslot < self->shared->retained_logits_slot_in_use.size()) {
+                  self->shared->retained_logits_slot_in_use[rslot] = 0U;
+                }
+                ++uses_to_release;
+              }
+            }
+          }
+          sl.retain_read_count = 0U;
+
+          for (std::size_t hi = 0; hi < sl.handoff_read_count; ++hi) {
+            const std::uint32_t pidx = sl.handoff_read_placements[hi];
+            if (pidx < self->shared->handoff_readers.size() &&
+                self->shared->handoff_readers[pidx] > 0U) {
+              --self->shared->handoff_readers[pidx];
+              if (self->shared->handoff_readers[pidx] == 0U &&
+                  self->shared->handoff_pending_release[pidx] != 0U) {
+                self->shared->handoff_pending_release[pidx] = 0U;
+                if (pidx < self->shared->runner_placements.size()) {
+                  self->shared->runner_placements[pidx].owner_tag = 0ULL;
+                }
+                ++uses_to_release;
+              }
+            }
+          }
+          sl.handoff_read_count = 0U;
+
+          cb = sl.callback;
+          cb_ctx = sl.callback_ctx;
+          inference::scheduler_internal::release_scratch_lease_tag(
+              self->shared->runner_placements, sl.lease_tag);
+          if (sl.phase == runtime::ExecutionPhase::kDecode ||
+              sl.phase == runtime::ExecutionPhase::kProjectAndSample) {
+            if (self->shared->runner_decode_leases > 0U) {
+              --self->shared->runner_decode_leases;
+            }
+          } else if (sl.phase == runtime::ExecutionPhase::kPrefill) {
+            if (self->shared->runner_prefill_leases > 0U) {
+              --self->shared->runner_prefill_leases;
+            }
+          }
+          sl.active_use.release();
+          sl.callback = nullptr;
+          sl.callback_ctx = nullptr;
+          sl.out_results = {};
+          sl.lease_tag = 0;
+          sl.submission_id = 0;
+          sl.in_use = false;
+          if (self->in_flight_count > 0U) {
+            --self->in_flight_count;
+          }
+        }
+      }
+    }
+
+    for (std::uint32_t i = 0; i < pub_h_count; ++i) {
+      *pub_h_dst[i] = HandoffRowLease(pm_guard, pub_h_pidx[i], pub_h_lease[i],
+                                      pub_h_tag[i]);
+    }
+    for (std::uint32_t i = 0; i < pub_r_count; ++i) {
+      *pub_r_dst[i] = RetainedLogitsLease(pm_guard, pub_r_bind[i]);
+    }
+    if (pm_guard) {
+      for (std::uint32_t u = 0; u < uses_to_release; ++u) {
+        runtime::preparation_internal::PreparedModelAccess::
+            release_direct_runner_use(*pm_guard);
+      }
+    }
+
+    if (cb != nullptr) {
+      const ActiveCallbackScope cb_scope(self);
+      cb(cb_ctx, result);
+    }
+
+    {
+      const std::scoped_lock lock(self->mutex);
+      if (self->active_callbacks > 0U) {
+        --self->active_callbacks;
+      }
+      self->drain_cv.notify_all();
+    }
+  }
+};
+
+HandoffRowLease::HandoffRowLease(std::shared_ptr<const void> owner,
+                                 std::uint32_t placement_index,
+                                 inference::BatchScratchLease lease,
+                                 std::uint64_t owner_tag) noexcept
+    : owner_(std::move(owner)),
+      placement_index_(placement_index),
+      owner_tag_(owner_tag),
+      lease_(lease) {}
+
+HandoffRowLease::HandoffRowLease(HandoffRowLease&& other) noexcept
+    : owner_(std::move(other.owner_)),
+      placement_index_(other.placement_index_),
+      owner_tag_(std::exchange(other.owner_tag_, 0ULL)),
+      lease_(other.lease_) {}
+
+HandoffRowLease& HandoffRowLease::operator=(HandoffRowLease&& other) noexcept {
+  if (this != &other) {
+    release();
+    owner_ = std::move(other.owner_);
+    placement_index_ = other.placement_index_;
+    owner_tag_ = std::exchange(other.owner_tag_, 0ULL);
+    lease_ = other.lease_;
+  }
+  return *this;
+}
+
+HandoffRowLease::~HandoffRowLease() { release(); }
+
+void HandoffRowLease::release() noexcept {
+  if (owner_) {
+    auto model = std::static_pointer_cast<const runtime::PreparedModel>(
+        std::move(owner_));
+    release_handoff_lease_on_model(*model, placement_index_, owner_tag_);
+  }
+  placement_index_ = 0;
+  owner_tag_ = 0;
+  lease_ = {};
+}
+
+RetainedLogitsLease::RetainedLogitsLease(
+    std::shared_ptr<const void> owner,
+    inference::BatchRetainedLogitsBinding binding) noexcept
+    : owner_(std::move(owner)), binding_(binding) {}
+
+RetainedLogitsLease::RetainedLogitsLease(RetainedLogitsLease&& other) noexcept
+    : owner_(std::move(other.owner_)), binding_(other.binding_) {}
+
+RetainedLogitsLease& RetainedLogitsLease::operator=(
+    RetainedLogitsLease&& other) noexcept {
+  if (this != &other) {
+    release();
+    owner_ = std::move(other.owner_);
+    binding_ = other.binding_;
+  }
+  return *this;
+}
+
+RetainedLogitsLease::~RetainedLogitsLease() { release(); }
+
+void RetainedLogitsLease::release() noexcept {
+  if (owner_) {
+    auto model = std::static_pointer_cast<const runtime::PreparedModel>(
+        std::move(owner_));
+    release_retained_lease_on_model(*model, binding_.slot_id);
+  }
+  binding_ = {};
+}
+
+namespace {
+
+Result<std::shared_ptr<MetalPredictionRunner>> create_prediction_runner_impl(
+    std::shared_ptr<const runtime::PreparedModel> prepared_model,
+    std::shared_ptr<const inference::BatchExecutor> executor) {
+  if (!prepared_model || !executor) {
+    return internal::fail(
+        Stage::kPreparation, ErrorCode::kInvalidArgument,
+        "MetalPredictionRunner requires PreparedModel and BatchExecutor");
+  }
+  const runtime::PreparedModel::State& pstate =
+      runtime::preparation_internal::PreparedModelAccess::state(
+          *prepared_model);
+  std::shared_ptr<const PreparedMetalProgramAsset> asset;
+  for (const auto& bound : pstate.bound_programs) {
+    if (auto casted =
+            std::dynamic_pointer_cast<const PreparedMetalProgramAsset>(bound)) {
+      asset = std::move(casted);
+      break;
+    }
+  }
+  if (!asset || !asset->program().decoder.enabled ||
+      !asset->program().output_head.enabled) {
+    return internal::fail(
+        Stage::kPreparation, ErrorCode::kUnsupported,
+        "MetalPredictionRunner requires a full-model Metal 4 PreparedModel");
+  }
+
+  const MetalDispatchProgram& program = asset->program();
+  const DecoderProgramMeta& dm = program.decoder;
+  const OutputHeadProgramMeta& oh = program.output_head;
+  std::uint32_t default_pg_id = 0;
+  bool found_plane = false;
+  for (const runtime::PreparedCachePlane& plane : pstate.cache_planes) {
+    if (plane.owner_id == dm.layers[0].kv_owner_id &&
+        plane.kind == runtime::CachePlaneKind::kKey) {
+      default_pg_id = plane.physical_group_id;
+      found_plane = true;
+      break;
+    }
+  }
+  if (!found_plane) {
+    return internal::fail(
+        Stage::kPreparation, ErrorCode::kIntegrity,
+        "PreparedModel is missing KV cache plane for layer 0");
+  }
+
+  auto state = std::make_shared<MetalPredictionRunner::State>();
+  state->shared = get_or_init_shared_runner_state(pstate);
+  state->prepared_model = std::move(prepared_model);
+  state->asset = std::move(asset);
+  state->executor = std::move(executor);
+  state->prefill_schedule =
+      &state->prepared_model->plan().select_prefill_schedule(0);
+  state->decode_schedule = &state->prepared_model->plan().decode_schedule();
+  const runtime::ScratchLayoutPlan& slayout =
+      state->prepared_model->plan().scratch_layout();
+  state->allow_prefill_decode_overlap = slayout.prefill_decode_overlap;
+  state->max_in_flight = std::max<std::uint32_t>(
+      1U, state->executor->capabilities().max_in_flight_submissions);
+  state->layer_count = dm.layer_count;
+  state->vocab_size = oh.vocab_size;
+  state->max_sequences = dm.max_sequences;
+  state->max_batch_tokens = program.max_batch_tokens;
+  state->max_decode_tokens = dm.max_decode_tokens;
+  state->page_tokens = dm.page_tokens;
+  state->default_physical_group_id = default_pg_id;
+  state->physical_group_count = dm.physical_group_count;
+  if (oh.enable_retained_logits &&
+      pstate.retained_logits_pool.slot_count > 0U) {
+    state->retained_pool = pstate.retained_logits_pool;
+  }
+
+  state->sub_slots.resize(state->max_in_flight);
+  for (auto& sl : state->sub_slots) {
+    sl.rows.resize(state->max_sequences);
+    sl.pgs.resize(static_cast<std::size_t>(state->max_sequences) *
+                  state->physical_group_count);
+    sl.outcomes.resize(state->max_sequences);
+    sl.decode_tokens.resize(state->max_sequences, 0U);
+    sl.handoff_outs.resize(state->max_sequences, nullptr);
+    sl.handoff_placement_indices.resize(state->max_sequences, 0U);
+    sl.handoff_owner_tags.resize(state->max_sequences, 0ULL);
+    sl.handoff_leases.resize(state->max_sequences);
+    sl.retain_outs.resize(state->max_sequences, nullptr);
+    sl.retain_write_slots.resize(state->max_sequences, 0U);
+    sl.retain_write_active.resize(state->max_sequences, 0U);
+    sl.retain_read_slots.resize(state->max_sequences, 0U);
+    sl.retain_read_count = 0U;
+    sl.handoff_read_placements.resize(state->max_sequences, 0U);
+    sl.handoff_read_count = 0U;
+    sl.lease_indices.reserve(slayout.placements.size());
+    sl.leases.reserve(slayout.placements.size());
+    sl.all_leases.resize(slayout.placements.size() + state->max_sequences);
+    sl.all_lease_count = 0U;
+  }
+  return std::make_shared<MetalPredictionRunner>(std::move(state));
+}
+
+}  // namespace
+
+MetalPredictionRunner::MetalPredictionRunner(std::shared_ptr<State> state)
+    : state_(std::move(state)) {}
+
+MetalPredictionRunner::~MetalPredictionRunner() {
+  if (state_) {
+    state_->drain_on_handle_destroy();
+    state_.reset();
+  }
+}
+
+Result<std::shared_ptr<MetalPredictionRunner>> MetalPredictionRunner::create(
+    std::shared_ptr<const runtime::PreparedModel> prepared_model,
+    MetalExecutorOptions options) {
+  if (prepared_model &&
+      runtime::preparation_internal::PreparedModelAccess::is_engine_bound(
+          *prepared_model)) {
+    return internal::fail(
+        Stage::kPreparation, ErrorCode::kBusy,
+        "PreparedModel is currently bound to an active InferenceEngine", {},
+        Retryability::kTransient);
+  }
+  auto params = executor_params(options);
+  params.from_runner = true;
+  auto exec = create_metal_batch_executor_impl<false>(prepared_model, params);
+  if (!exec) {
+    return std::unexpected(exec.error());
+  }
+  return create_prediction_runner_impl(std::move(prepared_model),
+                                       std::move(*exec));
+}
+
+std::uint32_t MetalPredictionRunner::max_in_flight_submissions()
+    const noexcept {
+  return state_ ? state_->max_in_flight : 0U;
+}
+
+std::uint32_t MetalPredictionRunner::layer_count() const noexcept {
+  return state_ ? state_->layer_count : 0U;
+}
+
+std::uint32_t MetalPredictionRunner::vocab_size() const noexcept {
+  return state_ ? state_->vocab_size : 0U;
+}
+
+std::uint32_t MetalPredictionRunner::retained_logits_capacity() const noexcept {
+  return (state_ && state_->retained_pool.has_value())
+             ? state_->retained_pool->slot_count
+             : 0U;
+}
+
+Result<void> MetalPredictionRunner::submit_prefill_chunk(
+    std::span<const PredictionPrefillRow> rows,
+    std::span<PredictionRowResult> out_results,
+    PredictionStepCallback on_complete, void* ctx) const noexcept {
+  if (!state_) {
+    return internal::fail_static(Stage::kInference, ErrorCode::kInvalidArgument,
+                                 "MetalPredictionRunner is uninitialized");
+  }
+  if (rows.empty() || rows.size() > state_->max_sequences ||
+      out_results.size() != rows.size()) {
+    return internal::fail_static(
+        Stage::kInference, ErrorCode::kInvalidArgument,
+        "prefill_chunk rows/out_results count is empty, mismatched, or exceeds "
+        "max_sequences");
+  }
+  std::uint32_t total_valid = 0;
+  std::uint32_t total_padded = 0;
+  for (const PredictionPrefillRow& r : rows) {
+    if (r.valid_tokens == 0U || r.input_tokens.size() != r.valid_tokens) {
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kInvalidArgument,
+          "PredictionPrefillRow valid_tokens/input_tokens invalid");
+    }
+    if (r.is_final_chunk && r.handoff_out == nullptr) {
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kInvalidArgument,
+          "final PredictionPrefillRow requires non-null handoff_out");
+    }
+    const std::uint32_t pad = std::max(r.padded_tokens, r.valid_tokens);
+    if (r.valid_tokens > UINT32_MAX - total_valid ||
+        pad > UINT32_MAX - total_padded) {
+      return internal::fail_static(Stage::kInference, ErrorCode::kLimitExceeded,
+                                   "prefill_chunk token count overflow");
+    }
+    total_valid += r.valid_tokens;
+    total_padded += pad;
+  }
+  if (total_valid == 0U || total_valid > state_->max_batch_tokens) {
+    return internal::fail_static(
+        Stage::kInference, ErrorCode::kLimitExceeded,
+        "prefill_chunk total_valid_tokens exceeds prepared max_batch_tokens");
+  }
+
+  std::uint32_t chosen_sub_slot = UINT32_MAX;
+  std::uint64_t sub_id = 0;
+  {
+    const std::scoped_lock lock(state_->mutex, state_->shared->mutex);
+    if (state_->shutting_down) {
+      return internal::fail_static(Stage::kInference, ErrorCode::kCancelled,
+                                   "MetalPredictionRunner is shutting down",
+                                   Retryability::kTransient);
+    }
+    if (!runtime::preparation_internal::PreparedModelAccess::
+            try_acquire_direct_runner_use(*state_->prepared_model)) {
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kBusy,
+          "PreparedModel is currently bound to an active InferenceEngine",
+          Retryability::kTransient);
+    }
+    auto release_use_on_err = [&]() noexcept {
+      runtime::preparation_internal::PreparedModelAccess::
+          release_direct_runner_use(*state_->prepared_model);
+    };
+    if (!state_->allow_prefill_decode_overlap &&
+        (state_->shared->runner_decode_leases > 0U ||
+         state_->shared->exec_decode_in_flight > 0U)) {
+      release_use_on_err();
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kBusy,
+          "prefill and decode overlap is not enabled by the execution plan",
+          Retryability::kTransient);
+    }
+    for (std::uint32_t i = 0; i < state_->sub_slots.size(); ++i) {
+      if (!state_->sub_slots[i].in_use) {
+        chosen_sub_slot = i;
+        break;
+      }
+    }
+    if (chosen_sub_slot == UINT32_MAX) {
+      release_use_on_err();
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kBusy,
+          "MetalPredictionRunner max_in_flight_submissions reached",
+          Retryability::kTransient);
+    }
+    auto& sl = state_->sub_slots[chosen_sub_slot];
+    sl.lease_indices.clear();
+    sl.leases.clear();
+    sl.retain_read_count = 0U;
+    sl.handoff_read_count = 0U;
+    sl.all_lease_count = 0U;
+    const std::uint64_t lease_tag = state_->shared->next_lease_tag++;
+    const inference::scheduler_internal::PhaseLeaseTagFilter filter{
+        .owner_tag = lease_tag, .allowed_a = lease_tag, .allowed_b = 0};
+    if (!inference::scheduler_internal::acquire_phase_scratch_leases(
+            state_->shared->runner_placements,
+            runtime::ExecutionPhase::kPrefill, runtime::ExecutionTarget::kMetal,
+            state_->prefill_schedule, filter, sl.lease_indices, sl.leases,
+            /*optional_if_none=*/false)) {
+      inference::scheduler_internal::release_scratch_lease_tag(
+          state_->shared->runner_placements, lease_tag);
+      release_use_on_err();
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kBusy,
+          "no free planned prefill scratch leases available",
+          Retryability::kTransient);
+    }
+
+    sl.all_lease_count = sl.leases.size();
+    for (std::size_t li = 0; li < sl.leases.size(); ++li) {
+      sl.all_leases[li] = sl.leases[li];
+    }
+
+    bool handoff_ok = true;
+    std::uint32_t acquired_handoffs = 0;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      sl.handoff_outs[i] = nullptr;
+      sl.retain_outs[i] = nullptr;
+      sl.retain_write_active[i] = 0U;
+      if (!rows[i].is_final_chunk) {
+        continue;
+      }
+      std::uint32_t found_pidx = UINT32_MAX;
+      for (std::uint32_t p = 0; p < state_->shared->runner_placements.size();
+           ++p) {
+        auto& tp = state_->shared->runner_placements[p];
+        if (tp.owner_tag == 0ULL &&
+            tp.lease.target == runtime::ExecutionTarget::kMetal &&
+            tp.lease.phase == runtime::ExecutionPhase::kHandoff &&
+            tp.lease.role == runtime::ScratchBufferRole::kOutputHandoff) {
+          found_pidx = p;
+          break;
+        }
+      }
+      if (found_pidx == UINT32_MAX) {
+        handoff_ok = false;
+        break;
+      }
+      const std::uint64_t h_tag = state_->shared->next_lease_tag++;
+      state_->shared->runner_placements[found_pidx].owner_tag = h_tag;
+      runtime::preparation_internal::PreparedModelAccess::
+          acquire_additional_direct_runner_use(*state_->prepared_model);
+      ++acquired_handoffs;
+      sl.handoff_outs[i] = rows[i].handoff_out;
+      sl.handoff_placement_indices[i] = found_pidx;
+      sl.handoff_owner_tags[i] = h_tag;
+      sl.handoff_leases[i] =
+          state_->shared->runner_placements[found_pidx].lease;
+      if (sl.all_lease_count < sl.all_leases.size()) {
+        sl.all_leases[sl.all_lease_count++] = sl.handoff_leases[i];
+      }
+    }
+    if (!handoff_ok) {
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (sl.handoff_outs[i] != nullptr) {
+          const std::uint32_t pidx = sl.handoff_placement_indices[i];
+          if (state_->shared->runner_placements[pidx].owner_tag ==
+              sl.handoff_owner_tags[i]) {
+            state_->shared->runner_placements[pidx].owner_tag = 0ULL;
+          }
+          sl.handoff_outs[i] = nullptr;
+        }
+      }
+      inference::scheduler_internal::release_scratch_lease_tag(
+          state_->shared->runner_placements, lease_tag);
+      for (std::uint32_t u = 0; u < acquired_handoffs + 1U; ++u) {
+        release_use_on_err();
+      }
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kBusy,
+          "no free planned kHandoff final-row slot available",
+          Retryability::kTransient);
+    }
+
+    sub_id = state_->next_submission_id++;
+    ++state_->shared->runner_prefill_leases;
+    sl.in_use = true;
+    sl.phase = runtime::ExecutionPhase::kPrefill;
+    sl.submission_id = sub_id;
+    sl.lease_tag = lease_tag;
+    sl.callback = on_complete;
+    sl.callback_ctx = ctx;
+    sl.out_results = out_results;
+    sl.row_count = rows.size();
+    sl.active_use = state_->prepared_model->acquire_active_use();
+    sl.in_flight_state = state_;
+    ++state_->in_flight_count;
+  }
+
+  auto& sl = state_->sub_slots[chosen_sub_slot];
+  std::size_t pg_cursor = 0;
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const PredictionPrefillRow& r = rows[i];
+    inference::BatchRow br{};
+    br.turn_id = r.turn_id;
+    br.slot_index = r.slot_index;
+    br.phase = inference::BatchRowPhase::kPrefillChunk;
+    br.input_tokens = r.input_tokens;
+    br.start_position = r.start_position;
+    br.valid_tokens = r.valid_tokens;
+    br.padded_tokens = std::max(r.padded_tokens, r.valid_tokens);
+    br.mask_padding_tail = (br.padded_tokens > r.valid_tokens);
+    br.is_final_chunk = r.is_final_chunk;
+    if (r.is_final_chunk) {
+      br.handoff_lease = sl.handoff_leases[i];
+    }
+    br.private_state.backing_id = r.backing_id;
+    br.private_state.kv_block_tokens = state_->page_tokens;
+    br.private_state.pending_copies = r.pending_copies;
+    if (!r.physical_groups.empty()) {
+      br.private_state.physical_groups = r.physical_groups;
+    } else {
+      inference::BatchPhysicalGroupBinding pg{};
+      pg.physical_group_id = state_->default_physical_group_id;
+      pg.logical_page_tokens = state_->page_tokens;
+      pg.page_table_base_logical_page = r.page_table_base_logical_page;
+      pg.earliest_retained_token = r.earliest_retained_token;
+      pg.page_table_version = r.page_table_version;
+      pg.page_table = r.page_table;
+      sl.pgs[pg_cursor] = pg;
+      br.private_state.physical_groups = std::span(&sl.pgs[pg_cursor], 1);
+      ++pg_cursor;
+    }
+    sl.rows[i] = br;
+    sl.outcomes[i] = inference::BatchRowOutcome{};
+  }
+
+  inference::BatchSubmission sub{};
+  sub.submission_id = sub_id;
+  sub.submission_slot = chosen_sub_slot;
+  sub.prepared_model = state_->prepared_model.get();
+  sub.schedule = state_->prefill_schedule;
+  sub.target = runtime::ExecutionTarget::kMetal;
+  sub.phase = runtime::ExecutionPhase::kPrefill;
+  sub.total_valid_tokens = total_valid;
+  sub.total_padded_tokens = total_padded;
+  sub.rows = std::span(sl.rows.data(), rows.size());
+  sub.scratch_leases = std::span(sl.all_leases.data(), sl.all_lease_count);
+
+  auto comp = inference::scheduler_internal::BatchCompletionFactory::make(
+      state_.get(), &State::on_completion_trampoline,
+      inference::BatchSubmissionKey{.slot = chosen_sub_slot, .id = sub_id},
+      std::span(sl.outcomes.data(), rows.size()),
+      /*policy_prevalidated=*/true);
+
+  auto sr = state_->executor->submit_batch(sub, std::move(comp));
+  if (!sr) {
+    // NOLINTNEXTLINE(bugprone-use-after-move)
+    if (static_cast<bool>(comp)) {
+      inference::scheduler_internal::BatchCompletionFactory::disarm(comp);
+    }
+    std::shared_ptr<State> released_state;
+    std::uint32_t uses_to_release = 1U;
+    {
+      const std::scoped_lock lock(state_->mutex, state_->shared->mutex);
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (sl.handoff_outs[i] != nullptr) {
+          const std::uint32_t pidx = sl.handoff_placement_indices[i];
+          if (state_->shared->runner_placements[pidx].owner_tag ==
+              sl.handoff_owner_tags[i]) {
+            state_->shared->runner_placements[pidx].owner_tag = 0ULL;
+          }
+          sl.handoff_outs[i] = nullptr;
+          ++uses_to_release;
+        }
+      }
+      inference::scheduler_internal::release_scratch_lease_tag(
+          state_->shared->runner_placements, sl.lease_tag);
+      if (state_->shared->runner_prefill_leases > 0U) {
+        --state_->shared->runner_prefill_leases;
+      }
+      released_state = std::move(sl.in_flight_state);
+      sl.active_use.release();
+      sl.callback = nullptr;
+      sl.callback_ctx = nullptr;
+      sl.out_results = {};
+      sl.lease_tag = 0;
+      sl.submission_id = 0;
+      sl.in_use = false;
+      if (state_->in_flight_count > 0U) {
+        --state_->in_flight_count;
+      }
+      state_->drain_cv.notify_all();
+    }
+    for (std::uint32_t u = 0; u < uses_to_release; ++u) {
+      runtime::preparation_internal::PreparedModelAccess::
+          release_direct_runner_use(*state_->prepared_model);
+    }
+    return sr;
+  }
+  return {};
+}
+
+Result<void> MetalPredictionRunner::submit_project_and_sample(
+    std::span<const PredictionSampleRow> rows,
+    std::span<PredictionRowResult> out_results,
+    PredictionStepCallback on_complete, void* ctx) const noexcept {
+  if (!state_) {
+    return internal::fail_static(Stage::kInference, ErrorCode::kInvalidArgument,
+                                 "MetalPredictionRunner is uninitialized");
+  }
+  if (rows.empty() || rows.size() > state_->max_decode_tokens ||
+      out_results.size() != rows.size()) {
+    return internal::fail_static(
+        Stage::kInference, ErrorCode::kInvalidArgument,
+        "project_and_sample rows/out_results count is empty, mismatched, or "
+        "exceeds capacity");
+  }
+  for (const PredictionSampleRow& r : rows) {
+    const bool has_h =
+        (r.handoff_row != nullptr && static_cast<bool>(*r.handoff_row));
+    const bool has_ret =
+        (r.retained_logits != nullptr && static_cast<bool>(*r.retained_logits));
+    if (has_h == has_ret) {
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kInvalidArgument,
+          "PredictionSampleRow must supply exactly one of handoff_row or "
+          "retained_logits");
+    }
+    if (has_h && r.handoff_row->owner_.get() != state_->prepared_model.get()) {
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kInvalidArgument,
+          "PredictionSampleRow handoff_row belongs to a different "
+          "PreparedModel");
+    }
+    if (has_ret &&
+        r.retained_logits->owner_.get() != state_->prepared_model.get()) {
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kInvalidArgument,
+          "PredictionSampleRow retained_logits belongs to a different "
+          "PreparedModel");
+    }
+    if (has_ret && r.retain_logits_out != nullptr) {
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kInvalidArgument,
+          "retained-logits hit row does not republish retain_logits_out");
+    }
+    if (r.retain_logits_out != nullptr && !state_->retained_pool.has_value()) {
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kUnsupported,
+          "retained logits pool is disabled on this PreparedModel");
+    }
+    if (auto ok = inference::validate_sampling_policy(r.sampling); !ok) {
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kInvalidArgument,
+          "PredictionSampleRow has invalid sampling policy");
+    }
+  }
+
+  std::uint32_t chosen_sub_slot = UINT32_MAX;
+  std::uint64_t sub_id = 0;
+  {
+    const std::scoped_lock lock(state_->mutex, state_->shared->mutex);
+    if (state_->shutting_down) {
+      return internal::fail_static(Stage::kInference, ErrorCode::kCancelled,
+                                   "MetalPredictionRunner is shutting down",
+                                   Retryability::kTransient);
+    }
+    if (!runtime::preparation_internal::PreparedModelAccess::
+            try_acquire_direct_runner_use(*state_->prepared_model)) {
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kBusy,
+          "PreparedModel is currently bound to an active InferenceEngine",
+          Retryability::kTransient);
+    }
+    auto release_use_on_err = [&]() noexcept {
+      runtime::preparation_internal::PreparedModelAccess::
+          release_direct_runner_use(*state_->prepared_model);
+    };
+    if (!state_->allow_prefill_decode_overlap &&
+        (state_->shared->runner_prefill_leases > 0U ||
+         state_->shared->exec_prefill_in_flight > 0U)) {
+      release_use_on_err();
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kBusy,
+          "prefill and projection overlap is not enabled by the execution plan",
+          Retryability::kTransient);
+    }
+    for (std::uint32_t i = 0; i < state_->sub_slots.size(); ++i) {
+      if (!state_->sub_slots[i].in_use) {
+        chosen_sub_slot = i;
+        break;
+      }
+    }
+    if (chosen_sub_slot == UINT32_MAX) {
+      release_use_on_err();
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kBusy,
+          "MetalPredictionRunner max_in_flight_submissions reached",
+          Retryability::kTransient);
+    }
+    auto& sl = state_->sub_slots[chosen_sub_slot];
+    sl.lease_indices.clear();
+    sl.leases.clear();
+    sl.retain_read_count = 0U;
+    sl.handoff_read_count = 0U;
+    sl.all_lease_count = 0U;
+    const std::uint64_t lease_tag = state_->shared->next_lease_tag++;
+    const inference::scheduler_internal::PhaseLeaseTagFilter filter{
+        .owner_tag = lease_tag, .allowed_a = lease_tag, .allowed_b = 0};
+    if (!inference::scheduler_internal::acquire_phase_scratch_leases(
+            state_->shared->runner_placements,
+            runtime::ExecutionPhase::kProjectAndSample,
+            runtime::ExecutionTarget::kMetal, state_->decode_schedule, filter,
+            sl.lease_indices, sl.leases, /*optional_if_none=*/false)) {
+      inference::scheduler_internal::release_scratch_lease_tag(
+          state_->shared->runner_placements, lease_tag);
+      release_use_on_err();
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kBusy,
+          "no free planned kProjectAndSample scratch leases available",
+          Retryability::kTransient);
+    }
+
+    bool retain_ok = true;
+    std::uint32_t acquired_retains = 0;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      sl.handoff_outs[i] = nullptr;
+      sl.retain_outs[i] = nullptr;
+      sl.retain_write_active[i] = 0U;
+      if (rows[i].retain_logits_out != nullptr) {
+        std::uint32_t free_slot = UINT32_MAX;
+        for (std::uint32_t s = 0;
+             s < state_->shared->retained_logits_slot_in_use.size(); ++s) {
+          if (state_->shared->retained_logits_slot_in_use[s] == 0U) {
+            free_slot = s;
+            break;
+          }
+        }
+        if (free_slot == UINT32_MAX) {
+          retain_ok = false;
+          break;
+        }
+        state_->shared->retained_logits_slot_in_use[free_slot] = 1U;
+        runtime::preparation_internal::PreparedModelAccess::
+            acquire_additional_direct_runner_use(*state_->prepared_model);
+        ++acquired_retains;
+        sl.retain_outs[i] = rows[i].retain_logits_out;
+        sl.retain_write_slots[i] = free_slot;
+        sl.retain_write_active[i] = 1U;
+      }
+    }
+    if (!retain_ok) {
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (sl.retain_write_active[i] != 0U) {
+          state_->shared
+              ->retained_logits_slot_in_use[sl.retain_write_slots[i]] = 0U;
+          sl.retain_outs[i] = nullptr;
+          sl.retain_write_active[i] = 0U;
+        }
+      }
+      inference::scheduler_internal::release_scratch_lease_tag(
+          state_->shared->runner_placements, lease_tag);
+      for (std::uint32_t u = 0; u < acquired_retains + 1U; ++u) {
+        release_use_on_err();
+      }
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kResourceExhausted,
+          "no free persistent retained-logits pool slot available",
+          Retryability::kTransient);
+    }
+
+    sl.all_lease_count = sl.leases.size();
+    for (std::size_t li = 0; li < sl.leases.size(); ++li) {
+      sl.all_leases[li] = sl.leases[li];
+    }
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      if (rows[i].retained_logits != nullptr) {
+        const std::uint32_t s = rows[i].retained_logits->slot_id();
+        if (s < state_->shared->retained_logits_readers.size() &&
+            sl.retain_read_count < sl.retain_read_slots.size()) {
+          ++state_->shared->retained_logits_readers[s];
+          sl.retain_read_slots[sl.retain_read_count++] = s;
+        }
+      } else {
+        const std::uint32_t pidx = rows[i].handoff_row->placement_index_;
+        if (pidx < state_->shared->handoff_readers.size() &&
+            sl.handoff_read_count < sl.handoff_read_placements.size()) {
+          ++state_->shared->handoff_readers[pidx];
+          sl.handoff_read_placements[sl.handoff_read_count++] = pidx;
+        }
+        if (sl.all_lease_count < sl.all_leases.size()) {
+          sl.all_leases[sl.all_lease_count++] =
+              rows[i].handoff_row->scratch_lease();
+        }
+      }
+    }
+
+    sub_id = state_->next_submission_id++;
+    ++state_->shared->runner_decode_leases;
+    sl.in_use = true;
+    sl.phase = runtime::ExecutionPhase::kProjectAndSample;
+    sl.submission_id = sub_id;
+    sl.lease_tag = lease_tag;
+    sl.callback = on_complete;
+    sl.callback_ctx = ctx;
+    sl.out_results = out_results;
+    sl.row_count = rows.size();
+    sl.active_use = state_->prepared_model->acquire_active_use();
+    sl.in_flight_state = state_;
+    ++state_->in_flight_count;
+  }
+
+  auto& sl = state_->sub_slots[chosen_sub_slot];
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const PredictionSampleRow& r = rows[i];
+    inference::BatchRow br{};
+    br.turn_id = r.turn_id;
+    br.slot_index = r.slot_index;
+    br.phase = inference::BatchRowPhase::kProjectAndSample;
+    br.valid_tokens = 0U;
+    br.padded_tokens = 0U;
+    br.sample_next_token = true;
+    br.sampling = r.sampling;
+    if (r.retained_logits != nullptr) {
+      br.uses_retained_logits = true;
+      br.base_retained_logits_slot = r.retained_logits->slot_id();
+      br.base_retained_logits_binding = r.retained_logits->binding();
+    } else {
+      br.uses_retained_logits = false;
+      br.handoff_lease = r.handoff_row->scratch_lease();
+      if (sl.retain_write_active[i] != 0U) {
+        const std::uint32_t s = sl.retain_write_slots[i];
+        br.private_state.retained_logits_slot = s;
+        br.private_state.retained_logits_binding =
+            state_->make_retained_binding(s);
+      }
+    }
+    sl.rows[i] = br;
+    sl.outcomes[i] = inference::BatchRowOutcome{};
+  }
+
+  inference::BatchSubmission sub{};
+  sub.submission_id = sub_id;
+  sub.submission_slot = chosen_sub_slot;
+  sub.prepared_model = state_->prepared_model.get();
+  sub.schedule = state_->decode_schedule;
+  sub.target = runtime::ExecutionTarget::kMetal;
+  sub.phase = runtime::ExecutionPhase::kProjectAndSample;
+  sub.total_valid_tokens = 0U;
+  sub.total_padded_tokens = 0U;
+  sub.rows = std::span(sl.rows.data(), rows.size());
+  sub.scratch_leases = std::span(sl.all_leases.data(), sl.all_lease_count);
+
+  auto comp = inference::scheduler_internal::BatchCompletionFactory::make(
+      state_.get(), &State::on_completion_trampoline,
+      inference::BatchSubmissionKey{.slot = chosen_sub_slot, .id = sub_id},
+      std::span(sl.outcomes.data(), rows.size()),
+      /*policy_prevalidated=*/true);
+
+  auto sr = state_->executor->submit_batch(sub, std::move(comp));
+  if (!sr) {
+    // NOLINTNEXTLINE(bugprone-use-after-move)
+    if (static_cast<bool>(comp)) {
+      inference::scheduler_internal::BatchCompletionFactory::disarm(comp);
+    }
+    std::shared_ptr<State> released_state;
+    std::uint32_t uses_to_release = 1U;
+    {
+      const std::scoped_lock lock(state_->mutex, state_->shared->mutex);
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (sl.retain_write_active[i] != 0U) {
+          state_->shared
+              ->retained_logits_slot_in_use[sl.retain_write_slots[i]] = 0U;
+          sl.retain_outs[i] = nullptr;
+          sl.retain_write_active[i] = 0U;
+          ++uses_to_release;
+        }
+      }
+      for (std::size_t ri = 0; ri < sl.retain_read_count; ++ri) {
+        const std::uint32_t s = sl.retain_read_slots[ri];
+        if (s < state_->shared->retained_logits_readers.size() &&
+            state_->shared->retained_logits_readers[s] > 0U) {
+          --state_->shared->retained_logits_readers[s];
+          if (state_->shared->retained_logits_readers[s] == 0U &&
+              state_->shared->retained_logits_pending_release[s] != 0U) {
+            state_->shared->retained_logits_pending_release[s] = 0U;
+            state_->shared->retained_logits_slot_in_use[s] = 0U;
+            ++uses_to_release;
+          }
+        }
+      }
+      sl.retain_read_count = 0U;
+      for (std::size_t hi = 0; hi < sl.handoff_read_count; ++hi) {
+        const std::uint32_t pidx = sl.handoff_read_placements[hi];
+        if (pidx < state_->shared->handoff_readers.size() &&
+            state_->shared->handoff_readers[pidx] > 0U) {
+          --state_->shared->handoff_readers[pidx];
+          if (state_->shared->handoff_readers[pidx] == 0U &&
+              state_->shared->handoff_pending_release[pidx] != 0U) {
+            state_->shared->handoff_pending_release[pidx] = 0U;
+            if (pidx < state_->shared->runner_placements.size()) {
+              state_->shared->runner_placements[pidx].owner_tag = 0ULL;
+            }
+            ++uses_to_release;
+          }
+        }
+      }
+      sl.handoff_read_count = 0U;
+      inference::scheduler_internal::release_scratch_lease_tag(
+          state_->shared->runner_placements, sl.lease_tag);
+      if (state_->shared->runner_decode_leases > 0U) {
+        --state_->shared->runner_decode_leases;
+      }
+      released_state = std::move(sl.in_flight_state);
+      sl.active_use.release();
+      sl.callback = nullptr;
+      sl.callback_ctx = nullptr;
+      sl.out_results = {};
+      sl.lease_tag = 0;
+      sl.submission_id = 0;
+      sl.in_use = false;
+      if (state_->in_flight_count > 0U) {
+        --state_->in_flight_count;
+      }
+      state_->drain_cv.notify_all();
+    }
+    for (std::uint32_t u = 0; u < uses_to_release; ++u) {
+      runtime::preparation_internal::PreparedModelAccess::
+          release_direct_runner_use(*state_->prepared_model);
+    }
+    return sr;
+  }
+  return {};
+}
+
+Result<void> MetalPredictionRunner::submit_decode_step(
+    std::span<const PredictionDecodeRow> rows,
+    std::span<PredictionRowResult> out_results,
+    PredictionStepCallback on_complete, void* ctx) const noexcept {
+  if (!state_) {
+    return internal::fail_static(Stage::kInference, ErrorCode::kInvalidArgument,
+                                 "MetalPredictionRunner is uninitialized");
+  }
+  if (rows.empty() || rows.size() > state_->max_decode_tokens ||
+      rows.size() > state_->max_sequences ||
+      out_results.size() != rows.size()) {
+    return internal::fail_static(
+        Stage::kInference, ErrorCode::kInvalidArgument,
+        "decode_step rows/out_results count is empty, mismatched, or exceeds "
+        "capacity");
+  }
+  for (const PredictionDecodeRow& r : rows) {
+    if (r.retain_logits_out != nullptr && !state_->retained_pool.has_value()) {
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kUnsupported,
+          "retained logits pool is disabled on this PreparedModel");
+    }
+    if (auto ok = inference::validate_sampling_policy(r.sampling); !ok) {
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kInvalidArgument,
+          "PredictionDecodeRow has invalid sampling policy");
+    }
+  }
+
+  std::uint32_t chosen_sub_slot = UINT32_MAX;
+  std::uint64_t sub_id = 0;
+  {
+    const std::scoped_lock lock(state_->mutex, state_->shared->mutex);
+    if (state_->shutting_down) {
+      return internal::fail_static(Stage::kInference, ErrorCode::kCancelled,
+                                   "MetalPredictionRunner is shutting down",
+                                   Retryability::kTransient);
+    }
+    if (!runtime::preparation_internal::PreparedModelAccess::
+            try_acquire_direct_runner_use(*state_->prepared_model)) {
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kBusy,
+          "PreparedModel is currently bound to an active InferenceEngine",
+          Retryability::kTransient);
+    }
+    auto release_use_on_err = [&]() noexcept {
+      runtime::preparation_internal::PreparedModelAccess::
+          release_direct_runner_use(*state_->prepared_model);
+    };
+    if (!state_->allow_prefill_decode_overlap &&
+        (state_->shared->runner_prefill_leases > 0U ||
+         state_->shared->exec_prefill_in_flight > 0U)) {
+      release_use_on_err();
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kBusy,
+          "prefill and decode overlap is not enabled by the execution plan",
+          Retryability::kTransient);
+    }
+    for (std::uint32_t i = 0; i < state_->sub_slots.size(); ++i) {
+      if (!state_->sub_slots[i].in_use) {
+        chosen_sub_slot = i;
+        break;
+      }
+    }
+    if (chosen_sub_slot == UINT32_MAX) {
+      release_use_on_err();
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kBusy,
+          "MetalPredictionRunner max_in_flight_submissions reached",
+          Retryability::kTransient);
+    }
+    auto& sl = state_->sub_slots[chosen_sub_slot];
+    sl.lease_indices.clear();
+    sl.leases.clear();
+    sl.retain_read_count = 0U;
+    sl.handoff_read_count = 0U;
+    sl.all_lease_count = 0U;
+    const std::uint64_t lease_tag = state_->shared->next_lease_tag++;
+    const inference::scheduler_internal::PhaseLeaseTagFilter filter{
+        .owner_tag = lease_tag, .allowed_a = lease_tag, .allowed_b = 0};
+    const bool dec_ok =
+        inference::scheduler_internal::acquire_phase_scratch_leases(
+            state_->shared->runner_placements, runtime::ExecutionPhase::kDecode,
+            runtime::ExecutionTarget::kMetal, state_->decode_schedule, filter,
+            sl.lease_indices, sl.leases, /*optional_if_none=*/false) &&
+        inference::scheduler_internal::acquire_phase_scratch_leases(
+            state_->shared->runner_placements,
+            runtime::ExecutionPhase::kProjectAndSample,
+            runtime::ExecutionTarget::kMetal, state_->decode_schedule, filter,
+            sl.lease_indices, sl.leases, /*optional_if_none=*/false);
+    if (!dec_ok) {
+      inference::scheduler_internal::release_scratch_lease_tag(
+          state_->shared->runner_placements, lease_tag);
+      release_use_on_err();
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kBusy,
+          "no free planned decode + projection scratch leases available",
+          Retryability::kTransient);
+    }
+
+    bool retain_ok = true;
+    std::uint32_t acquired_retains = 0;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      sl.handoff_outs[i] = nullptr;
+      sl.retain_outs[i] = nullptr;
+      sl.retain_write_active[i] = 0U;
+      if (rows[i].retain_logits_out != nullptr) {
+        std::uint32_t free_slot = UINT32_MAX;
+        for (std::uint32_t s = 0;
+             s < state_->shared->retained_logits_slot_in_use.size(); ++s) {
+          if (state_->shared->retained_logits_slot_in_use[s] == 0U) {
+            free_slot = s;
+            break;
+          }
+        }
+        if (free_slot == UINT32_MAX) {
+          retain_ok = false;
+          break;
+        }
+        state_->shared->retained_logits_slot_in_use[free_slot] = 1U;
+        runtime::preparation_internal::PreparedModelAccess::
+            acquire_additional_direct_runner_use(*state_->prepared_model);
+        ++acquired_retains;
+        sl.retain_outs[i] = rows[i].retain_logits_out;
+        sl.retain_write_slots[i] = free_slot;
+        sl.retain_write_active[i] = 1U;
+      }
+    }
+    if (!retain_ok) {
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (sl.retain_write_active[i] != 0U) {
+          state_->shared
+              ->retained_logits_slot_in_use[sl.retain_write_slots[i]] = 0U;
+          sl.retain_outs[i] = nullptr;
+          sl.retain_write_active[i] = 0U;
+        }
+      }
+      inference::scheduler_internal::release_scratch_lease_tag(
+          state_->shared->runner_placements, lease_tag);
+      for (std::uint32_t u = 0; u < acquired_retains + 1U; ++u) {
+        release_use_on_err();
+      }
+      return internal::fail_static(
+          Stage::kInference, ErrorCode::kResourceExhausted,
+          "no free persistent retained-logits pool slot available",
+          Retryability::kTransient);
+    }
+
+    sub_id = state_->next_submission_id++;
+    ++state_->shared->runner_decode_leases;
+    sl.in_use = true;
+    sl.phase = runtime::ExecutionPhase::kDecode;
+    sl.submission_id = sub_id;
+    sl.lease_tag = lease_tag;
+    sl.callback = on_complete;
+    sl.callback_ctx = ctx;
+    sl.out_results = out_results;
+    sl.row_count = rows.size();
+    sl.active_use = state_->prepared_model->acquire_active_use();
+    sl.in_flight_state = state_;
+    ++state_->in_flight_count;
+  }
+
+  auto& sl = state_->sub_slots[chosen_sub_slot];
+  std::size_t pg_cursor = 0;
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const PredictionDecodeRow& r = rows[i];
+    sl.decode_tokens[i] = r.input_token;
+    inference::BatchRow br{};
+    br.turn_id = r.turn_id;
+    br.slot_index = r.slot_index;
+    br.phase = inference::BatchRowPhase::kDecodeStep;
+    br.input_tokens = std::span<const std::uint32_t>(&sl.decode_tokens[i], 1);
+    br.start_position = r.start_position;
+    br.valid_tokens = 1U;
+    br.padded_tokens = 1U;
+    br.sample_next_token = true;
+    br.sampling = r.sampling;
+    br.private_state.backing_id = r.backing_id;
+    br.private_state.kv_block_tokens = state_->page_tokens;
+    br.private_state.pending_copies = r.pending_copies;
+    if (sl.retain_write_active[i] != 0U) {
+      const std::uint32_t s = sl.retain_write_slots[i];
+      br.private_state.retained_logits_slot = s;
+      br.private_state.retained_logits_binding =
+          state_->make_retained_binding(s);
+    }
+    if (!r.physical_groups.empty()) {
+      br.private_state.physical_groups = r.physical_groups;
+    } else {
+      inference::BatchPhysicalGroupBinding pg{};
+      pg.physical_group_id = state_->default_physical_group_id;
+      pg.logical_page_tokens = state_->page_tokens;
+      pg.page_table_base_logical_page = r.page_table_base_logical_page;
+      pg.earliest_retained_token = r.earliest_retained_token;
+      pg.page_table_version = r.page_table_version;
+      pg.page_table = r.page_table;
+      sl.pgs[pg_cursor] = pg;
+      br.private_state.physical_groups = std::span(&sl.pgs[pg_cursor], 1);
+      ++pg_cursor;
+    }
+    sl.rows[i] = br;
+    sl.outcomes[i] = inference::BatchRowOutcome{};
+  }
+
+  const auto n_toks = static_cast<std::uint32_t>(rows.size());
+  inference::BatchSubmission sub{};
+  sub.submission_id = sub_id;
+  sub.submission_slot = chosen_sub_slot;
+  sub.prepared_model = state_->prepared_model.get();
+  sub.schedule = state_->decode_schedule;
+  sub.target = runtime::ExecutionTarget::kMetal;
+  sub.phase = runtime::ExecutionPhase::kDecode;
+  sub.total_valid_tokens = n_toks;
+  sub.total_padded_tokens = n_toks;
+  sub.rows = std::span(sl.rows.data(), rows.size());
+  sub.scratch_leases = sl.leases;
+
+  auto comp = inference::scheduler_internal::BatchCompletionFactory::make(
+      state_.get(), &State::on_completion_trampoline,
+      inference::BatchSubmissionKey{.slot = chosen_sub_slot, .id = sub_id},
+      std::span(sl.outcomes.data(), rows.size()),
+      /*policy_prevalidated=*/true);
+
+  auto sr = state_->executor->submit_batch(sub, std::move(comp));
+  if (!sr) {
+    // NOLINTNEXTLINE(bugprone-use-after-move)
+    if (static_cast<bool>(comp)) {
+      inference::scheduler_internal::BatchCompletionFactory::disarm(comp);
+    }
+    std::shared_ptr<State> released_state;
+    std::uint32_t uses_to_release = 1U;
+    {
+      const std::scoped_lock lock(state_->mutex, state_->shared->mutex);
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (sl.retain_write_active[i] != 0U) {
+          state_->shared
+              ->retained_logits_slot_in_use[sl.retain_write_slots[i]] = 0U;
+          sl.retain_outs[i] = nullptr;
+          sl.retain_write_active[i] = 0U;
+          ++uses_to_release;
+        }
+      }
+      inference::scheduler_internal::release_scratch_lease_tag(
+          state_->shared->runner_placements, sl.lease_tag);
+      if (state_->shared->runner_decode_leases > 0U) {
+        --state_->shared->runner_decode_leases;
+      }
+      released_state = std::move(sl.in_flight_state);
+      sl.active_use.release();
+      sl.callback = nullptr;
+      sl.callback_ctx = nullptr;
+      sl.out_results = {};
+      sl.lease_tag = 0;
+      sl.submission_id = 0;
+      sl.in_use = false;
+      if (state_->in_flight_count > 0U) {
+        --state_->in_flight_count;
+      }
+      state_->drain_cv.notify_all();
+    }
+    for (std::uint32_t u = 0; u < uses_to_release; ++u) {
+      runtime::preparation_internal::PreparedModelAccess::
+          release_direct_runner_use(*state_->prepared_model);
+    }
+    return sr;
+  }
+  return {};
+}
+
+namespace {
+
+struct PredictionSyncWait {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool done = false;
+  bool ok = true;
+  ErrorCode code = ErrorCode::kIo;
+  Retryability retryability = Retryability::kPermanent;
+
+  static void on_done(void* ctx, const Result<void>& status) noexcept {
+    auto* self = static_cast<PredictionSyncWait*>(ctx);
+    const std::scoped_lock lock(self->mu);
+    self->ok = status.has_value();
+    if (!status.has_value()) {
+      self->code = status.error().code;
+      self->retryability = status.error().retryability;
+    }
+    self->done = true;
+    self->cv.notify_one();
+  }
+
+  Result<void> wait() {
+    std::unique_lock lock(mu);
+    cv.wait(lock, [this]() noexcept { return done; });
+    if (!ok) {
+      return internal::fail_static(Stage::kInference, code,
+                                   "Metal 4 prediction step execution failed",
+                                   retryability);
+    }
+    return {};
+  }
+};
+
+}  // namespace
+
+Result<void> MetalPredictionRunner::prefill_chunk(
+    std::span<const PredictionPrefillRow> rows,
+    std::span<PredictionRowResult> out_results) const {
+  PredictionSyncWait sync;
+  if (auto sr = submit_prefill_chunk(rows, out_results,
+                                     &PredictionSyncWait::on_done, &sync);
+      !sr) {
+    return sr;
+  }
+  return sync.wait();
+}
+
+Result<void> MetalPredictionRunner::project_and_sample(
+    std::span<const PredictionSampleRow> rows,
+    std::span<PredictionRowResult> out_results) const {
+  PredictionSyncWait sync;
+  if (auto sr = submit_project_and_sample(rows, out_results,
+                                          &PredictionSyncWait::on_done, &sync);
+      !sr) {
+    return sr;
+  }
+  return sync.wait();
+}
+
+Result<void> MetalPredictionRunner::decode_step(
+    std::span<const PredictionDecodeRow> rows,
+    std::span<PredictionRowResult> out_results) const {
+  PredictionSyncWait sync;
+  if (auto sr = submit_decode_step(rows, out_results,
+                                   &PredictionSyncWait::on_done, &sync);
+      !sr) {
+    return sr;
+  }
+  return sync.wait();
+}
+
 namespace benchmark_internal {
 
 Result<std::shared_ptr<const inference::BatchExecutor>>
@@ -8565,7 +12162,14 @@ create_segment_benchmark_executor(
 Result<std::shared_ptr<AttentionSegmentRunner>> create_segment_benchmark_runner(
     std::shared_ptr<const runtime::PreparedModel> prepared_model,
     BenchmarkExecutorOptions options) {
-  auto exec = create_segment_benchmark_executor(prepared_model, options);
+  ExecutorCreateParams params;
+  params.scoped_attention = true;
+  params.from_runner = true;
+  params.max_in_flight = options.max_in_flight_submissions;
+  params.slot_count = options.slot_count;
+  params.external_input_bf16 = options.external_input_bf16;
+  params.last_gpu_us = options.last_gpu_us;
+  auto exec = create_metal_batch_executor_impl<true>(prepared_model, params);
   if (!exec) {
     return std::unexpected(exec.error());
   }
@@ -8576,12 +12180,37 @@ Result<std::shared_ptr<AttentionSegmentRunner>> create_segment_benchmark_runner(
 Result<std::shared_ptr<DecoderStackRunner>> create_decoder_benchmark_runner(
     std::shared_ptr<const runtime::PreparedModel> prepared_model,
     BenchmarkExecutorOptions options) {
-  auto exec = create_segment_benchmark_executor(prepared_model, options);
+  ExecutorCreateParams params;
+  params.scoped_decoder = true;
+  params.from_runner = true;
+  params.max_in_flight = options.max_in_flight_submissions;
+  params.slot_count = options.slot_count;
+  params.external_input_bf16 = options.external_input_bf16;
+  params.last_gpu_us = options.last_gpu_us;
+  auto exec = create_metal_batch_executor_impl<true>(prepared_model, params);
   if (!exec) {
     return std::unexpected(exec.error());
   }
   return create_decoder_runner_impl(std::move(prepared_model),
                                     std::move(*exec));
+}
+
+Result<std::shared_ptr<MetalPredictionRunner>>
+create_prediction_benchmark_runner(
+    std::shared_ptr<const runtime::PreparedModel> prepared_model,
+    BenchmarkExecutorOptions options) {
+  ExecutorCreateParams params;
+  params.from_runner = true;
+  params.max_in_flight = options.max_in_flight_submissions;
+  params.slot_count = options.slot_count;
+  params.external_input_bf16 = options.external_input_bf16;
+  params.last_gpu_us = options.last_gpu_us;
+  auto exec = create_metal_batch_executor_impl<true>(prepared_model, params);
+  if (!exec) {
+    return std::unexpected(exec.error());
+  }
+  return create_prediction_runner_impl(std::move(prepared_model),
+                                       std::move(*exec));
 }
 
 Result<void> write_benchmark_handoff_row(
@@ -8619,6 +12248,16 @@ std::vector<std::uint64_t> query_decoder_runner_allocator_sizes(
     const DecoderStackRunner& runner) {
   const inference::BatchExecutor* exec =
       DecoderStackRunner::State::executor_of(runner);
+  if (exec == nullptr) {
+    return {};
+  }
+  return query_metal_executor_allocator_sizes(*exec);
+}
+
+std::vector<std::uint64_t> query_prediction_runner_allocator_sizes(
+    const MetalPredictionRunner& runner) {
+  const inference::BatchExecutor* exec =
+      MetalPredictionRunner::State::executor_of(runner);
   if (exec == nullptr) {
     return {};
   }

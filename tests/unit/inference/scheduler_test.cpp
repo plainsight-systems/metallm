@@ -5256,10 +5256,13 @@ TEST(SchedulerContractTest,
   auto exec = std::make_shared<ScriptedBatchExecutor>(
       ScriptedBatchExecutor::Config{.default_tokens = {65, 66, 258}});
   auto pool = std::make_shared<SequenceCachePool>(8);
+  if (!assessed.plan.has_value()) {
+    FAIL() << "expected eligible assessed plan";
+  }
   EngineConfig cfg;
   cfg.model = f.model;
   cfg.tokenizer = f.tokenizer;
-  cfg.load_plan = *assessed.plan;
+  cfg.load_plan = assessed.plan.value();
   cfg.cache_pool = pool;
   cfg.batch_executor = exec;
   auto engine = InferenceEngine::create(std::move(cfg));
@@ -6703,6 +6706,205 @@ TEST(SchedulerContractTest,
     EXPECT_EQ(res3.finish_reason, FinishReason::kEosToken);
     EXPECT_EQ(res3.resume_plan.resume_position, 0ULL);
   }
+}
+
+// Contract: resolve_sampling_policy and validate_sampling_policy honor model
+// generation_defaults, apply caller overrides with exact precedence (greedy,
+// disabled filters top_k=0 / top_p=1.0, temperature=0), reject malformed
+// options at admission, and HostScheduler binds per-turn sampling policies and
+// generation_index onto BatchRow::sampling, advancing generation_index strictly
+// on committed predictions and stopping without advancing past a terminally
+// refused decode step.
+TEST(SchedulerContractTest,
+     SamplingPolicyResolutionValidationAndGenerationIndexProgress) {
+  // 1. Resolution from model defaults and caller override precedence.
+  models::GenerationDefaultsSpec qwen_defaults{};
+  qwen_defaults.do_sample = true;
+  qwen_defaults.temperature = 0.6;
+  qwen_defaults.top_k = 20;
+  qwen_defaults.top_p = 0.95;
+
+  {
+    auto p = resolve_sampling_policy({}, qwen_defaults);
+    ASSERT_TRUE(p) << p.error().detail;
+    EXPECT_FLOAT_EQ(p->temperature, 0.6F);
+    EXPECT_EQ(p->top_k, 20U);
+    EXPECT_FLOAT_EQ(p->top_p, 0.95F);
+    EXPECT_EQ(p->generation_index, 0ULL);
+    EXPECT_TRUE(validate_sampling_policy(*p));
+  }
+  {
+    SamplingOptions opt{};
+    opt.temperature = 0.0F;
+    auto p = resolve_sampling_policy(opt, qwen_defaults);
+    ASSERT_TRUE(p) << p.error().detail;
+    EXPECT_FLOAT_EQ(p->temperature, 0.0F);
+    EXPECT_EQ(p->top_k, 0U);
+    EXPECT_FLOAT_EQ(p->top_p, 1.0F);
+    EXPECT_TRUE(p->is_greedy());
+  }
+  {
+    // Explicit top_k = 0 and top_p = 1.0 disable filters from model defaults.
+    SamplingOptions opt{};
+    opt.temperature = 0.8F;
+    opt.top_k = 0U;
+    opt.top_p = 1.0F;
+    opt.seed = 42ULL;
+    auto p = resolve_sampling_policy(opt, qwen_defaults);
+    ASSERT_TRUE(p) << p.error().detail;
+    EXPECT_FLOAT_EQ(p->temperature, 0.8F);
+    EXPECT_EQ(p->top_k, 0U);
+    EXPECT_FLOAT_EQ(p->top_p, 1.0F);
+    EXPECT_EQ(p->seed, 42ULL);
+    EXPECT_TRUE(p->is_temperature_only());
+  }
+  {
+    // Model defaults with do_sample = false yield greedy unless caller sets
+    // positive temperature.
+    models::GenerationDefaultsSpec greedy_defaults{};
+    greedy_defaults.do_sample = false;
+    greedy_defaults.temperature = 0.7;
+    greedy_defaults.top_k = 20;
+    auto p = resolve_sampling_policy({}, greedy_defaults);
+    ASSERT_TRUE(p) << p.error().detail;
+    EXPECT_FLOAT_EQ(p->temperature, 0.0F);
+    EXPECT_TRUE(p->is_greedy());
+  }
+  // Invalid options rejected.
+  {
+    SamplingOptions bad{};
+    bad.temperature = -0.5F;
+    EXPECT_FALSE(resolve_sampling_policy(bad, qwen_defaults));
+  }
+  {
+    SamplingOptions bad{};
+    bad.top_p = 0.0F;
+    EXPECT_FALSE(resolve_sampling_policy(bad, qwen_defaults));
+  }
+  {
+    SamplingOptions bad{};
+    bad.top_p = 1.05F;
+    EXPECT_FALSE(resolve_sampling_policy(bad, qwen_defaults));
+  }
+  {
+    ResolvedSamplingPolicy bad{};
+    bad.temperature = 0.0F;
+    bad.top_k = 5U;
+    EXPECT_FALSE(validate_sampling_policy(bad));
+  }
+
+  // 2. HostScheduler + Session admission rejects invalid sampling options,
+  //    binds resolved per-turn policy onto BatchRow::sampling, advances
+  //    generation_index on committed predictions, and terminates without
+  //    advancing past a refused decode step.
+  SchedulerTestFixture f;
+  f.model.generation_defaults = qwen_defaults;
+
+  ExecutionRegistry reg;
+  reg.add(std::make_shared<TestOnlyExecution>());
+  ReservationLedger ledger(8 * kGiB, 8 * kGiB);
+  WorkloadSettings ws;
+  ws.worker_limit = 2;
+  ws.max_batch_tokens = 32;
+  ws.max_context_tokens = 256;
+  ws.cache_budget_bytes = 64 * kMiB;
+  const auto assessed = runtime::assess(f.model, f.device, reg, ws, ledger,
+                                        f.tokenizer->resources());
+  ASSERT_EQ(assessed.status, runtime::Assessment::Status::kEligible);
+  ASSERT_TRUE(assessed.plan.has_value());
+
+  auto exec = std::make_shared<ScriptedBatchExecutor>(
+      ScriptedBatchExecutor::Config{.default_tokens = {65, 66, 67, 258}});
+  std::atomic<bool> refuse_next_decode{false};
+  ScriptedBatchExecutor::CallbackGuard guard(*exec);
+  exec->set_refusal_predicate(
+      [&](const ObservedSubmission& obs) -> std::optional<Error> {
+        if (obs.phase == ExecutionPhase::kDecode &&
+            refuse_next_decode.exchange(false, std::memory_order_acq_rel)) {
+          Error err{};
+          err.stage = Stage::kInference;
+          err.code = ErrorCode::kBusy;
+          err.retryability = Retryability::kTransient;
+          err.detail = "injected transient decode refusal";
+          return err;
+        }
+        return std::nullopt;
+      });
+
+  if (!assessed.plan.has_value()) {
+    FAIL() << "expected eligible assessed plan";
+  }
+  EngineConfig cfg;
+  cfg.model = f.model;
+  cfg.tokenizer = f.tokenizer;
+  cfg.load_plan = assessed.plan.value();
+  cfg.cache_pool = std::make_shared<SequenceCachePool>(4);
+  cfg.batch_executor = exec;
+  auto engine = InferenceEngine::create(std::move(cfg));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  auto sess = (*engine)->open_session({});
+  ASSERT_TRUE(sess) << sess.error().detail;
+
+  // Invalid sampling options rejected at admission without dispatching GPU
+  // work.
+  GenerationOptions bad_opts;
+  bad_opts.max_output_tokens = 2;
+  bad_opts.sampling.top_p = 0.0F;
+  auto rejected = (*sess)->submit(make_user_msg("bad"), bad_opts);
+  EXPECT_FALSE(rejected);
+  EXPECT_EQ(rejected.error().code, ErrorCode::kInvalidArgument);
+  EXPECT_TRUE(exec->observed_submissions().empty());
+
+  // Valid request with explicit seed + overrides observes generation_index
+  // 0, 1, 2, 3 across first prediction + 3 decode steps.
+  GenerationOptions good_opts;
+  good_opts.max_output_tokens = 4;
+  good_opts.sampling.temperature = 0.75F;
+  good_opts.sampling.top_k = 12U;
+  good_opts.sampling.top_p = 0.9F;
+  good_opts.sampling.seed = 0x123456789ABCDEF0ULL;
+  auto req = (*sess)->submit(make_user_msg("hello"), good_opts);
+  ASSERT_TRUE(req) << req.error().detail;
+  const auto& fin = req->wait();
+  EXPECT_EQ(fin.finish_reason, FinishReason::kEosToken);
+
+  std::vector<std::uint64_t> observed_gen_indices;
+  for (const ObservedSubmission& s : exec->observed_submissions()) {
+    for (const ObservedBatchRow& r : s.rows) {
+      if (r.phase == BatchRowPhase::kProjectAndSample ||
+          r.phase == BatchRowPhase::kDecodeStep) {
+        EXPECT_FLOAT_EQ(r.sampling.temperature, 0.75F);
+        EXPECT_EQ(r.sampling.top_k, 12U);
+        EXPECT_FLOAT_EQ(r.sampling.top_p, 0.9F);
+        EXPECT_EQ(r.sampling.seed, 0x123456789ABCDEF0ULL);
+        observed_gen_indices.push_back(r.sampling.generation_index);
+      }
+    }
+  }
+  EXPECT_EQ(observed_gen_indices, (std::vector<std::uint64_t>{0, 1, 2, 3}));
+
+  // Refused decode step leaves generation_index uncommitted (stops at 1, does
+  // not advance past the refused prediction).
+  const std::size_t before_refusal = exec->observed_submissions().size();
+  refuse_next_decode.store(true, std::memory_order_release);
+  auto sess2 = (*engine)->open_session({});
+  ASSERT_TRUE(sess2) << sess2.error().detail;
+  auto req2 = (*sess2)->submit(make_user_msg("retry-check"), good_opts);
+  ASSERT_TRUE(req2) << req2.error().detail;
+  EXPECT_EQ(req2->wait().finish_reason, FinishReason::kError);
+
+  std::vector<std::uint64_t> refused_gen_indices;
+  const auto all_obs = exec->observed_submissions();
+  for (std::size_t i = before_refusal; i < all_obs.size(); ++i) {
+    for (const ObservedBatchRow& r : all_obs[i].rows) {
+      if (r.phase == BatchRowPhase::kProjectAndSample ||
+          r.phase == BatchRowPhase::kDecodeStep) {
+        refused_gen_indices.push_back(r.sampling.generation_index);
+      }
+    }
+  }
+  EXPECT_EQ(refused_gen_indices, (std::vector<std::uint64_t>{0, 1}));
 }
 
 }  // namespace

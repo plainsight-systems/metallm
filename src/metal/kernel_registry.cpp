@@ -63,6 +63,28 @@ std::string_view attention_decode_mode_name(AttentionDecodeMode mode) noexcept {
   return "default";
 }
 
+std::string_view output_norm_mode_name(OutputNormMode mode) noexcept {
+  switch (mode) {
+    case OutputNormMode::kDefault:
+      return "default";
+    case OutputNormMode::kStandalone:
+      return "standalone";
+    case OutputNormMode::kFusedFinalResidualRmsNorm:
+      return "fused-final-residual-rmsnorm";
+  }
+  return "default";
+}
+
+std::string_view sampling_kernel_mode_name(SamplingKernelMode mode) noexcept {
+  switch (mode) {
+    case SamplingKernelMode::kDefault:
+      return "default";
+    case SamplingKernelMode::kGeneralOnly:
+      return "general-only";
+  }
+  return "default";
+}
+
 Result<void> check_metal4_device_support(
     const runtime::DeviceCapabilities& device) {
   if (device.os_major_version < 26U ||
@@ -115,6 +137,12 @@ constexpr std::uint64_t kAttnDecodeD128TgBytes =
     8ULL * 128ULL * sizeof(float) + 16ULL * sizeof(float);
 constexpr std::uint64_t kAttnSplitD128TgBytes =
     4ULL * 128ULL * sizeof(float) + 16ULL * sizeof(float);
+constexpr std::uint64_t kSampleArgmaxFinalTgBytes =
+    32ULL * (sizeof(float) + sizeof(std::uint32_t));
+constexpr std::uint64_t kSampleGeneralTgBytes =
+    256ULL * 2ULL * sizeof(std::uint32_t) +
+    32ULL * (sizeof(float) + sizeof(std::uint32_t)) +
+    8ULL * sizeof(std::uint32_t) + 4ULL * sizeof(float);
 
 constexpr auto kRegistryEntries = std::to_array<KernelEntry>({
     // Embedding & pre-attention RMSNorm kernels.
@@ -768,6 +796,225 @@ constexpr auto kRegistryEntries = std::to_array<KernelEntry>({
         .supports_row_indices = false,
         .uses_tensor_ops = false,
     },
+
+    // Full-model output normalization, handoff compaction, retained logits
+    // copy, and GPU token selection kernels (`output_sampling.metal`).
+    KernelEntry{
+        .entry_point = "output_rmsnorm_selected_rows_bf16",
+        .pattern = KernelOpPattern::kOutputRmsNormSelected,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 65536,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 256,
+        .required_threadgroup_memory_bytes = kRmsNormThreadgroupMemoryBytes,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "output_fused_residual_rmsnorm_selected_rows_bf16",
+        .pattern = KernelOpPattern::kOutputFusedResidualRmsNormSelected,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 4096,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 256,
+        .required_threadgroup_memory_bytes = kRmsNormThreadgroupMemoryBytes,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "output_gather_handoff_rows_bf16",
+        .pattern = KernelOpPattern::kOutputGatherHandoffRows,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kBF16,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 65536,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 256,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = false,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "output_copy_retained_logits_f32",
+        .pattern = KernelOpPattern::kOutputCopyRetainedLogits,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kF32,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 16777216,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 256,
+        .default_threads_per_group = 256,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = true,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "sample_argmax_tile_256",
+        .pattern = KernelOpPattern::kSampleArgmaxTile,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kF32,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 16777216,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 256,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = true,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "sample_argmax_final",
+        .pattern = KernelOpPattern::kSampleArgmaxFinal,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kF32,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 16777216,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 256,
+        .required_threadgroup_memory_bytes = kSampleArgmaxFinalTgBytes,
+        .preserves_residual_output = true,
+        .supports_f32_output = true,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "sample_topk_tile_256",
+        .pattern = KernelOpPattern::kSampleTopkTile,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kF32,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 16777216,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 256,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = true,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "sample_block_max",
+        .pattern = KernelOpPattern::kSampleBlockMax,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kF32,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 16777216,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 128,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = true,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "sample_topk_merge_256",
+        .pattern = KernelOpPattern::kSampleTopkMerge,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kF32,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 16777216,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 256,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = true,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "sample_block_gather_select",
+        .pattern = KernelOpPattern::kSampleBlockGatherSelect,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kF32,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 16777216,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 256,
+        .default_threads_per_group = 128,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = true,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "sample_topk_nucleus_draw",
+        .pattern = KernelOpPattern::kSampleTopkNucleusDraw,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kF32,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 16777216,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 32,
+        .required_threadgroup_memory_bytes = 0,
+        .preserves_residual_output = true,
+        .supports_f32_output = true,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
+    KernelEntry{
+        .entry_point = "sample_general_row",
+        .pattern = KernelOpPattern::kSampleGeneralRow,
+        .weight_encoding = Encoding::kBF16,
+        .output_encoding = Encoding::kF32,
+        .accumulation_encoding = Encoding::kF32,
+        .min_hidden_size = 1,
+        .max_hidden_size = 16777216,
+        .hidden_alignment = 1,
+        .tile_m = 1,
+        .tile_n = 1,
+        .default_threads_per_group = 256,
+        .required_threadgroup_memory_bytes = kSampleGeneralTgBytes,
+        .preserves_residual_output = true,
+        .supports_f32_output = true,
+        .supports_row_indices = false,
+        .uses_tensor_ops = false,
+    },
 });
 
 struct PolicyBand {
@@ -865,11 +1112,13 @@ std::uint32_t choose_threads_per_group(
   }
   if ((entry.pattern ==
            KernelOpPattern::kFusedTokenEmbeddingAndPreAttentionRmsNorm ||
-       entry.pattern == KernelOpPattern::kFusedResidualRmsNorm) &&
+       entry.pattern == KernelOpPattern::kFusedResidualRmsNorm ||
+       entry.pattern == KernelOpPattern::kOutputFusedResidualRmsNormSelected) &&
       hidden_size > static_cast<std::uint64_t>(tg) * 16ULL) {
     return 0;
   }
-  // Linear vector and TensorOps kernels require exactly 4 SIMD groups (128).
+  // Linear vector, TensorOps, attention, and 4-SIMD sampling kernels require
+  // at least 128 threads/TG.
   if ((entry.pattern == KernelOpPattern::kDenseLinearGeneral ||
        entry.pattern == KernelOpPattern::kDenseLinearVector ||
        entry.pattern == KernelOpPattern::kDenseLinearSplitKVector ||
@@ -879,7 +1128,12 @@ std::uint32_t choose_threads_per_group(
        entry.pattern == KernelOpPattern::kAttentionPrefillGeneral ||
        entry.pattern == KernelOpPattern::kAttentionDecodeSinglePassGeneral ||
        entry.pattern == KernelOpPattern::kAttentionDecodeSplitKvGeneral ||
-       entry.pattern == KernelOpPattern::kAttentionDecodeSplitKvGrouped) &&
+       entry.pattern == KernelOpPattern::kAttentionDecodeSplitKvGrouped ||
+       entry.pattern == KernelOpPattern::kSampleArgmaxTile ||
+       entry.pattern == KernelOpPattern::kSampleTopkTile ||
+       entry.pattern == KernelOpPattern::kSampleBlockMax ||
+       entry.pattern == KernelOpPattern::kSampleTopkMerge ||
+       entry.pattern == KernelOpPattern::kSampleBlockGatherSelect) &&
       tg < 128U) {
     return 0;
   }
@@ -1456,6 +1710,132 @@ Result<AttentionKernelChoice> select_attention_kernels(
     }
   }
   return choice;
+}
+
+Result<OutputSamplingSelection> select_output_sampling_profile(
+    std::uint32_t hidden_size, std::uint32_t vocab_size, bool tied_output_head,
+    const runtime::DeviceCapabilities& device,
+    SamplingKernelMode requested_mode) {
+  if (auto ok = check_metal4_device_support(device); !ok) {
+    return std::unexpected(ok.error());
+  }
+
+  OutputSamplingSelection sel{};
+  sel.requested_mode = requested_mode;
+  sel.resolved_mode = SamplingKernelMode::kGeneralOnly;
+  sel.use_specialized_topk = false;
+
+  sel.out_norm_sel = find_matching_kernel(
+      KernelMatchQuery{.pattern = KernelOpPattern::kOutputRmsNormSelected,
+                       .weight_encoding = Encoding::kBF16,
+                       .output_encoding = Encoding::kBF16,
+                       .hidden_size = hidden_size},
+      device);
+  sel.out_fused_sel = find_matching_kernel(
+      KernelMatchQuery{
+          .pattern = KernelOpPattern::kOutputFusedResidualRmsNormSelected,
+          .weight_encoding = Encoding::kBF16,
+          .output_encoding = Encoding::kBF16,
+          .hidden_size = hidden_size},
+      device);
+  sel.handoff_gather = find_matching_kernel(
+      KernelMatchQuery{.pattern = KernelOpPattern::kOutputGatherHandoffRows,
+                       .weight_encoding = Encoding::kBF16,
+                       .output_encoding = Encoding::kBF16,
+                       .hidden_size = hidden_size},
+      device);
+  sel.copy_retained = find_matching_kernel(
+      KernelMatchQuery{.pattern = KernelOpPattern::kOutputCopyRetainedLogits,
+                       .weight_encoding = Encoding::kBF16,
+                       .output_encoding = Encoding::kF32,
+                       .hidden_size = vocab_size},
+      device);
+  sel.argmax_tile = find_matching_kernel(
+      KernelMatchQuery{.pattern = KernelOpPattern::kSampleArgmaxTile,
+                       .weight_encoding = Encoding::kBF16,
+                       .output_encoding = Encoding::kF32,
+                       .hidden_size = vocab_size},
+      device);
+  sel.argmax_final = find_matching_kernel(
+      KernelMatchQuery{.pattern = KernelOpPattern::kSampleArgmaxFinal,
+                       .weight_encoding = Encoding::kBF16,
+                       .output_encoding = Encoding::kF32,
+                       .hidden_size = vocab_size},
+      device);
+  sel.general_row = find_matching_kernel(
+      KernelMatchQuery{.pattern = KernelOpPattern::kSampleGeneralRow,
+                       .weight_encoding = Encoding::kBF16,
+                       .output_encoding = Encoding::kF32,
+                       .hidden_size = vocab_size},
+      device);
+
+  if (sel.out_norm_sel == nullptr || sel.handoff_gather == nullptr ||
+      sel.copy_retained == nullptr || sel.argmax_tile == nullptr ||
+      sel.argmax_final == nullptr || sel.general_row == nullptr) {
+    return internal::fail(
+        Stage::kPlanning, ErrorCode::kUnsupported,
+        "device or geometry does not satisfy baseline Metal 4 output/sampling "
+        "kernel requirements");
+  }
+
+  // Measured Apple M3 Max BF16 profile for the 1,024 x 151,936 tied head:
+  // direct reduction for greedy and single-row top-k, 128-column blocks for
+  // batched k <= 20, and 256-column blocks for batched 21 <= k <= 64.
+  // All unprofiled heads/devices and explicit `kGeneralOnly` automatically use
+  // general GPU sampling without requiring or compiling specialized top-k
+  // kernels.
+  const bool is_measured_m3max_qwen3_head =
+      is_m3_max_device(device) && hidden_size == 1024U &&
+      vocab_size == 151936U && tied_output_head;
+
+  if (requested_mode == SamplingKernelMode::kDefault &&
+      is_measured_m3max_qwen3_head) {
+    const KernelEntry* topk_tile = find_matching_kernel(
+        KernelMatchQuery{.pattern = KernelOpPattern::kSampleTopkTile,
+                         .weight_encoding = Encoding::kBF16,
+                         .output_encoding = Encoding::kF32,
+                         .hidden_size = vocab_size},
+        device);
+    const KernelEntry* block_max = find_matching_kernel(
+        KernelMatchQuery{.pattern = KernelOpPattern::kSampleBlockMax,
+                         .weight_encoding = Encoding::kBF16,
+                         .output_encoding = Encoding::kF32,
+                         .hidden_size = vocab_size},
+        device);
+    const KernelEntry* topk_merge = find_matching_kernel(
+        KernelMatchQuery{.pattern = KernelOpPattern::kSampleTopkMerge,
+                         .weight_encoding = Encoding::kBF16,
+                         .output_encoding = Encoding::kF32,
+                         .hidden_size = vocab_size},
+        device);
+    const KernelEntry* block_gather = find_matching_kernel(
+        KernelMatchQuery{.pattern = KernelOpPattern::kSampleBlockGatherSelect,
+                         .weight_encoding = Encoding::kBF16,
+                         .output_encoding = Encoding::kF32,
+                         .hidden_size = vocab_size},
+        device);
+    const KernelEntry* topk_draw = find_matching_kernel(
+        KernelMatchQuery{.pattern = KernelOpPattern::kSampleTopkNucleusDraw,
+                         .weight_encoding = Encoding::kBF16,
+                         .output_encoding = Encoding::kF32,
+                         .hidden_size = vocab_size},
+        device);
+    if (topk_tile != nullptr && block_max != nullptr && topk_merge != nullptr &&
+        block_gather != nullptr && topk_draw != nullptr) {
+      sel.resolved_mode = SamplingKernelMode::kDefault;
+      sel.use_specialized_topk = true;
+      sel.topk_small_cap = 20U;
+      sel.topk_small_block_width = 128U;
+      sel.topk_large_cap = 64U;
+      sel.topk_large_block_width = 256U;
+      sel.topk_tile = topk_tile;
+      sel.block_max = block_max;
+      sel.topk_merge = topk_merge;
+      sel.block_gather = block_gather;
+      sel.topk_draw = topk_draw;
+    }
+  }
+  return sel;
 }
 
 }  // namespace detail

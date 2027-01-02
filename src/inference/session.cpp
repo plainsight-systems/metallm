@@ -378,6 +378,7 @@ struct GenerationRequest::Slot {
   std::size_t effective_max_output_text_bytes = 0;
   bool skip_special_tokens = true;
   std::optional<std::uint64_t> known_branch_point;
+  ResolvedSamplingPolicy sampling_policy{};
 
   // Terminal result backed directly by this slot's buffers.
   std::array<char, kErrorDetailCap> error_detail_buf{};
@@ -591,6 +592,7 @@ struct GenerationRequest::Pool {
     slot->effective_max_output_text_bytes = 0;
     slot->skip_special_tokens = true;
     slot->known_branch_point.reset();
+    slot->sampling_policy = ResolvedSamplingPolicy{};
     slot->error_detail_len = 0;
     slot->matched_stop_index.reset();
     slot->result = GenerationResult{};
@@ -1808,6 +1810,7 @@ void InferenceEngine::State::enqueue_slot(GenerationRequest::Slot* slot) {
       .private_known_match = slot->private_known_match,
       .shared_prefix_scope = slot->shared_prefix_scope_view,
       .known_branch_point = slot->known_branch_point,
+      .sampling_policy = slot->sampling_policy,
       .resume_plan_out = &slot->resume_plan,
       .base_cache_lease_out = &slot->base_cache_lease});
 }
@@ -2119,6 +2122,11 @@ Result<GenerationRequest> Session::submit(tokenizer::PromptMessage user_message,
   const auto& spec = engine.storage_spec;
 
   // Validate per-turn option bounds before acquiring pool resources.
+  auto resolved_sampling = resolve_sampling_policy(
+      options.sampling, engine.model.generation_defaults, 0ULL);
+  if (!resolved_sampling) {
+    return std::unexpected(resolved_sampling.error());
+  }
   if (options.max_output_tokens > spec.max_output_tokens) {
     return internal::fail_static(
         kStage, ErrorCode::kLimitExceeded,
@@ -2296,6 +2304,7 @@ Result<GenerationRequest> Session::submit(tokenizer::PromptMessage user_message,
   slot->effective_max_output_text_bytes = reserved_reply_bytes;
   slot->skip_special_tokens = options.skip_special_tokens;
   slot->known_branch_point = options.known_branch_point;
+  slot->sampling_policy = *resolved_sampling;
   slot->session = session;
 #ifdef METALLM_DIAGNOSTICS
   slot->diag_ctx = diag::current_context();
@@ -2731,8 +2740,8 @@ Result<std::shared_ptr<InferenceEngine>> InferenceEngine::create(
     if (!config.prepared_model->try_bind_engine()) {
       return internal::fail(
           kStage, ErrorCode::kBusy,
-          "prepared_model is already bound to an active InferenceEngine; "
-          "share the existing engine or destroy it before rebinding",
+          "prepared_model is already bound to an active InferenceEngine or has "
+          "live direct-runner work or leases; release them before binding",
           {}, Retryability::kTransient);
     }
     engine_binding = State::EngineBinding(config.prepared_model);
@@ -2928,6 +2937,11 @@ Result<GenerationRequest> InferenceEngine::generate(
 #endif
   auto& engine = state_;
   const auto& spec = engine->storage_spec;
+  auto resolved_sampling = resolve_sampling_policy(
+      gen_options.sampling, engine->model.generation_defaults, 0ULL);
+  if (!resolved_sampling) {
+    return std::unexpected(resolved_sampling.error());
+  }
   if (gen_options.max_output_tokens > spec.max_output_tokens) {
     return internal::fail_static(
         kStage, ErrorCode::kLimitExceeded,
@@ -3040,6 +3054,7 @@ Result<GenerationRequest> InferenceEngine::generate(
   slot->effective_max_output_text_bytes = spec.max_output_text_bytes;
   slot->skip_special_tokens = gen_options.skip_special_tokens;
   slot->known_branch_point = gen_options.known_branch_point;
+  slot->sampling_policy = *resolved_sampling;
   slot->session.reset();
 #ifdef METALLM_DIAGNOSTICS
   slot->diag_ctx = diag::current_context();

@@ -302,6 +302,19 @@ struct OutputHeadSpec {
                          const OutputHeadSpec&) = default;
 };
 
+// Default generation/sampling settings declared by checkpoint metadata (for
+// example, `generation_config.json`). Absent fields mean the checkpoint did
+// not declare a default for that setting; library admission applies explicit
+// deterministic fallbacks.
+struct GenerationDefaultsSpec {
+  std::optional<bool> do_sample;
+  std::optional<float> temperature;
+  std::optional<std::uint32_t> top_k;
+  std::optional<float> top_p;
+  friend bool operator==(const GenerationDefaultsSpec&,
+                         const GenerationDefaultsSpec&) = default;
+};
+
 // ---------------------------------------------------------------------------
 // Tensor bindings, views and quantization auxiliaries.
 
@@ -564,6 +577,7 @@ struct ResolvedModel {
   std::vector<TensorBinding> bindings;
   std::vector<StateSpec> state;
   TokenizerSpec tokenizer;
+  GenerationDefaultsSpec generation_defaults{};
 };
 
 // Interprets artifacts of one model family.

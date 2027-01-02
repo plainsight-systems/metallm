@@ -56,10 +56,11 @@ inline OwnedMtl<MTL::Buffer> alloc_mtl_buffer(
   return own_mtl(device.newBuffer(bytes, options));
 }
 
-// Bumped to v8 for dynamically sized decoder CoW capacity and metadata.
-inline constexpr std::uint32_t kBindingAbiVersion = 6;
-inline constexpr std::uint32_t kDispatchProgramFormatVersion = 8;
-inline constexpr std::uint32_t kImplementationVersion = 8;
+// Bumped to v10 for config-time sampling profile resolution and general-only
+// untuned head coverage without requiring unused optimized top-k pipelines.
+inline constexpr std::uint32_t kBindingAbiVersion = 7;
+inline constexpr std::uint32_t kDispatchProgramFormatVersion = 10;
+inline constexpr std::uint32_t kImplementationVersion = 10;
 inline constexpr std::uint32_t kMaxHandoffBatchRows = 1024;
 inline constexpr std::uint32_t kMaxAttentionBatchRows = 256;
 inline constexpr std::uint32_t kMaxCowCopiesPerSubmission = 64;
@@ -87,6 +88,12 @@ inline constexpr std::uint32_t kFcAttnKvEncoding = 8;
 inline constexpr std::uint32_t kFcAttnPageTokens = 9;
 inline constexpr std::uint32_t kFcAttnThreadsPerGroup = 10;
 inline constexpr std::uint32_t kFcAttnQueriesPerSimd = 11;
+
+// Function constant indices for `src/metal/kernels/output_sampling.metal`.
+inline constexpr std::uint32_t kFcOutputDim0 = 0;
+inline constexpr std::uint32_t kFcOutputBlockWidth = 1;
+inline constexpr std::uint32_t kFcOutputThreadsPerGroup = 2;
+inline constexpr std::uint32_t kFcOutputTopKCap = 3;
 
 // Argument-table buffer binding indices for `embedding_rmsnorm.metal` and
 // `decoder_residual.metal`.
@@ -218,6 +225,64 @@ inline constexpr std::uint32_t kAttnNormUnscaled = 2U;
 inline constexpr std::uint32_t kAttnKvEncF16 = 1U;
 inline constexpr std::uint32_t kAttnKvEncBF16 = 2U;
 
+// Exact host mirrors of structs in `output_sampling.metal`.
+struct alignas(8) OutputNormRowTarget {
+  std::uint32_t src_row_index = 0;
+  std::uint32_t reserved = 0;
+  std::uint64_t dst_gpu_addr = 0;
+};
+static_assert(sizeof(OutputNormRowTarget) == 16);
+
+struct alignas(16) OutputNormSelectedParams {
+  std::uint32_t row_count = 0;
+  float epsilon = 0.0F;
+  std::uint32_t hidden_stride = 0;
+  std::uint32_t reserved = 0;
+};
+static_assert(sizeof(OutputNormSelectedParams) == 16);
+
+struct alignas(8) HandoffGatherRowSource {
+  std::uint64_t src_gpu_addr = 0;
+};
+static_assert(sizeof(HandoffGatherRowSource) == 8);
+
+struct alignas(8) LogitsCopyPair {
+  std::uint64_t src_gpu_addr = 0;
+  std::uint64_t dst_gpu_addr = 0;
+};
+static_assert(sizeof(LogitsCopyPair) == 16);
+
+struct alignas(8) ScorePair {
+  float v = 0.0F;
+  std::uint32_t id = 0;
+};
+static_assert(sizeof(ScorePair) == 8);
+
+struct alignas(8) SamplingRowDesc {
+  std::uint64_t logits_gpu_addr = 0;
+  std::uint64_t seed = 0;
+  std::uint64_t generation_index = 0;
+  float temperature = 0.0F;
+  std::uint32_t top_k = 0;
+  float top_p = 1.0F;
+  std::uint32_t orig_row_index = 0;
+  std::uint32_t reserved0 = 0;
+  std::uint32_t reserved1 = 0;
+};
+static_assert(sizeof(SamplingRowDesc) == 48);
+
+struct alignas(16) SamplingDispatchParams {
+  std::uint32_t row_count = 0;
+  std::uint32_t item_count = 0;
+  std::uint32_t out_chunks = 0;
+  std::uint32_t kept_blocks = 0;
+  std::uint32_t out_stride = 0;
+  std::uint32_t in_stride = 0;
+  std::uint32_t flags = 0;
+  std::uint32_t reserved = 0;
+};
+static_assert(sizeof(SamplingDispatchParams) == 32);
+
 enum class SegmentExecutionMode : std::uint8_t {
   kProduction = 0,
   kDiagnosticSegment = 1,
@@ -241,6 +306,7 @@ enum class SegmentWorkloadKind : std::uint8_t {
   kLayerAttention = 11,
   kEmbeddingToLayerAttention = 12,
   kDecoderStack = 13,
+  kFullModel = 14,
 };
 
 inline bool workload_is_attention(SegmentWorkloadKind kind) noexcept {
@@ -248,8 +314,13 @@ inline bool workload_is_attention(SegmentWorkloadKind kind) noexcept {
          kind == SegmentWorkloadKind::kEmbeddingToLayerAttention;
 }
 
+inline bool workload_is_full_model(SegmentWorkloadKind kind) noexcept {
+  return kind == SegmentWorkloadKind::kFullModel;
+}
+
 inline bool workload_is_decoder(SegmentWorkloadKind kind) noexcept {
-  return kind == SegmentWorkloadKind::kDecoderStack;
+  return kind == SegmentWorkloadKind::kDecoderStack ||
+         kind == SegmentWorkloadKind::kFullModel;
 }
 
 inline bool workload_uses_external_input(SegmentWorkloadKind kind) noexcept {
@@ -269,6 +340,7 @@ inline bool workload_uses_external_input(SegmentWorkloadKind kind) noexcept {
     case SegmentWorkloadKind::kQwen3EmbeddingToLayer0Qkv:
     case SegmentWorkloadKind::kEmbeddingToLayerAttention:
     case SegmentWorkloadKind::kDecoderStack:
+    case SegmentWorkloadKind::kFullModel:
       return false;
   }
   return false;
@@ -278,7 +350,8 @@ inline bool workload_produces_embed_norm(SegmentWorkloadKind kind) noexcept {
   return kind == SegmentWorkloadKind::kQwen3EmbeddingAndLayer0InputNorm ||
          kind == SegmentWorkloadKind::kQwen3EmbeddingToLayer0Qkv ||
          kind == SegmentWorkloadKind::kEmbeddingToLayerAttention ||
-         kind == SegmentWorkloadKind::kDecoderStack;
+         kind == SegmentWorkloadKind::kDecoderStack ||
+         kind == SegmentWorkloadKind::kFullModel;
 }
 
 struct SegmentConfigOptions {
@@ -322,6 +395,18 @@ enum class KernelOpPattern : std::uint8_t {
   kCachePartialPageCopy,
   kDecoderResidualAdd,
   kFusedResidualRmsNorm,
+  kOutputRmsNormSelected,
+  kOutputFusedResidualRmsNormSelected,
+  kOutputGatherHandoffRows,
+  kOutputCopyRetainedLogits,
+  kSampleArgmaxTile,
+  kSampleArgmaxFinal,
+  kSampleTopkTile,
+  kSampleBlockMax,
+  kSampleTopkMerge,
+  kSampleBlockGatherSelect,
+  kSampleTopkNucleusDraw,
+  kSampleGeneralRow,
 };
 
 enum class ProjectionRole : std::uint8_t {
@@ -495,6 +580,38 @@ Result<AttentionKernelChoice> select_attention_kernels(
     const AttentionLayerFacts& facts, const runtime::DeviceCapabilities& device,
     const runtime::ShapeEnvelope& shape, const SegmentConfigOptions& config);
 
+// Configuration-time output-head and GPU sampling kernel selection resolved
+// once from device capabilities, head geometry, and requested policy.
+// Untuned compatible heads and `SamplingKernelMode::kGeneralOnly` select
+// general GPU sampling without requiring or compiling specialized top-k
+// pipelines.
+struct OutputSamplingSelection {
+  SamplingKernelMode requested_mode = SamplingKernelMode::kDefault;
+  SamplingKernelMode resolved_mode = SamplingKernelMode::kGeneralOnly;
+  bool use_specialized_topk = false;
+  std::uint32_t topk_small_cap = 0;
+  std::uint32_t topk_small_block_width = 0;
+  std::uint32_t topk_large_cap = 0;
+  std::uint32_t topk_large_block_width = 0;
+  const KernelEntry* out_norm_sel = nullptr;
+  const KernelEntry* out_fused_sel = nullptr;
+  const KernelEntry* handoff_gather = nullptr;
+  const KernelEntry* copy_retained = nullptr;
+  const KernelEntry* argmax_tile = nullptr;
+  const KernelEntry* argmax_final = nullptr;
+  const KernelEntry* topk_tile = nullptr;
+  const KernelEntry* block_max = nullptr;
+  const KernelEntry* topk_merge = nullptr;
+  const KernelEntry* block_gather = nullptr;
+  const KernelEntry* topk_draw = nullptr;
+  const KernelEntry* general_row = nullptr;
+};
+
+Result<OutputSamplingSelection> select_output_sampling_profile(
+    std::uint32_t hidden_size, std::uint32_t vocab_size, bool tied_output_head,
+    const runtime::DeviceCapabilities& device,
+    SamplingKernelMode requested_mode);
+
 struct DecoderLayerFacts {
   AttentionLayerFacts attention;
   float input_norm_eps = 0.0F;
@@ -519,6 +636,15 @@ struct DecoderStackFacts {
   std::uint32_t embed_binding_index = UINT32_MAX;
   std::uint32_t embed_op_id = 0;
   std::vector<DecoderLayerFacts> layers;
+  // Output head facts (populated when `workload_is_full_model`).
+  bool has_output_head = false;
+  float output_norm_eps = 0.0F;
+  std::uint32_t output_norm_binding_index = UINT32_MAX;
+  std::uint32_t output_head_binding_index = UINT32_MAX;
+  bool output_head_tied_to_embed = false;
+  std::uint32_t output_norm_op_id = 0;
+  std::uint32_t output_head_op_id = 0;
+  std::uint32_t graph_op_count = 0;
 };
 
 // Family-agnostic validation of a dense BF16 Metal 4 decoder stack prefix
@@ -580,11 +706,16 @@ struct PipelineSpec {
   std::uint32_t threads_per_group = 256;
   bool has_linear_constants = false;
   bool has_attention_constants = false;
+  bool has_output_sampling_constants = false;
   bool has_no_constants = false;
   bool output_f32 = false;
   bool round_gate_up_bf16 = true;
   bool use_row_indices = false;
   bool add_residual = false;
+  // Output/sampling specialization constants (when
+  // `has_output_sampling_constants` is true):
+  std::uint32_t output_block_width = 0;
+  std::uint32_t output_topk_cap = 0;
   // Attention specialization constants (when `has_attention_constants` is
   // true):
   std::uint32_t attn_num_q_heads = 0;
@@ -846,6 +977,71 @@ struct RowRangeVariant {
   bool uses_row_indices = false;
 };
 
+struct OutputHeadProgramMeta {
+  bool enabled = false;
+  OutputNormMode requested_norm_mode = OutputNormMode::kDefault;
+  OutputNormMode resolved_norm_mode = OutputNormMode::kStandalone;
+  SamplingKernelMode requested_sampling_mode = SamplingKernelMode::kDefault;
+  SamplingKernelMode resolved_sampling_mode = SamplingKernelMode::kGeneralOnly;
+  std::uint32_t topk_small_cap = 0;
+  std::uint32_t topk_small_block_width = 0;
+  std::uint32_t topk_large_cap = 0;
+  std::uint32_t topk_large_block_width = 0;
+  std::uint32_t output_norm_binding_index = UINT32_MAX;
+  std::uint32_t output_head_binding_index = UINT32_MAX;
+  bool output_head_tied_to_embed = false;
+  float output_norm_eps = 0.0F;
+  std::uint32_t output_norm_op_id = 0;
+  std::uint32_t output_head_op_id = 0;
+  std::uint32_t vocab_size = 0;
+  std::uint32_t max_prediction_rows = 1;
+  std::uint32_t handoff_slot_count = 1;
+  std::uint32_t logits_stride_elems = 0;
+  std::uint32_t pair_scratch_stride_pairs = 0;
+  std::uint64_t pair_scratch_total_pairs = 0;
+  bool enable_retained_logits = true;
+  bool capture_logits = false;
+
+  // Specialized output/sampling pipeline IDs:
+  std::uint32_t final_rmsnorm_decode_pipeline_id = UINT32_MAX;
+  std::uint32_t final_fused_res_norm_decode_pipeline_id = UINT32_MAX;
+  std::uint32_t final_rmsnorm_selected_pipeline_id = UINT32_MAX;
+  std::uint32_t final_fused_res_norm_selected_pipeline_id = UINT32_MAX;
+  std::uint32_t handoff_gather_pipeline_id = UINT32_MAX;
+  std::uint32_t copy_retained_logits_pipeline_id = UINT32_MAX;
+  std::uint32_t sample_argmax_tile_pipeline_id = UINT32_MAX;
+  std::uint32_t sample_argmax_final_pipeline_id = UINT32_MAX;
+  std::uint32_t sample_topk20_tile_pipeline_id = UINT32_MAX;
+  std::uint32_t sample_topk20_merge_pipeline_id = UINT32_MAX;
+  std::uint32_t sample_block_max_128_pipeline_id = UINT32_MAX;
+  std::uint32_t sample_block_gather_20_128_pipeline_id = UINT32_MAX;
+  std::uint32_t sample_topk20_draw_pipeline_id = UINT32_MAX;
+  std::uint32_t sample_topk64_tile_pipeline_id = UINT32_MAX;
+  std::uint32_t sample_topk64_merge_pipeline_id = UINT32_MAX;
+  std::uint32_t sample_block_max_256_pipeline_id = UINT32_MAX;
+  std::uint32_t sample_block_gather_64_256_pipeline_id = UINT32_MAX;
+  std::uint32_t sample_topk64_draw_pipeline_id = UINT32_MAX;
+  std::uint32_t sample_general_pipeline_id = UINT32_MAX;
+
+  std::vector<RowRangeVariant> vocab_row_ranges;
+
+  // Planned `ExecutionPhase::kHandoff` / `kOutputHandoff` final normalized row
+  // buffers (`handoff_slot_count`).
+  std::vector<std::uint32_t> handoff_row_buffer_ids;
+
+  // Planned `ExecutionPhase::kProjectAndSample` per-in-flight working/result
+  // buffers (`max_in_flight_submissions`).
+  std::vector<std::uint32_t> compact_input_buffer_ids;
+  std::vector<std::uint32_t> logits_buffer_ids;
+  std::vector<std::uint32_t> pair_scratch_a_buffer_ids;
+  std::vector<std::uint32_t> pair_scratch_b_buffer_ids;
+  std::vector<std::uint32_t> result_tokens_buffer_ids;
+
+  // Planned `ExecutionPhase::kProjectAndSample` per-command-slot shared staging
+  // buffers (`command_slots`).
+  std::vector<std::uint32_t> sample_params_buffer_ids;
+};
+
 struct DispatchStepSpec {
   std::uint32_t dispatch_index = 0;
   DispatchStepKind kind = DispatchStepKind::kEmbeddingGather;
@@ -938,6 +1134,7 @@ struct MetalDispatchProgram {
   std::vector<DispatchStepSpec> dispatches;
   AttentionProgramMeta attention;
   DecoderProgramMeta decoder;
+  OutputHeadProgramMeta output_head;
 };
 
 // Exact dispatch, parameter-slice, command-buffer, and CoW metadata capacities
@@ -951,6 +1148,16 @@ struct ProgramDispatchCapacities {
   std::uint32_t max_cow_copies = 0;
   std::uint32_t cow_planes_per_copy = 0;
   std::uint64_t cow_meta_bytes = 0;
+  // Output head & GPU sampling staging/dispatch bounds (0 unless
+  // `output_head.enabled`).
+  std::uint32_t max_output_dispatches = 0;
+  std::uint32_t max_sample_params_slices = 0;
+  std::uint64_t sample_params_buffer_bytes = 0;
+  std::uint64_t sample_norm_targets_offset = 0;
+  std::uint64_t sample_gather_sources_offset = 0;
+  std::uint64_t sample_copy_pairs_offset = 0;
+  std::uint64_t sample_row_descs_offset = 0;
+  std::uint64_t sample_dispatch_params_offset = 0;
 };
 
 Result<ProgramDispatchCapacities> compute_program_dispatch_capacities(
@@ -1031,6 +1238,9 @@ std::vector<std::uint64_t> query_attention_runner_allocator_sizes(
 
 std::vector<std::uint64_t> query_decoder_runner_allocator_sizes(
     const DecoderStackRunner& runner);
+
+std::vector<std::uint64_t> query_prediction_runner_allocator_sizes(
+    const MetalPredictionRunner& runner);
 
 struct BoundLeaseTraceEntry {
   std::uint64_t submission_id = 0;

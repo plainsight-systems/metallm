@@ -195,10 +195,10 @@ TEST(MetalAttentionContractTest,
         << a.reasons.front().message;
   };
 
-  // Full-model scope remains honestly refused until remaining layers/sampling
-  // exist.
+  // Full-model scope still refuses models with uncovered output/norm semantics.
   {
     SyntheticAttentionModelSpec spec{};
+    spec.q_norm_kind = models::NormSpec::Kind::kRmsNormUnitOffset;
     MetalExecutionOptions opts{};
     opts.execution_scope = ExecutionScope::kFullModel;
     expect_rejected(spec, opts, ErrorCode::kUnsupported);

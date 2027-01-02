@@ -74,6 +74,8 @@ struct SyntheticAttentionModelSpec {
   models::ActivationKind ffn_activation = models::ActivationKind::kSilu;
   bool ffn_gated = true;
   models::NormSpec::Kind ffn_norm_kind = models::NormSpec::Kind::kRmsNorm;
+  bool tied_output_head = false;
+  bool zero_output_head = false;
   std::uint32_t seed = 1337;
 };
 
@@ -130,11 +132,13 @@ inline SyntheticAttentionFixture build_synthetic_attention_fixture(
                   models::TensorRole::kOutputNorm,
                   std::nullopt,
                   true});
-  defs.push_back({"lm_head.weight",
-                  {s.vocab, s.hidden},
-                  models::TensorRole::kOutputHead,
-                  std::nullopt,
-                  false});
+  if (!s.tied_output_head) {
+    defs.push_back({"lm_head.weight",
+                    {s.vocab, s.hidden},
+                    models::TensorRole::kOutputHead,
+                    std::nullopt,
+                    false});
+  }
 
   for (std::uint32_t l = 0; l < s.layers; ++l) {
     const std::string p = "model.layers." + std::to_string(l) + ".";
@@ -235,8 +239,10 @@ inline SyntheticAttentionFixture build_synthetic_attention_fixture(
       count *= dim;
     }
     const std::uint64_t begin = data.size();
+    const bool zero_tensor =
+        s.zero_output_head && d.role == models::TensorRole::kOutputHead;
     for (std::uint64_t k = 0; k < count; ++k) {
-      const float v = next_val(d.is_norm);
+      const float v = zero_tensor ? 0.0F : next_val(d.is_norm);
       if (s.f32_weights) {
         data.put(v);
       } else {
@@ -321,7 +327,7 @@ inline SyntheticAttentionFixture build_synthetic_attention_fixture(
   model.hidden_size = s.hidden;
   model.vocabulary_size = s.vocab;
   model.max_context = s.context;
-  model.output.tied_embedding = false;
+  model.output.tied_embedding = s.tied_output_head;
   model.output.embedding_scale = s.embedding_scale;
   model.output.final_norm = make_norm(models::NormSpec::Kind::kRmsNorm);
 
@@ -370,6 +376,24 @@ inline SyntheticAttentionFixture build_synthetic_attention_fixture(
     tb.layer = d.layer;
     tb.tensor = tidx;
     tb.logical_shape = d.shape;
+    model.bindings.push_back(std::move(tb));
+  }
+  if (s.tied_output_head) {
+    std::uint32_t embed_binding = 0;
+    std::uint32_t embed_tensor = 0;
+    for (std::uint32_t i = 0; i < model.bindings.size(); ++i) {
+      if (model.bindings[i].role == models::TensorRole::kTokenEmbedding) {
+        embed_binding = i;
+        embed_tensor = model.bindings[i].tensor;
+        break;
+      }
+    }
+    models::TensorBinding tb{};
+    tb.role = models::TensorRole::kOutputHead;
+    tb.layer = std::nullopt;
+    tb.tensor = embed_tensor;
+    tb.logical_shape = {s.vocab, s.hidden};
+    tb.alias_of_binding = embed_binding;
     model.bindings.push_back(std::move(tb));
   }
 

@@ -146,6 +146,15 @@ Result<OwnedMtl<MTL4::ComputePipelineDescriptor>> make_compute_pipeline_desc(
                                   kFcAttnThreadsPerGroup);
       constants->setConstantValue(&spec.attn_queries_per_simd,
                                   MTL::DataTypeUInt, kFcAttnQueriesPerSimd);
+    } else if (spec.has_output_sampling_constants) {
+      constants->setConstantValue(&spec.input_dim, MTL::DataTypeUInt,
+                                  kFcOutputDim0);
+      constants->setConstantValue(&spec.output_block_width, MTL::DataTypeUInt,
+                                  kFcOutputBlockWidth);
+      constants->setConstantValue(&spec.threads_per_group, MTL::DataTypeUInt,
+                                  kFcOutputThreadsPerGroup);
+      constants->setConstantValue(&spec.output_topk_cap, MTL::DataTypeUInt,
+                                  kFcOutputTopKCap);
     } else {
       constants->setConstantValue(&spec.input_dim, MTL::DataTypeUInt,
                                   kFcInputDim);
@@ -227,6 +236,8 @@ std::string_view workload_slug(SegmentWorkloadKind wl) noexcept {
       return "embed-layer-attn";
     case SegmentWorkloadKind::kDecoderStack:
       return "decoder-stack";
+    case SegmentWorkloadKind::kFullModel:
+      return "full-model";
   }
   return "none";
 }
@@ -654,6 +665,20 @@ class MetalExecutionImplementation final
       key += std::to_string(config_.attention_prefill_variant_override);
       key += ":asmc=";
       key += std::to_string(config_.split_kv_min_context_override);
+      if (detail::workload_is_full_model(config_.workload)) {
+        key += ":onm=";
+        key += output_norm_mode_name(config_.base.output_norm_mode);
+        key += ":skm=";
+        key += sampling_kernel_mode_name(config_.base.sampling_kernel_mode);
+        key += ":ret=";
+        key += config_.base.enable_retained_logits ? "1" : "0";
+        key += ":rets=";
+        key += std::to_string(config_.base.max_retained_logits_slots);
+#ifdef METALLM_DIAGNOSTICS
+        key += ":capl=";
+        key += config_.base.capture_full_model_logits ? "1" : "0";
+#endif
+      }
 #ifdef METALLM_DIAGNOSTICS
       if (config_.base.diagnostic_capture_layer != UINT32_MAX) {
         key += ":dcap=";
@@ -752,6 +777,28 @@ class MetalExecutionImplementation final
                                                  next_tx_id);
             !ok) {
           return std::unexpected(ok.error());
+        }
+      }
+      if (facts->has_output_head) {
+        // Tied output head reuses `embed_tokens` directly (zero duplicate
+        // weight copy); only align-copy when untied or misaligned in source.
+        const std::uint32_t head_bi = facts->output_head_tied_to_embed
+                                          ? facts->embed_binding_index
+                                          : facts->output_head_binding_index;
+        const std::array<std::uint32_t, 1> h_b = {head_bi};
+        const std::array<std::string_view, 1> h_names = {"output_head"};
+        if (auto ok = maybe_add_concat_transform(model, device, h_b, h_names,
+                                                 "output_head_aligned", req,
+                                                 next_tx_id);
+            !ok) {
+          return std::unexpected(ok.error());
+        }
+        if (config_.base.enable_retained_logits) {
+          req.retained_logits = runtime::RetainedLogitsRequirement{
+              .encoding = Encoding::kF32,
+              .alignment = 256,
+              .max_slots = config_.base.max_retained_logits_slots,
+          };
         }
       }
 
@@ -1078,6 +1125,7 @@ class MetalExecutionImplementation final
       case SegmentWorkloadKind::kLayerAttention:
       case SegmentWorkloadKind::kEmbeddingToLayerAttention:
       case SegmentWorkloadKind::kDecoderStack:
+      case SegmentWorkloadKind::kFullModel:
         break;
     }
 
@@ -1845,7 +1893,7 @@ std::shared_ptr<const runtime::ExecutionImplementation> make_metal_execution(
   SegmentConfigOptions cfg;
   cfg.base = options;
   cfg.segment_mode = SegmentExecutionMode::kProduction;
-  cfg.workload = SegmentWorkloadKind::kNone;
+  cfg.workload = SegmentWorkloadKind::kFullModel;
   if (options.execution_scope == ExecutionScope::kAttentionLayer) {
     cfg.segment_mode = SegmentExecutionMode::kScopedAttentionSegment;
     cfg.workload = SegmentWorkloadKind::kLayerAttention;

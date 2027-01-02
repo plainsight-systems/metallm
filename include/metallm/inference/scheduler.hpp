@@ -17,6 +17,83 @@ namespace metallm::inference {
 
 struct SequenceCacheHandle;
 
+// Per-request sampling overrides supplied through `GenerationOptions` or a
+// prediction step request. Omitted optional fields inherit from the model
+// adapter's `GenerationDefaultsSpec` (falling back to deterministic greedy
+// when the model specifies no defaults).
+//
+// Valid ranges, disabled filters, and override behavior:
+//  - `temperature`: finite and `>= 0.0f`. `0.0f` selects deterministic greedy
+//    decoding (highest score, lowest token ID on ties) and disables `top_k`
+//    and `top_p`.
+//  - `top_k`: `0` disables top-k filtering (all eligible vocabulary entries
+//    participate). Positive values retain the best `min(top_k, vocab_size)`
+//    entries under `(score desc, token_id asc)`.
+//  - `top_p`: finite and in `(0.0f, 1.0f]`. `1.0f` disables nucleus filtering.
+//    Values in `(0.0f, 1.0f)` retain the shortest descending prefix whose
+//    cumulative renormalized probability reaches `top_p` (including the token
+//    crossing the cutoff).
+//  - `seed`: explicit 64-bit random stream seed for the turn (`0` if omitted).
+//  - Override precedence:
+//      * Explicit `temperature` overrides `model_defaults.temperature` and
+//        `model_defaults.do_sample`.
+//      * Omitted `temperature` resolves to `0.0f` when
+//        `model_defaults.do_sample == false`, else
+//        `model_defaults.temperature.value_or(0.0f)`.
+//      * When effective `temperature > 0.0f`: explicit `top_k` overrides
+//        `model_defaults.top_k` (default `0`); explicit `top_p` overrides
+//        `model_defaults.top_p` (default `1.0f`).
+//      * When effective `temperature == 0.0f`: `top_k = 0`, `top_p = 1.0f`.
+struct SamplingOptions {
+  std::optional<float> temperature;
+  std::optional<std::uint32_t> top_k;
+  std::optional<float> top_p;
+  std::optional<std::uint64_t> seed;
+  friend bool operator==(const SamplingOptions&,
+                         const SamplingOptions&) = default;
+};
+
+// Validated, immutable per-row sampling parameters resolved once at admission
+// and carried with the turn's random-stream coordinates.
+// Invariants:
+//  - `temperature` is finite and `>= 0.0f`.
+//  - `top_p` is finite and in `(0.0f, 1.0f]`.
+//  - When `is_greedy()` (`temperature == 0.0f`), `top_k == 0` and
+//    `top_p == 1.0f`.
+//  - `seed` and `generation_index` belong to the turn independently of batch
+//    order, worker slot, or padding. `generation_index` advances by 1 per
+//    accepted prediction; retrying an uncommitted step reuses its exact
+//    `(seed, generation_index)`.
+struct ResolvedSamplingPolicy {
+  float temperature = 0.0F;
+  std::uint32_t top_k = 0;
+  float top_p = 1.0F;
+  std::uint64_t seed = 0;
+  std::uint64_t generation_index = 0;
+
+  bool is_greedy() const noexcept { return temperature == 0.0F; }
+  bool is_temperature_only() const noexcept {
+    return temperature > 0.0F && top_k == 0U && top_p == 1.0F;
+  }
+  bool has_top_k() const noexcept { return temperature > 0.0F && top_k > 0U; }
+  bool has_top_p() const noexcept { return temperature > 0.0F && top_p < 1.0F; }
+
+  friend bool operator==(const ResolvedSamplingPolicy&,
+                         const ResolvedSamplingPolicy&) = default;
+};
+
+// Validates and resolves `options` against `model_defaults` once at admission.
+// Rejects non-finite values, negative temperature, and `top_p` outside
+// `(0.0f, 1.0f]` with `ErrorCode::kInvalidArgument`.
+Result<ResolvedSamplingPolicy> resolve_sampling_policy(
+    const SamplingOptions& options,
+    const models::GenerationDefaultsSpec& model_defaults,
+    std::uint64_t generation_index = 0);
+
+// Validates a caller-supplied `ResolvedSamplingPolicy` (zero heap allocation
+// on success).
+Result<void> validate_sampling_policy(const ResolvedSamplingPolicy& policy);
+
 // Kind of scheduled work performed for one row inside a batch submission.
 enum class BatchRowPhase : std::uint8_t {
   // Prefill body chunk: consumes `input_tokens` (length `valid_tokens`,
@@ -292,6 +369,9 @@ struct BatchRow {
   // strictly distinct from projection scratch and `private_state`'s slot.
   std::optional<std::uint32_t> base_retained_logits_slot;
   std::optional<BatchRetainedLogitsBinding> base_retained_logits_binding;
+  // Validated sampling policy and turn random-stream coordinates for
+  // `kProjectAndSample` and `kDecodeStep` rows (ignored for `kPrefillChunk`).
+  ResolvedSamplingPolicy sampling{};
 };
 
 // Independent state-owner change reported by a backend ONLY when an owner
@@ -483,7 +563,8 @@ class BatchCompletion {
  private:
   friend struct scheduler_internal::BatchCompletionFactory;
   BatchCompletion(void* ctx, PublishFn publish, BatchSubmissionKey key,
-                  std::span<BatchRowOutcome> outcomes) noexcept;
+                  std::span<BatchRowOutcome> outcomes,
+                  bool policy_prevalidated = false) noexcept;
 
   void disarm() noexcept;
 
@@ -491,6 +572,7 @@ class BatchCompletion {
   PublishFn publish_ = nullptr;
   BatchSubmissionKey key_{};
   std::span<BatchRowOutcome> outcomes_;
+  bool policy_prevalidated_ = false;
 };
 
 // Narrow asynchronous batch-submission boundary invoked by the host scheduler

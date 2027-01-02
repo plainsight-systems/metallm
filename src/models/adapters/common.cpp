@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <charconv>
+#include <cmath>
+#include <cstdint>
 #include <set>
 #include <string>
 #include <utility>
@@ -322,6 +324,65 @@ std::vector<std::uint32_t> resolve_eos_tokens(
     }
   }
   return {};
+}
+
+Result<GenerationDefaultsSpec> resolve_generation_defaults(
+    const ArtifactDescription& artifact, const AdapterMetadata& m,
+    std::vector<ConfigProvenance>& provenance) {
+  GenerationDefaultsSpec out{};
+  if (const MetadataEntry* e = m.json("generation_config.json", "do_sample");
+      e != nullptr && !AdapterMetadata::is_null(e)) {
+    const auto b = AdapterMetadata::as_bool(e);
+    if (!b.has_value()) {
+      return adaptation_error(artifact, ErrorCode::kInconsistent,
+                              "invalid generation_config.json:do_sample");
+    }
+    out.do_sample = b;
+    provenance.push_back(
+        ConfigProvenance{.parameter = "generation.do_sample",
+                         .origin = ConfigOrigin::kExplicit,
+                         .source = "generation_config.json:do_sample"});
+  }
+  if (const MetadataEntry* e = m.json("generation_config.json", "temperature");
+      e != nullptr && !AdapterMetadata::is_null(e)) {
+    const auto d = AdapterMetadata::as_double(e);
+    if (!d.has_value() || !std::isfinite(*d) || *d < 0.0) {
+      return adaptation_error(artifact, ErrorCode::kInconsistent,
+                              "invalid generation_config.json:temperature");
+    }
+    out.temperature = static_cast<float>(*d);
+    provenance.push_back(
+        ConfigProvenance{.parameter = "generation.temperature",
+                         .origin = ConfigOrigin::kExplicit,
+                         .source = "generation_config.json:temperature"});
+  }
+  if (const MetadataEntry* e = m.json("generation_config.json", "top_k");
+      e != nullptr && !AdapterMetadata::is_null(e)) {
+    const auto u = AdapterMetadata::as_uint(e);
+    if (!u.has_value() || *u > UINT32_MAX) {
+      return adaptation_error(artifact, ErrorCode::kInconsistent,
+                              "invalid generation_config.json:top_k");
+    }
+    out.top_k = static_cast<std::uint32_t>(*u);
+    provenance.push_back(
+        ConfigProvenance{.parameter = "generation.top_k",
+                         .origin = ConfigOrigin::kExplicit,
+                         .source = "generation_config.json:top_k"});
+  }
+  if (const MetadataEntry* e = m.json("generation_config.json", "top_p");
+      e != nullptr && !AdapterMetadata::is_null(e)) {
+    const auto d = AdapterMetadata::as_double(e);
+    if (!d.has_value() || !std::isfinite(*d) || !(*d > 0.0 && *d <= 1.0)) {
+      return adaptation_error(artifact, ErrorCode::kInconsistent,
+                              "invalid generation_config.json:top_p");
+    }
+    out.top_p = static_cast<float>(*d);
+    provenance.push_back(
+        ConfigProvenance{.parameter = "generation.top_p",
+                         .origin = ConfigOrigin::kExplicit,
+                         .source = "generation_config.json:top_p"});
+  }
+  return out;
 }
 
 }  // namespace metallm::models

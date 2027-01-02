@@ -1,0 +1,19 @@
+{
+  "name": "qwen3_0_6b_full_model_m3max",
+  "model_family": "qwen3",
+  "segment": "full_model_suite",
+  "seed": 20270101,
+  "warmup_submissions": 10,
+  "blocks": 5,
+  "submissions_per_block": 20,
+  "alternate_variant_order_by_block": true,
+  "max_in_flight": 1,
+  "command_slots": 2,
+  "project_batch_sizes": [1, 4, 5, 8, 16],
+  "norm_compare_batch_sizes": [1, 4, 8, 16],
+  "decode_batch_sizes": [1, 4],
+  "decode_histories": [128, 2048, 4096],
+  "max_context": 4608,
+  "max_batch_tokens": 128,
+  "split_kv_partitions": 16
+}

@@ -319,12 +319,61 @@ TEST(MetalDecoderContractTest,
     return s;
   };
 
-  // Honest full-model refusal.
+  // Full-model scope covers valid dense BF16 models and honestly refuses
+  // uncovered output-head operations and invalid full-model options.
   {
+    const ReservationLedger full_ledger(8 * kGiB, 8 * kGiB);
     SyntheticAttentionModelSpec spec = small_spec();
+    auto fx = build_synthetic_attention_fixture(spec);
     MetalExecutionOptions opts{};
     opts.execution_scope = ExecutionScope::kFullModel;
-    expect_rejected(spec, opts, ErrorCode::kUnsupported, "kFullModel");
+    ExecutionRegistry reg;
+    reg.add(make_metal_execution(opts));
+    const Assessment ok_a =
+        runtime::assess(fx.model, dev, reg, make_settings(), full_ledger);
+    EXPECT_EQ(ok_a.status, Assessment::Status::kEligible)
+        << (ok_a.reasons.empty() ? "" : ok_a.reasons.front().message);
+
+    // Logit softcapping refused.
+    models::ResolvedModel softcap = fx.model;
+    softcap.output.logit_softcapping = 30.0;
+    const Assessment sc_a =
+        runtime::assess(softcap, dev, reg, make_settings(), full_ledger);
+    EXPECT_EQ(sc_a.status, Assessment::Status::kIneligible);
+    ASSERT_FALSE(sc_a.reasons.empty());
+    EXPECT_EQ(sc_a.reasons.front().code, ErrorCode::kUnsupported);
+
+    // Final hyper-connection mixer refused.
+    models::ResolvedModel hyper = fx.model;
+    hyper.output.final_hyper_connection_mixer =
+        models::HyperConnectionResidualSpec{};
+    const Assessment hc_a =
+        runtime::assess(hyper, dev, reg, make_settings(), full_ledger);
+    EXPECT_EQ(hc_a.status, Assessment::Status::kIneligible);
+    ASSERT_FALSE(hc_a.reasons.empty());
+    EXPECT_EQ(hc_a.reasons.front().code, ErrorCode::kUnsupported);
+
+    // Unit-offset final norm refused.
+    models::ResolvedModel uo_final = fx.model;
+    if (!uo_final.output.final_norm.has_value()) {
+      FAIL() << "expected final_norm on synthetic fixture";
+    }
+    uo_final.output.final_norm.value().kind =
+        models::NormSpec::Kind::kRmsNormUnitOffset;
+    const Assessment uo_a =
+        runtime::assess(uo_final, dev, reg, make_settings(), full_ledger);
+    EXPECT_EQ(uo_a.status, Assessment::Status::kIneligible);
+    ASSERT_FALSE(uo_a.reasons.empty());
+    EXPECT_EQ(uo_a.reasons.front().code, ErrorCode::kUnsupported);
+
+    // Partial decoder_layer_count refused in kFullModel.
+    SyntheticAttentionModelSpec spec2 = small_spec();
+    spec2.layers = 2;
+    MetalExecutionOptions bad_layers{};
+    bad_layers.execution_scope = ExecutionScope::kFullModel;
+    bad_layers.decoder_layer_count = 1;
+    expect_rejected(spec2, bad_layers, ErrorCode::kInvalidArgument,
+                    "kFullModel partial decoder_layer_count");
   }
   // Out-of-range decoder_layer_count.
   {
@@ -601,6 +650,145 @@ TEST(MetalDecoderContractTest, SplitKvRespectsWorkingSetBudget) {
       assess_mode(AttentionDecodeMode::kSplitKv, tight_dev, tight_ledger);
   EXPECT_EQ(split_tight.status, Assessment::Status::kIneligible);
   EXPECT_FALSE(split_tight.plan.has_value());
+}
+
+// Contract: full-model planning supports both tied and untied output heads
+// (charging zero duplicate weight bytes for tied heads), budgets persistent
+// FP32 retained-logits slots cleanly inside cache_budget_bytes (and omits the
+// pool when disabled), and distinguishes OutputNormMode and SamplingKernelMode
+// in compatibility keys and plans.
+TEST(MetalDecoderContractTest,
+     FullModelTiedVsUntiedRetainedLogitsAndModeContracts) {
+  const DeviceCapabilities dev = synthetic_m3_max_device();
+  const ReservationLedger ledger(8 * kGiB, 8 * kGiB);
+  const WorkloadSettings ws =
+      make_settings({.workers = 4, .batch_tokens = 32, .context_tokens = 256});
+
+  auto build_fx = [](bool tied, std::uint32_t vocab) {
+    SyntheticAttentionModelSpec spec{};
+    spec.family = "custom-full-model";
+    spec.layers = 2;
+    spec.hidden = 96;
+    spec.query_heads = 4;
+    spec.kv_heads = 2;
+    spec.head_dim = 24;
+    spec.rope_dim = 24;
+    spec.ffn = 192;
+    spec.vocab = vocab;
+    spec.tied_output_head = tied;
+    return build_synthetic_attention_fixture(spec);
+  };
+
+  // Non-tile-aligned vocabulary (259) with tied vs untied head.
+  const auto fx_tied = build_fx(true, 259);
+  const auto fx_untied = build_fx(false, 259);
+
+  auto assess_full = [&](const models::ResolvedModel& m,
+                         MetalExecutionOptions opts) {
+    opts.execution_scope = ExecutionScope::kFullModel;
+    ExecutionRegistry reg;
+    reg.add(make_metal_execution(opts));
+    return runtime::assess(m, dev, reg, ws, ledger);
+  };
+
+  const Assessment a_tied = assess_full(fx_tied.model, {});
+  ASSERT_EQ(a_tied.status, Assessment::Status::kEligible)
+      << (a_tied.reasons.empty() ? "" : a_tied.reasons.front().message);
+  if (!a_tied.plan.has_value()) {
+    FAIL() << "expected eligible tied plan";
+  }
+  const auto& p_tied = a_tied.plan.value();
+  EXPECT_GT(p_tied.retained_logits_pool().slot_count, 0U);
+  EXPECT_EQ(p_tied.retained_logits_pool().encoding, Encoding::kF32);
+  EXPECT_EQ(p_tied.retained_logits_pool().vocab_size, 259ULL);
+
+  const Assessment a_untied = assess_full(fx_untied.model, {});
+  ASSERT_EQ(a_untied.status, Assessment::Status::kEligible)
+      << (a_untied.reasons.empty() ? "" : a_untied.reasons.front().message);
+  if (!a_untied.plan.has_value()) {
+    FAIL() << "expected eligible untied plan";
+  }
+  const auto& p_untied = a_untied.plan.value();
+  // Untied head must budget additional weight storage compared to tied head.
+  const std::uint64_t untied_weights = p_untied.estimate().source_weight_bytes +
+                                       p_untied.estimate().derived_weight_bytes;
+  const std::uint64_t tied_weights = p_tied.estimate().source_weight_bytes +
+                                     p_tied.estimate().derived_weight_bytes;
+  EXPECT_GT(untied_weights, tied_weights);
+
+  // Disabling retained logits omits the pool and reduces retained-logits cost.
+  MetalExecutionOptions no_ret{};
+  no_ret.enable_retained_logits = false;
+  const Assessment a_no_ret = assess_full(fx_tied.model, no_ret);
+  ASSERT_EQ(a_no_ret.status, Assessment::Status::kEligible);
+  if (!a_no_ret.plan.has_value()) {
+    FAIL() << "expected eligible no-ret plan";
+  }
+  EXPECT_EQ(a_no_ret.plan.value().retained_logits_pool().slot_count, 0U);
+
+  // Explicit max_retained_logits_slots caps budgeted slot count.
+  MetalExecutionOptions cap_ret{};
+  cap_ret.enable_retained_logits = true;
+  cap_ret.max_retained_logits_slots = 3;
+  const Assessment a_cap_ret = assess_full(fx_tied.model, cap_ret);
+  ASSERT_EQ(a_cap_ret.status, Assessment::Status::kEligible);
+  if (!a_cap_ret.plan.has_value()) {
+    FAIL() << "expected eligible cap-ret plan";
+  }
+  EXPECT_GT(a_cap_ret.plan.value().retained_logits_pool().slot_count, 0U);
+  EXPECT_LE(a_cap_ret.plan.value().retained_logits_pool().slot_count, 3U);
+
+  // OutputNormMode and SamplingKernelMode are reflected distinctly in backend
+  // compatibility keys so persisted programs never silently alias across modes.
+  MetalExecutionOptions standalone_opts{};
+  standalone_opts.execution_scope = ExecutionScope::kFullModel;
+  standalone_opts.output_norm_mode = OutputNormMode::kStandalone;
+  MetalExecutionOptions fused_opts = standalone_opts;
+  fused_opts.output_norm_mode = OutputNormMode::kFusedFinalResidualRmsNorm;
+  MetalExecutionOptions general_opts = standalone_opts;
+  general_opts.sampling_kernel_mode = SamplingKernelMode::kGeneralOnly;
+
+  const auto k_standalone =
+      make_metal_execution(standalone_opts)->backend_compatibility_key(dev);
+  const auto k_fused =
+      make_metal_execution(fused_opts)->backend_compatibility_key(dev);
+  const auto k_general =
+      make_metal_execution(general_opts)->backend_compatibility_key(dev);
+  EXPECT_NE(k_standalone, k_fused);
+  EXPECT_NE(k_standalone, k_general);
+  EXPECT_NE(k_fused, k_general);
+
+  // Incompatible fusion combination (kFusedProjectionResidual +
+  // kFusedFinalResidualRmsNorm) is rejected cleanly.
+  MetalExecutionOptions bad_combo = fused_opts;
+  bad_combo.decoder_residual_mode =
+      DecoderResidualMode::kFusedProjectionResidual;
+  const Assessment a_bad = assess_full(fx_tied.model, bad_combo);
+  EXPECT_EQ(a_bad.status, Assessment::Status::kIneligible);
+  ASSERT_FALSE(a_bad.reasons.empty());
+  EXPECT_EQ(a_bad.reasons.front().code, ErrorCode::kUnsupported);
+
+  // Untuned compatible heads succeed under both kDefault (automatically
+  // selecting general sampling) and explicit kGeneralOnly, including on
+  // non-M3 Apple9 devices without requiring measured M3 tuning.
+  DeviceCapabilities non_m3_dev = dev;
+  non_m3_dev.name = "Apple M4";
+  {
+    MetalExecutionOptions def_opts{};
+    def_opts.execution_scope = ExecutionScope::kFullModel;
+    def_opts.sampling_kernel_mode = SamplingKernelMode::kDefault;
+    ExecutionRegistry reg_def;
+    reg_def.add(make_metal_execution(def_opts));
+    const Assessment a_non_m3 =
+        runtime::assess(fx_untied.model, non_m3_dev, reg_def, ws, ledger);
+    ASSERT_EQ(a_non_m3.status, Assessment::Status::kEligible)
+        << (a_non_m3.reasons.empty() ? "" : a_non_m3.reasons.front().message);
+  }
+  {
+    const Assessment a_gen = assess_full(fx_untied.model, general_opts);
+    ASSERT_EQ(a_gen.status, Assessment::Status::kEligible)
+        << (a_gen.reasons.empty() ? "" : a_gen.reasons.front().message);
+  }
 }
 
 }  // namespace

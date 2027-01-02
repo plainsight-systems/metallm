@@ -102,6 +102,14 @@ Result<std::shared_ptr<DecoderStackRunner>> create_decoder_benchmark_runner(
     std::shared_ptr<const runtime::PreparedModel> prepared_model,
     BenchmarkExecutorOptions options = {});
 
+// Creates a `MetalPredictionRunner` backed by the benchmark executor (with GPU
+// timing feedback) for uninstrumented Release timing of the production full-
+// model output head and GPU sampling path.
+Result<std::shared_ptr<MetalPredictionRunner>>
+create_prediction_benchmark_runner(
+    std::shared_ptr<const runtime::PreparedModel> prepared_model,
+    BenchmarkExecutorOptions options = {});
+
 // Stages one BF16 final hidden row (`hidden_size * 2` bytes) into a planned
 // CPU-visible Metal `kHandoff` lease outside timed loops.
 Result<void> write_benchmark_handoff_row(

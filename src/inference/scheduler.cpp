@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -12,23 +13,112 @@
 #include <vector>
 
 #include "core/alloc_diag.hpp"
+#include "core/errors.hpp"
 #include "inference/cache_resource_internal.hpp"
 #include "inference/scheduler_internal.hpp"
 
 namespace metallm::inference {
 
+// --- Sampling Policy Resolution --------------------------------------------
+
+Result<void> validate_sampling_policy(const ResolvedSamplingPolicy& policy) {
+  if (!std::isfinite(policy.temperature) || policy.temperature < 0.0F) {
+    return internal::fail_static(
+        Stage::kInference, ErrorCode::kInvalidArgument,
+        "sampling temperature must be finite and >= 0");
+  }
+  if (!std::isfinite(policy.top_p) || !(policy.top_p > 0.0F) ||
+      policy.top_p > 1.0F) {
+    return internal::fail_static(Stage::kInference, ErrorCode::kInvalidArgument,
+                                 "sampling top_p must be finite and in (0, 1]");
+  }
+  if (policy.temperature == 0.0F &&
+      (policy.top_k != 0U || policy.top_p != 1.0F)) {
+    return internal::fail_static(
+        Stage::kInference, ErrorCode::kInvalidArgument,
+        "greedy sampling (temperature == 0) requires top_k == 0 and "
+        "top_p == 1.0");
+  }
+  return {};
+}
+
+Result<ResolvedSamplingPolicy> resolve_sampling_policy(
+    const SamplingOptions& options,
+    const models::GenerationDefaultsSpec& model_defaults,
+    std::uint64_t generation_index) {
+  if (options.temperature.has_value() &&
+      (!std::isfinite(*options.temperature) || *options.temperature < 0.0F)) {
+    return internal::fail_static(
+        Stage::kInference, ErrorCode::kInvalidArgument,
+        "sampling temperature override must be finite and >= 0");
+  }
+  if (options.top_p.has_value() &&
+      (!std::isfinite(*options.top_p) || !(*options.top_p > 0.0F) ||
+       *options.top_p > 1.0F)) {
+    return internal::fail_static(
+        Stage::kInference, ErrorCode::kInvalidArgument,
+        "sampling top_p override must be finite and in (0, 1]");
+  }
+  if (model_defaults.temperature.has_value() &&
+      (!std::isfinite(*model_defaults.temperature) ||
+       *model_defaults.temperature < 0.0F)) {
+    return internal::fail_static(
+        Stage::kInference, ErrorCode::kInvalidArgument,
+        "model default sampling temperature must be finite and >= 0");
+  }
+  if (model_defaults.top_p.has_value() &&
+      (!std::isfinite(*model_defaults.top_p) ||
+       !(*model_defaults.top_p > 0.0F) || *model_defaults.top_p > 1.0F)) {
+    return internal::fail_static(
+        Stage::kInference, ErrorCode::kInvalidArgument,
+        "model default sampling top_p must be finite and in (0, 1]");
+  }
+
+  float eff_temp = 0.0F;
+  if (options.temperature.has_value()) {
+    eff_temp = *options.temperature;
+  } else if (!(model_defaults.do_sample.has_value() &&
+               !*model_defaults.do_sample) &&
+             model_defaults.temperature.has_value()) {
+    eff_temp = *model_defaults.temperature;
+  }
+
+  ResolvedSamplingPolicy resolved{};
+  resolved.temperature = eff_temp;
+  resolved.seed = options.seed.value_or(0ULL);
+  resolved.generation_index = generation_index;
+  if (eff_temp == 0.0F) {
+    resolved.top_k = 0U;
+    resolved.top_p = 1.0F;
+  } else {
+    resolved.top_k = options.top_k.has_value()
+                         ? *options.top_k
+                         : model_defaults.top_k.value_or(0U);
+    resolved.top_p = options.top_p.has_value()
+                         ? *options.top_p
+                         : model_defaults.top_p.value_or(1.0F);
+  }
+  return resolved;
+}
+
 // --- BatchCompletion -------------------------------------------------------
 
 BatchCompletion::BatchCompletion(void* ctx, PublishFn publish,
                                  BatchSubmissionKey key,
-                                 std::span<BatchRowOutcome> outcomes) noexcept
-    : ctx_(ctx), publish_(publish), key_(key), outcomes_(outcomes) {}
+                                 std::span<BatchRowOutcome> outcomes,
+                                 bool policy_prevalidated) noexcept
+    : ctx_(ctx),
+      publish_(publish),
+      key_(key),
+      outcomes_(outcomes),
+      policy_prevalidated_(policy_prevalidated) {}
 
 BatchCompletion::BatchCompletion(BatchCompletion&& other) noexcept
     : ctx_(std::exchange(other.ctx_, nullptr)),
       publish_(std::exchange(other.publish_, nullptr)),
       key_(std::exchange(other.key_, BatchSubmissionKey{})),
-      outcomes_(std::exchange(other.outcomes_, std::span<BatchRowOutcome>{})) {}
+      outcomes_(std::exchange(other.outcomes_, std::span<BatchRowOutcome>{})),
+      policy_prevalidated_(std::exchange(other.policy_prevalidated_, false)) {}
 
 BatchCompletion& BatchCompletion::operator=(BatchCompletion&& other) noexcept {
   if (this != &other) {
@@ -44,6 +134,7 @@ BatchCompletion& BatchCompletion::operator=(BatchCompletion&& other) noexcept {
     publish_ = std::exchange(other.publish_, nullptr);
     key_ = std::exchange(other.key_, BatchSubmissionKey{});
     outcomes_ = std::exchange(other.outcomes_, std::span<BatchRowOutcome>{});
+    policy_prevalidated_ = std::exchange(other.policy_prevalidated_, false);
   }
   return *this;
 }
@@ -1028,6 +1119,7 @@ void HostScheduler::ack_token(std::uint32_t worker_idx, bool continue_decode,
       turn.worker_cv.notify_one();
     } else {
       turn.next_decode_token = last_token_id;
+      ++turn.generation_index;
       turn.stage = TurnStage::kReadyForDecode;
     }
   }
@@ -1331,6 +1423,8 @@ void HostScheduler::release_turn(std::uint32_t worker_idx,
       turn.slot_cookie = nullptr;
       turn.base_cache = nullptr;
       turn.known_branch_point.reset();
+      turn.sampling_policy = ResolvedSamplingPolicy{};
+      turn.generation_index = 0;
       turn.prefill_route = PrefillHandoffRoute::kMetal;
       turn.backing_slot_idx.reset();
       turn.private_retained_logits_slot.reset();
@@ -2511,6 +2605,8 @@ std::uint32_t HostScheduler::admit_waiting_locked(
             : false;
     turn.base_retained_logits_slot = chosen_prep.base_logits_slot;
     turn.known_branch_point = picked.input.known_branch_point;
+    turn.sampling_policy = picked.input.sampling_policy;
+    turn.generation_index = 0;
     turn.prefill_route = chosen_prep.prefill_route;
     turn.using_metal_fallback = chosen_prep.force_metal_fallback;
     turn.has_in_flight = false;
@@ -3515,6 +3611,8 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
     row.slot_index = t.worker_slot;
     row.start_position = t.processed_position;
     row.sample_next_token = true;
+    row.sampling = t.sampling_policy;
+    row.sampling.generation_index = t.generation_index;
     row.uses_metal_fallback = t.using_metal_fallback;
     row.prefill_route = t.prefill_route;
     row.base_cache = t.base_cache;
@@ -4423,7 +4521,8 @@ void HostScheduler::coordinator_loop() {
                                  .scratch_leases = sub.scratch_leases};
       BatchCompletion completion = BatchCompletionFactory::make(
           this, &HostScheduler::publish_completion_trampoline,
-          BatchSubmissionKey{.slot = sub_slot, .id = sub_id}, sub.outcomes);
+          BatchSubmissionKey{.slot = sub_slot, .id = sub_id}, sub.outcomes,
+          /*policy_prevalidated=*/true);
 
       lock.unlock();
       Result<void> res =

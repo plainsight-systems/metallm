@@ -42,9 +42,15 @@ struct PreparedModel::State {
   std::uint64_t state_pool_bytes = 0;
   std::vector<MTL::Buffer*> buffers;  // Retained; released on destruction.
 
-  // Tracks exclusive active InferenceEngine binding so host pools and reserved
-  // session capacity are never duplicated against one PreparedModel.
-  mutable std::atomic<bool> engine_bound{false};
+  // Tracks exclusive ownership between an active InferenceEngine (bit 63) and
+  // direct runner uses (bits 0..62: in-flight runner submissions plus live
+  // HandoffRowLease and RetainedLogitsLease slots until released after their
+  // final GPU reader completes). Prevents incompatible concurrent writers from
+  // aliasing scratch, handoff, retained-logits, or KV backing on one
+  // PreparedModel while preserving normal single-client concurrency.
+  static constexpr std::uint64_t kEngineBoundBit = 1ULL << 63U;
+  static constexpr std::uint64_t kRunnerUseMask = kEngineBoundBit - 1ULL;
+  mutable std::atomic<std::uint64_t> owner_state{0};
 
   // Tracks in-flight asynchronous consumers (e.g. GPU/ANE work) so unload,
   // cancellation, and reconfiguration can drain active work before recycling.
@@ -71,6 +77,20 @@ struct PreparedModelAccess {
   static const PreparedModel::State& state(
       const PreparedModel& model) noexcept {
     return *model.state_;
+  }
+  static bool is_engine_bound(const PreparedModel& model) noexcept {
+    return model.is_engine_bound();
+  }
+  static bool try_acquire_direct_runner_use(
+      const PreparedModel& model) noexcept {
+    return model.try_acquire_direct_runner_use();
+  }
+  static void acquire_additional_direct_runner_use(
+      const PreparedModel& model) noexcept {
+    model.acquire_additional_direct_runner_use();
+  }
+  static void release_direct_runner_use(const PreparedModel& model) noexcept {
+    model.release_direct_runner_use();
   }
 };
 

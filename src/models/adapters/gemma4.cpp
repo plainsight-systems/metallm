@@ -1000,6 +1000,10 @@ class Gemma4Adapter final : public ModelAdapter {
     if (!tokenizer) {
       return std::unexpected(tokenizer.error());
     }
+    auto gen_defaults = resolve_generation_defaults(artifact, m, provenance);
+    if (!gen_defaults) {
+      return std::unexpected(gen_defaults.error());
+    }
 
     return ResolvedModel{
         .artifact = artifact,
@@ -1021,7 +1025,8 @@ class Gemma4Adapter final : public ModelAdapter {
         .layers = std::move(layers),
         .bindings = std::move(bindings),
         .state = std::move(state),
-        .tokenizer = std::move(*tokenizer)};
+        .tokenizer = std::move(*tokenizer),
+        .generation_defaults = *gen_defaults};
   }
 };
 

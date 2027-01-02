@@ -76,13 +76,21 @@ Keep three questions separate.
 
 ### Frozen Qwen3-0.6B BF16 alignment criteria
 
-Use stock MLX-LM with 128-token prefill chunks as the reference. Measure its
-self-agreement on the same corpus with 64-token chunks, holding everything
-else fixed. Feed identical tokens at every position, including decode. Score
-raw logits before sampling, filtering or temperature scaling. For a decoder-only
-comparison, apply the same MLX-LM final normalization and vocabulary projection
-to both outputs and label the result decoder-only. Full inference acceptance
-requires the native output path.
+Run MLX-LM with 128-token prefill chunks for the reference and 64-token
+chunks for the self-agreement control. Feed identical tokens at every
+position, including decode. Keep the BF16 checkpoint, MLX-LM decoder and
+final normalization identical across both runs.
+
+For each MLX-LM history, cast the final normalized rows and the tied
+embedding weights to FP32 before the MLX vocabulary projection. Use those
+FP32 logits for all five measures. BF16 output rounding can collapse
+distinct scores into ties and change the selected token. Report stock
+BF16 top-1 agreement separately as a diagnostic.
+
+Full inference uses metallm's own final normalization, vocabulary projection
+and raw FP32 logits. Score before sampling, filtering or temperature scaling.
+For a decoder-only comparison, apply the same MLX-LM final normalization
+and FP32 projection to both outputs and label the result decoder-only.
 
 | Measure | Required result |
 | --- | --- |

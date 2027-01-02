@@ -29,6 +29,7 @@ struct Qwen3Shape {
   std::uint32_t vocabulary = 12;
   std::uint32_t context = 64;
   bool tied = false;
+  bool store_tied_head = false;
   bool include_tokenizer = true;
   std::string dtype = "F32";  // Safetensors element dtype ("F32" or "BF16").
   // Mutations for rejection tests.
@@ -51,7 +52,7 @@ inline std::vector<NamedTensor> qwen3_tensors(const Qwen3Shape& s, bool gguf) {
                  {s.vocabulary, s.hidden}});
   out.push_back(
       {gguf ? "output_norm.weight" : "model.norm.weight", {s.hidden}});
-  if (!s.tied) {
+  if (!s.tied || (!gguf && s.store_tied_head)) {
     out.push_back(
         {gguf ? "output.weight" : "lm_head.weight", {s.vocabulary, s.hidden}});
   }

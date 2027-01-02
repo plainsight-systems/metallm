@@ -182,12 +182,19 @@ struct Options {
   bool trace_leases = false;
   bool alloc_probe = false;
   bool engine_prompt_export = false;
+  std::uint32_t decode_tail = 128;
+  metal::OutputNormMode output_norm_mode = metal::OutputNormMode::kDefault;
+  std::string paths_filter;
   std::string prompt = "Hello";
   std::vector<std::uint32_t> ids;
   std::vector<std::uint32_t> m_seq;
 };
 
 bool parse_workload(std::string_view name, metal::DiagnosticSegment& out) {
+  if (name == "full-model" || name == "sampling-oracle") {
+    out = metal::DiagnosticSegment::kDecoderStack;
+    return true;
+  }
   if (name == "embed-norm0") {
     out = metal::DiagnosticSegment::kQwen3EmbeddingAndLayer0InputNorm;
     return true;
@@ -391,6 +398,28 @@ bool parse_args(int argc, char** argv, Options& opt) {
       opt.trace_leases = true;
     } else if (arg == "--alloc-probe") {
       opt.alloc_probe = true;
+    } else if (arg == "--decode-tail") {
+      auto v = next_val(arg);
+      if (!v) return false;
+      opt.decode_tail = static_cast<std::uint32_t>(std::stoul(std::string(*v)));
+    } else if (arg == "--output-norm") {
+      auto v = next_val(arg);
+      if (!v) return false;
+      if (*v == "default") {
+        opt.output_norm_mode = metal::OutputNormMode::kDefault;
+      } else if (*v == "standalone") {
+        opt.output_norm_mode = metal::OutputNormMode::kStandalone;
+      } else if (*v == "fused") {
+        opt.output_norm_mode =
+            metal::OutputNormMode::kFusedFinalResidualRmsNorm;
+      } else {
+        std::cerr << "invalid --output-norm: " << *v << "\n";
+        return false;
+      }
+    } else if (arg == "--paths") {
+      auto v = next_val(arg);
+      if (!v) return false;
+      opt.paths_filter = std::string(*v);
     } else {
       std::cerr << "unknown argument: " << arg << "\n";
       return false;
@@ -2838,6 +2867,18 @@ int run_decoder_oracle_suite(
     const runtime::DeviceCapabilities& dev,
     const std::shared_ptr<const tokenizer::PreparedTokenizer>& prepared_tok);
 
+int run_full_model_oracle_suite(
+    const Options& opt, const models::ModelStore& store,
+    const models::ResolvedModel& resolved,
+    const runtime::DeviceCapabilities& dev,
+    const std::shared_ptr<const tokenizer::PreparedTokenizer>& prepared_tok);
+
+int run_sampling_oracle_suite(
+    const Options& opt, const models::ModelStore& store,
+    const models::ResolvedModel& resolved,
+    const runtime::DeviceCapabilities& dev,
+    const std::shared_ptr<const tokenizer::PreparedTokenizer>& prepared_tok);
+
 int run_main(int argc, char** argv) {
   Options opt;
   if (!parse_args(argc, argv, opt)) {
@@ -2951,6 +2992,14 @@ int run_main(int argc, char** argv) {
     }
   }
 
+  if (opt.workload_name == "full-model") {
+    return run_full_model_oracle_suite(opt, *store, *resolved, *dev,
+                                       *prepared_tok);
+  }
+  if (opt.workload_name == "sampling-oracle") {
+    return run_sampling_oracle_suite(opt, *store, *resolved, *dev,
+                                     *prepared_tok);
+  }
   if (opt.segment == metal::DiagnosticSegment::kEmbeddingToLayerAttention ||
       opt.segment == metal::DiagnosticSegment::kLayerAttention) {
     return run_attention_oracle_suite(opt, *store, *resolved, *dev,
@@ -5514,6 +5563,915 @@ int run_decoder_oracle_suite(
   }
 
   std::cout << "decoder_oracle_suite: exported " << exported << " cases to "
+            << opt.export_dir << "\n";
+  return 0;
+}
+
+int run_full_model_oracle_suite(
+    const Options& opt, const models::ModelStore& store,
+    const models::ResolvedModel& resolved,
+    const runtime::DeviceCapabilities& dev,
+    const std::shared_ptr<const tokenizer::PreparedTokenizer>& prepared_tok) {
+  if (opt.export_dir.empty()) {
+    std::cerr << "full-model requires --export-dir\n";
+    return 1;
+  }
+  fs::create_directories(opt.export_dir);
+
+  auto format_u32_list = [](std::span<const std::uint32_t> xs) {
+    std::string s = "[";
+    for (std::size_t i = 0; i < xs.size(); ++i) {
+      if (i > 0) s += ",";
+      s += std::to_string(xs[i]);
+    }
+    s += "]";
+    return s;
+  };
+
+  auto lowest_id_argmax = [](std::span<const float> logits) -> std::uint32_t {
+    if (logits.empty()) return 0U;
+    std::uint32_t best_id = 0U;
+    float best_val = logits[0];
+    for (std::uint32_t i = 1; i < static_cast<std::uint32_t>(logits.size());
+         ++i) {
+      if (logits[i] > best_val) {
+        best_val = logits[i];
+        best_id = i;
+      }
+    }
+    return best_id;
+  };
+
+  struct FullModelCapture {
+    std::mutex mu;
+    std::uint32_t vocab_size = 0;
+    std::vector<float> raw_logits_f32;
+    std::vector<std::uint32_t> selected_token_ids;
+    std::vector<std::uint64_t> selected_turn_ids;
+    bool capture_failed = false;
+
+    static void on_capture(void* ctx,
+                           const metal::SegmentCaptureView& view) noexcept {
+      auto* self = static_cast<FullModelCapture*>(ctx);
+      try {
+        const std::scoped_lock lock(self->mu);
+        self->vocab_size = view.vocab_size;
+        self->raw_logits_f32.assign(view.raw_logits_f32.begin(),
+                                    view.raw_logits_f32.end());
+        self->selected_token_ids.assign(view.selected_token_ids.begin(),
+                                        view.selected_token_ids.end());
+        self->selected_turn_ids.assign(view.selected_turn_ids.begin(),
+                                       view.selected_turn_ids.end());
+      } catch (...) {
+        self->capture_failed = true;
+      }
+    }
+  };
+
+  struct PreparedFullModel {
+    std::string plan_id;
+    bool reused_plan = false;
+    std::shared_ptr<const runtime::PreparedModel> prepared;
+    std::shared_ptr<metal::MetalPredictionRunner> runner;
+    std::unique_ptr<FullModelCapture> cap;
+  };
+
+  struct PrepareFullArgs {
+    metal::AttentionDecodeMode dec_mode = metal::AttentionDecodeMode::kDefault;
+    std::uint32_t split_parts = 0;
+    metal::OutputNormMode norm_mode = metal::OutputNormMode::kDefault;
+    std::uint32_t max_context = 4608;
+    std::uint64_t cache_budget = 2ULL << 30U;
+  };
+  auto prepare_runner =
+      [&](const PrepareFullArgs& args) -> Result<PreparedFullModel> {
+    metal::MetalExecutionOptions exec_opts{};
+    exec_opts.execution_scope = metal::ExecutionScope::kFullModel;
+    exec_opts.decoder_residual_mode = metal::DecoderResidualMode::kDefault;
+    exec_opts.output_norm_mode = args.norm_mode;
+    exec_opts.sampling_kernel_mode = metal::SamplingKernelMode::kDefault;
+    exec_opts.attention_decode_mode = args.dec_mode;
+    exec_opts.split_kv_partitions = args.split_parts;
+    exec_opts.kv_cache_encoding = Encoding::kBF16;
+    exec_opts.kv_cache_access = runtime::CacheStorageAccess::kPrivateGpu;
+    exec_opts.enable_retained_logits = false;
+    exec_opts.capture_full_model_logits = true;
+
+    auto metal_impl = metal::make_metal_execution(exec_opts);
+    runtime::ExecutionRegistry reg;
+    reg.add(metal_impl);
+
+    runtime::WorkloadSettings settings{};
+    settings.worker_limit = 4;
+    settings.reserved_sessions = 4;
+    settings.max_batch_tokens = 128;
+    settings.max_context_tokens = args.max_context;
+    settings.cache_budget_bytes = args.cache_budget;
+    settings.ane_prefill = runtime::AnePrefillPolicy::kDisabled;
+    settings.diagnostic_mode = true;
+
+    const std::stop_source stop;
+    auto cfg =
+        runtime::configure_model(store, resolved, dev, reg, settings,
+                                 stop.get_token(), prepared_tok->resources());
+    if (!cfg || !cfg->plan.has_value()) {
+      return internal::fail(
+          Stage::kPlanning, ErrorCode::kInconsistent,
+          cfg ? cfg->readiness.detail : std::string(cfg.error().detail.view()));
+    }
+    runtime::ReservationLedger ledger(dev.unified_memory_bytes,
+                                      dev.recommended_max_working_set);
+    const runtime::Assessment a =
+        runtime::assess(*cfg->plan, resolved, dev, reg, ledger);
+    if (a.status != runtime::Assessment::Status::kEligible ||
+        !a.plan.has_value()) {
+      return internal::fail(
+          Stage::kPlanning, ErrorCode::kInconsistent,
+          a.reasons.empty() ? "assess failed" : a.reasons.front().message);
+    }
+    auto res = ledger.reserve(*a.plan);
+    if (!res) return std::unexpected(res.error());
+    auto prep = runtime::prepare(resolved, *a.plan, std::move(*res),
+                                 *metal_impl, store, stop.get_token());
+    if (!prep) return std::unexpected(prep.error());
+
+    auto cap = std::make_unique<FullModelCapture>();
+    metal::MetalExecutorOptions eopts{};
+    eopts.capture_sink = metal::SegmentCaptureSink{
+        .ctx = cap.get(),
+        .on_capture = &FullModelCapture::on_capture,
+    };
+    auto runner = metal::MetalPredictionRunner::create(*prep, eopts);
+    if (!runner) return std::unexpected(runner.error());
+
+    return PreparedFullModel{
+        .plan_id = std::string(cfg->plan->plan_id()),
+        .reused_plan = cfg->reused_plan,
+        .prepared = std::move(*prep),
+        .runner = std::move(*runner),
+        .cap = std::move(cap),
+    };
+  };
+
+  // Parse token list from --long-decode-tokens-file, or tokenize a default
+  // prompt if omitted (also exporting standalone vs fused parity check).
+  std::vector<std::uint32_t> tokens;
+  if (!opt.long_decode_tokens_file.empty()) {
+    std::ifstream tf(opt.long_decode_tokens_file);
+    if (!tf) {
+      std::cerr << "failed to open --long-decode-tokens-file: "
+                << opt.long_decode_tokens_file << "\n";
+      return 1;
+    }
+    const std::string raw((std::istreambuf_iterator<char>(tf)), {});
+    std::string_view sv(raw);
+    if (const std::size_t kp = sv.find("\"tokens\"");
+        kp != std::string_view::npos) {
+      const std::size_t lb = sv.find('[', kp);
+      const std::size_t rb = (lb != std::string_view::npos)
+                                 ? sv.find(']', lb)
+                                 : std::string_view::npos;
+      if (lb == std::string_view::npos || rb == std::string_view::npos) {
+        std::cerr << "malformed JSON tokens array\n";
+        return 1;
+      }
+      sv = sv.substr(lb + 1, rb - lb - 1);
+    }
+    for (std::size_t i = 0; i < sv.size();) {
+      while (i < sv.size() &&
+             !std::isdigit(static_cast<unsigned char>(sv[i]))) {
+        ++i;
+      }
+      if (i >= sv.size()) break;
+      std::uint64_t val = 0;
+      while (i < sv.size() && std::isdigit(static_cast<unsigned char>(sv[i]))) {
+        val = val * 10ULL + static_cast<std::uint64_t>(sv[i] - '0');
+        ++i;
+      }
+      if (val >= resolved.vocabulary_size) {
+        std::cerr << "token ID out of vocab range: " << val << "\n";
+        return 1;
+      }
+      tokens.push_back(static_cast<std::uint32_t>(val));
+    }
+  } else {
+    tokenizer::PromptMessage msg{};
+    msg.role = tokenizer::MessageRole::kUser;
+    msg.content =
+        "The architectural contract for Metal 4 full-model inference separates "
+        "prefill chunking from first-token projection and single-submission "
+        "decode steps.";
+    const tokenizer::PromptMessage msgs[1] = {msg};
+    std::vector<std::uint32_t> buf(512);
+    auto scratch = prepared_tok->create_scratch();
+    auto enc = prepared_tok->encode_prompt(msgs, tokenizer::PromptOptions{},
+                                           scratch, buf);
+    if (!enc) {
+      std::cerr << "encode_prompt failed: " << enc.error().detail.view()
+                << "\n";
+      return 1;
+    }
+    tokens.assign(enc->token_ids.begin(), enc->token_ids.end());
+  }
+  if (tokens.size() < 2U) {
+    std::cerr << "full-model requires at least 2 tokens\n";
+    return 1;
+  }
+
+  const auto n_total = static_cast<std::uint32_t>(tokens.size());
+  const std::uint32_t decode_tail =
+      std::min<std::uint32_t>(opt.decode_tail, n_total - 2U);
+  const std::uint32_t n_prefill = n_total - 1U - decode_tail;
+  const std::uint32_t max_ctx = std::max<std::uint32_t>(4608U, n_total + 512U);
+  const std::uint32_t total_pages = (n_total + 15U) / 16U;
+  std::vector<std::uint32_t> all_pages(total_pages);
+  for (std::uint32_t p = 0; p < total_pages; ++p) all_pages[p] = p;
+
+  auto export_one =
+      [&](const std::string& case_name, const std::string& path_name,
+          metal::AttentionDecodeMode dec_mode, std::uint32_t split_parts,
+          metal::OutputNormMode norm_mode) -> bool {
+    auto pm = prepare_runner(PrepareFullArgs{.dec_mode = dec_mode,
+                                             .split_parts = split_parts,
+                                             .norm_mode = norm_mode,
+                                             .max_context = max_ctx,
+                                             .cache_budget = 2ULL << 30U});
+    if (!pm) {
+      std::cerr << case_name << " prepare failed: " << pm.error().detail.view()
+                << "\n";
+      return false;
+    }
+
+    const fs::path dir = opt.export_dir / case_name;
+    fs::create_directories(dir);
+    std::ofstream logits_out(dir / "native_logits_f32.bin",
+                             std::ios::binary | std::ios::trunc);
+    if (!logits_out) {
+      std::cerr << "failed to open logits output file in " << dir << "\n";
+      return false;
+    }
+
+    std::vector<std::uint32_t> positions;
+    std::vector<std::string> phases;
+    std::vector<std::uint32_t> gpu_selected_ids;
+    const std::uint32_t expected_rows = 1U + (n_total - n_prefill);
+    positions.reserve(expected_rows);
+    phases.reserve(expected_rows);
+    gpu_selected_ids.reserve(expected_rows);
+
+    metal::HandoffRowLease handoff;
+    std::uint64_t pt_ver = 1;
+    for (std::uint32_t start = 0; start < n_prefill; start += 128U) {
+      const std::uint32_t len =
+          std::min<std::uint32_t>(128U, n_prefill - start);
+      const bool is_final = (start + len == n_prefill);
+      const std::uint32_t pages_needed = (start + len + 15U) / 16U;
+      metal::PredictionPrefillRow r{};
+      r.turn_id = 1;
+      r.slot_index = 0;
+      r.backing_id = 1;
+      r.start_position = start;
+      r.valid_tokens = len;
+      r.padded_tokens = len;
+      r.is_final_chunk = is_final;
+      r.page_table = std::span(all_pages.data(), pages_needed);
+      r.page_table_version = pt_ver++;
+      r.input_tokens = std::span(tokens.data() + start, len);
+      r.handoff_out = is_final ? &handoff : nullptr;
+      metal::PredictionRowResult pr_out{};
+      auto pr =
+          pm->runner->prefill_chunk(std::span(&r, 1), std::span(&pr_out, 1));
+      if (!pr || pr_out.has_error) {
+        std::cerr << case_name << " prefill_chunk failed at start=" << start
+                  << ": " << (pr ? "row error" : pr.error().detail.view())
+                  << "\n";
+        return false;
+      }
+    }
+    if (!handoff) {
+      std::cerr << case_name << " final prefill did not yield handoff lease\n";
+      return false;
+    }
+
+    auto record_step = [&](std::uint32_t pos, const char* phase_label,
+                           std::uint32_t returned_token_id) -> bool {
+      const std::scoped_lock lock(pm->cap->mu);
+      if (pm->cap->capture_failed ||
+          pm->cap->vocab_size != resolved.vocabulary_size ||
+          pm->cap->raw_logits_f32.size() != resolved.vocabulary_size) {
+        std::cerr << case_name << " capture mismatch at pos=" << pos
+                  << " captured=" << pm->cap->raw_logits_f32.size()
+                  << " vocab=" << resolved.vocabulary_size << "\n";
+        return false;
+      }
+      for (float v : pm->cap->raw_logits_f32) {
+        if (!std::isfinite(v)) {
+          std::cerr << case_name << " non-finite native logit at pos=" << pos
+                    << "\n";
+          return false;
+        }
+      }
+      const std::uint32_t expected_greedy =
+          lowest_id_argmax(pm->cap->raw_logits_f32);
+      if (returned_token_id != expected_greedy) {
+        std::cerr << case_name << " native GPU greedy mismatch at pos=" << pos
+                  << ": gpu=" << returned_token_id
+                  << " argmax=" << expected_greedy << "\n";
+        return false;
+      }
+      logits_out.write(
+          reinterpret_cast<const char*>(pm->cap->raw_logits_f32.data()),
+          static_cast<std::streamsize>(pm->cap->raw_logits_f32.size() *
+                                       sizeof(float)));
+      if (!logits_out) return false;
+      positions.push_back(pos);
+      phases.emplace_back(phase_label);
+      gpu_selected_ids.push_back(returned_token_id);
+      return true;
+    };
+
+    // Separate first-token projection + greedy selection submission.
+    {
+      inference::ResolvedSamplingPolicy greedy{};
+      greedy.temperature = 0.0F;
+      metal::PredictionSampleRow sr{};
+      sr.turn_id = 1;
+      sr.slot_index = 0;
+      sr.handoff_row = &handoff;
+      sr.sampling = greedy;
+      metal::PredictionRowResult sr_out{};
+      auto res = pm->runner->project_and_sample(std::span(&sr, 1),
+                                                std::span(&sr_out, 1));
+      if (!res || sr_out.has_error || !sr_out.produced_token) {
+        std::cerr << case_name << " project_and_sample failed: "
+                  << (res ? "row error" : res.error().detail.view()) << "\n";
+        return false;
+      }
+      if (!record_step(n_prefill - 1U, "prefill_first_prediction",
+                       sr_out.selected_token_id)) {
+        return false;
+      }
+      handoff.release();
+    }
+
+    // Real single-submission decode steps consuming ground-truth tokens.
+    for (std::uint32_t pos = n_prefill; pos < n_total; ++pos) {
+      const std::uint32_t pages_needed = (pos + 1U + 15U) / 16U;
+      inference::ResolvedSamplingPolicy greedy{};
+      greedy.temperature = 0.0F;
+      metal::PredictionDecodeRow dr{};
+      dr.turn_id = 1;
+      dr.slot_index = 0;
+      dr.backing_id = 1;
+      dr.start_position = pos;
+      dr.input_token = tokens[pos];
+      dr.page_table = std::span(all_pages.data(), pages_needed);
+      dr.page_table_version = pt_ver++;
+      dr.sampling = greedy;
+      metal::PredictionRowResult dr_out{};
+      auto res =
+          pm->runner->decode_step(std::span(&dr, 1), std::span(&dr_out, 1));
+      if (!res || dr_out.has_error || !dr_out.produced_token) {
+        std::cerr << case_name << " decode_step failed at pos=" << pos << ": "
+                  << (res ? "row error" : res.error().detail.view()) << "\n";
+        return false;
+      }
+      if (!record_step(pos, "decode", dr_out.selected_token_id)) {
+        return false;
+      }
+    }
+    logits_out.close();
+
+    std::ofstream mf(dir / "meta.json");
+    mf << "{\"case\":\"" << case_name << "\",\"kind\":\"full_model_native\","
+       << "\"attention_path\":\"" << path_name << "\","
+       << "\"output_norm_mode\":\"" << metal::output_norm_mode_name(norm_mode)
+       << "\","
+       << "\"layers\":" << resolved.layers.size() << ","
+       << "\"vocab_size\":" << resolved.vocabulary_size << ","
+       << "\"n_total\":" << n_total << ","
+       << "\"n_prefill\":" << n_prefill << ","
+       << "\"decode_tail\":" << decode_tail << ","
+       << "\"row_count\":" << positions.size() << ","
+       << "\"reused_plan\":" << (pm->reused_plan ? "true" : "false") << ","
+       << "\"positions\":" << format_u32_list(positions) << ","
+       << "\"phases\":[";
+    for (std::size_t i = 0; i < phases.size(); ++i) {
+      if (i > 0) mf << ",";
+      mf << "\"" << phases[i] << "\"";
+    }
+    mf << "],\"gpu_selected_token_ids\":" << format_u32_list(gpu_selected_ids)
+       << ",\"tokens\":" << format_u32_list(tokens) << "}\n";
+    return static_cast<bool>(mf);
+  };
+
+  const bool run_single = opt.paths_filter.empty() ||
+                          opt.paths_filter.find("single") != std::string::npos;
+  const bool run_split = opt.paths_filter.empty() ||
+                         opt.paths_filter.find("split_kv") != std::string::npos;
+
+  std::uint32_t exported = 0;
+  if (run_single) {
+    if (!export_one("full_model_native_single", "single",
+                    metal::AttentionDecodeMode::kSinglePass, 0,
+                    opt.output_norm_mode)) {
+      return 1;
+    }
+    ++exported;
+  }
+  if (run_split) {
+    if (!export_one("full_model_native_split_kv", "split_kv",
+                    metal::AttentionDecodeMode::kSplitKv, 16,
+                    opt.output_norm_mode)) {
+      return 1;
+    }
+    ++exported;
+  }
+
+  std::cout << "full_model_oracle_suite: exported " << exported << " paths ("
+            << (1U + (n_total - n_prefill)) << " rows each) to "
+            << opt.export_dir << "\n";
+  return 0;
+}
+
+int run_sampling_oracle_suite(
+    const Options& opt, const models::ModelStore& store,
+    const models::ResolvedModel& resolved,
+    const runtime::DeviceCapabilities& dev,
+    const std::shared_ptr<const tokenizer::PreparedTokenizer>& prepared_tok) {
+  if (opt.export_dir.empty()) {
+    std::cerr << "sampling-oracle requires --export-dir\n";
+    return 1;
+  }
+  fs::create_directories(opt.export_dir);
+
+  struct SamplingCapture {
+    std::mutex mu;
+    std::uint32_t vocab_size = 0;
+    std::vector<float> raw_logits_f32;
+    bool capture_failed = false;
+
+    static void on_capture(void* ctx,
+                           const metal::SegmentCaptureView& view) noexcept {
+      auto* self = static_cast<SamplingCapture*>(ctx);
+      try {
+        const std::scoped_lock lock(self->mu);
+        self->vocab_size = view.vocab_size;
+        self->raw_logits_f32.assign(view.raw_logits_f32.begin(),
+                                    view.raw_logits_f32.end());
+      } catch (...) {
+        self->capture_failed = true;
+      }
+    }
+  };
+
+  auto make_runner = [&](metal::SamplingKernelMode sampling_mode,
+                         bool capture_logits, SamplingCapture& cap)
+      -> Result<std::pair<std::shared_ptr<const runtime::PreparedModel>,
+                          std::shared_ptr<metal::MetalPredictionRunner>>> {
+    metal::MetalExecutionOptions exec_opts{};
+    exec_opts.execution_scope = metal::ExecutionScope::kFullModel;
+    exec_opts.output_norm_mode = metal::OutputNormMode::kDefault;
+    exec_opts.sampling_kernel_mode = sampling_mode;
+    exec_opts.kv_cache_encoding = Encoding::kBF16;
+    exec_opts.kv_cache_access = runtime::CacheStorageAccess::kPrivateGpu;
+    exec_opts.enable_retained_logits = true;
+    exec_opts.max_retained_logits_slots = 8;
+    exec_opts.capture_full_model_logits = capture_logits;
+
+    auto metal_impl = metal::make_metal_execution(exec_opts);
+    runtime::ExecutionRegistry reg;
+    reg.add(metal_impl);
+
+    runtime::WorkloadSettings settings{};
+    settings.worker_limit = 16;
+    settings.reserved_sessions = 16;
+    settings.max_batch_tokens = 128;
+    settings.max_context_tokens = 256;
+    settings.cache_budget_bytes = 1024ULL << 20U;
+    settings.ane_prefill = runtime::AnePrefillPolicy::kDisabled;
+    settings.diagnostic_mode = true;
+
+    const std::stop_source stop;
+    auto cfg =
+        runtime::configure_model(store, resolved, dev, reg, settings,
+                                 stop.get_token(), prepared_tok->resources());
+    if (!cfg || !cfg->plan.has_value()) {
+      return internal::fail(
+          Stage::kPlanning, ErrorCode::kInconsistent,
+          cfg ? cfg->readiness.detail : std::string(cfg.error().detail.view()));
+    }
+    runtime::ReservationLedger ledger(dev.unified_memory_bytes,
+                                      dev.recommended_max_working_set);
+    const runtime::Assessment a =
+        runtime::assess(*cfg->plan, resolved, dev, reg, ledger);
+    if (a.status != runtime::Assessment::Status::kEligible ||
+        !a.plan.has_value()) {
+      return internal::fail(Stage::kPlanning, ErrorCode::kInconsistent,
+                            "assess failed");
+    }
+    auto res = ledger.reserve(*a.plan);
+    if (!res) return std::unexpected(res.error());
+    auto prep = runtime::prepare(resolved, *a.plan, std::move(*res),
+                                 *metal_impl, store, stop.get_token());
+    if (!prep) return std::unexpected(prep.error());
+
+    metal::MetalExecutorOptions eopts{};
+    if (capture_logits) {
+      eopts.capture_sink = metal::SegmentCaptureSink{
+          .ctx = &cap,
+          .on_capture = &SamplingCapture::on_capture,
+      };
+    }
+    auto runner = metal::MetalPredictionRunner::create(*prep, eopts);
+    if (!runner) return std::unexpected(runner.error());
+    return std::make_pair(std::move(*prep), std::move(*runner));
+  };
+
+  const std::array<std::string_view, 4> prompts = {
+      "In a distant galaxy, the spacecraft approached the glowing nebula and",
+      "def fibonacci(n: int) -> int:\n    if n <= 1:\n        return",
+      "The capital of France is Paris, and the capital of Japan is",
+      "Given a sequence of independent uniform random variables in (0, 1), "
+      "the probability that",
+  };
+
+  std::array<std::vector<std::uint32_t>, 4> encoded_prompts;
+  auto tok_scratch = prepared_tok->create_scratch();
+  std::vector<std::uint32_t> tok_buf(256);
+  for (std::size_t i = 0; i < 4; ++i) {
+    auto enc = prepared_tok->encode_ordinary(prompts[i], tok_scratch, tok_buf);
+    if (!enc || *enc == 0U) {
+      std::cerr << "failed to encode sampling prompt " << i << "\n";
+      return 1;
+    }
+    encoded_prompts[i].assign(
+        tok_buf.begin(), tok_buf.begin() + static_cast<std::ptrdiff_t>(*enc));
+  }
+
+  // Capture 4 real native FP32 logit vectors and retain them under BOTH
+  // kDefault and kGeneralOnly runners so every sampling check operates on the
+  // exact same real Qwen3-0.6B FP32 logits.
+  struct ModeRun {
+    std::string mode_name;
+    metal::SamplingKernelMode mode;
+    SamplingCapture cap;
+    std::shared_ptr<const runtime::PreparedModel> prepared;
+    std::shared_ptr<metal::MetalPredictionRunner> runner;
+    std::array<metal::RetainedLogitsLease, 4> retained;
+    std::vector<float> logits_4xV;
+  };
+
+  std::array<ModeRun, 2> modes{};
+  modes[0].mode_name = "default";
+  modes[0].mode = metal::SamplingKernelMode::kDefault;
+  modes[1].mode_name = "general_only";
+  modes[1].mode = metal::SamplingKernelMode::kGeneralOnly;
+
+  const std::size_t vocab = resolved.vocabulary_size;
+  for (ModeRun& mr : modes) {
+    auto r = make_runner(mr.mode, true, mr.cap);
+    if (!r) {
+      std::cerr << "sampling runner create (" << mr.mode_name
+                << ") failed: " << r.error().detail.view() << "\n";
+      return 1;
+    }
+    mr.prepared = std::move(r->first);
+    mr.runner = std::move(r->second);
+    mr.logits_4xV.resize(4U * vocab);
+
+    for (std::uint32_t p = 0; p < 4U; ++p) {
+      const auto& toks = encoded_prompts[p];
+      const auto n = static_cast<std::uint32_t>(toks.size());
+      const std::uint32_t pages_needed = (n + 15U) / 16U;
+      std::vector<std::uint32_t> pages(pages_needed);
+      for (std::uint32_t k = 0; k < pages_needed; ++k) {
+        pages[k] = p * 8U + k;
+      }
+      metal::HandoffRowLease handoff;
+      metal::PredictionPrefillRow pr{};
+      pr.turn_id = p + 1U;
+      pr.slot_index = p;
+      pr.backing_id = p + 1U;
+      pr.start_position = 0;
+      pr.valid_tokens = n;
+      pr.padded_tokens = n;
+      pr.is_final_chunk = true;
+      pr.page_table = pages;
+      pr.page_table_version = 1;
+      pr.input_tokens = toks;
+      pr.handoff_out = &handoff;
+      metal::PredictionRowResult pre_out{};
+      auto pre_res =
+          mr.runner->prefill_chunk(std::span(&pr, 1), std::span(&pre_out, 1));
+      if (!pre_res || pre_out.has_error || !handoff) {
+        std::cerr << "sampling prefill failed for prompt " << p << "\n";
+        return 1;
+      }
+
+      inference::ResolvedSamplingPolicy greedy{};
+      greedy.temperature = 0.0F;
+      metal::PredictionSampleRow sr{};
+      sr.turn_id = p + 1U;
+      sr.slot_index = p;
+      sr.handoff_row = &handoff;
+      sr.sampling = greedy;
+      sr.retain_logits_out = &mr.retained[p];
+      metal::PredictionRowResult s_out{};
+      auto s_res = mr.runner->project_and_sample(std::span(&sr, 1),
+                                                 std::span(&s_out, 1));
+      if (!s_res || s_out.has_error || !mr.retained[p]) {
+        std::cerr << "sampling initial retain failed for prompt " << p << "\n";
+        return 1;
+      }
+      const std::scoped_lock lock(mr.cap.mu);
+      if (mr.cap.capture_failed || mr.cap.raw_logits_f32.size() != vocab) {
+        std::cerr << "sampling logits capture mismatch for prompt " << p
+                  << "\n";
+        return 1;
+      }
+      std::copy(mr.cap.raw_logits_f32.begin(), mr.cap.raw_logits_f32.end(),
+                mr.logits_4xV.begin() + static_cast<std::ptrdiff_t>(p * vocab));
+    }
+  }
+
+  // Verify the captured native FP32 logits are bit-identical between the
+  // default and general_only runners before running sampling checks.
+  if (modes[0].logits_4xV != modes[1].logits_4xV) {
+    std::cerr << "native FP32 logits differed between default and general_only "
+                 "runners\n";
+    return 1;
+  }
+  {
+    std::ofstream out(opt.export_dir / "raw_logits_f32.bin",
+                      std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(modes[0].logits_4xV.data()),
+              static_cast<std::streamsize>(modes[0].logits_4xV.size() *
+                                           sizeof(float)));
+    if (!out) {
+      std::cerr << "failed to write raw_logits_f32.bin\n";
+      return 1;
+    }
+  }
+
+  struct DetCase {
+    std::string name;
+    float temperature = 0.0F;
+    std::uint32_t top_k = 0;
+    float top_p = 1.0F;
+    std::uint64_t base_seed = 1000;
+    std::uint64_t gen_idx = 0;
+  };
+  const std::vector<DetCase> det_cases = {
+      {"greedy", 0.0F, 0U, 1.0F, 100ULL, 0ULL},
+      {"temp_only_08", 0.8F, 0U, 1.0F, 200ULL, 0ULL},
+      {"temp_only_12_gen7", 1.2F, 0U, 1.0F, 200ULL, 7ULL},
+      {"topk_1", 0.8F, 1U, 1.0F, 300ULL, 0ULL},
+      {"topk_7", 0.8F, 7U, 1.0F, 400ULL, 1ULL},
+      {"topk_20", 0.7F, 20U, 1.0F, 500ULL, 2ULL},
+      {"topk_20_topp_095_qwen_default", 0.6F, 20U, 0.95F, 600ULL, 3ULL},
+      {"topk_33", 0.8F, 33U, 1.0F, 700ULL, 4ULL},
+      {"topk_64", 0.8F, 64U, 1.0F, 800ULL, 5ULL},
+      {"topk_64_topp_092", 0.8F, 64U, 0.92F, 900ULL, 6ULL},
+      {"topk_100_general", 0.8F, 100U, 1.0F, 1000ULL, 0ULL},
+      {"topp_090_general", 0.8F, 0U, 0.90F, 1100ULL, 1ULL},
+      {"topp_tiny_0001_cutoff", 0.8F, 0U, 0.001F, 1200ULL, 2ULL},
+  };
+
+  struct DistCase {
+    std::string name;
+    std::uint32_t prompt_idx = 0;
+    float temperature = 1.0F;
+    std::uint32_t top_k = 0;
+    float top_p = 1.0F;
+    std::uint64_t seed_start = 50000;
+    std::uint32_t draws = 2000;
+  };
+  const std::vector<DistCase> dist_cases = {
+      {"dist_temp_only_p0", 0U, 1.0F, 0U, 1.0F, 50000ULL, 2000U},
+      {"dist_temp_only_p1", 1U, 1.0F, 0U, 1.0F, 60000ULL, 2000U},
+      {"dist_temp_only_p3_t14", 3U, 1.4F, 0U, 1.0F, 65000ULL, 2000U},
+      {"dist_topk_20_p1_t14", 1U, 1.4F, 20U, 1.0F, 70000ULL, 2000U},
+      {"dist_topk_20_topp_095_p3_t14", 3U, 1.4F, 20U, 0.95F, 80000ULL, 2000U},
+      {"dist_topk_64_topp_092_p3_t15", 3U, 1.5F, 64U, 0.92F, 90000ULL, 2000U},
+      {"dist_topp_090_p3_t15", 3U, 1.5F, 0U, 0.90F, 100000ULL, 2000U},
+  };
+
+  auto json_u32_vec = [](const std::vector<std::uint32_t>& v) {
+    std::string s = "[";
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      if (i > 0) s += ",";
+      s += std::to_string(v[i]);
+    }
+    s += "]";
+    return s;
+  };
+
+  std::ofstream jf(opt.export_dir / "sampling_results.json");
+  jf << "{\n  \"vocab_size\": " << vocab << ",\n  \"num_prompts\": 4,\n";
+  jf << "  \"deterministic\": [\n";
+
+  bool first_det = true;
+  for (const DetCase& dc : det_cases) {
+    for (ModeRun& mr : modes) {
+      // Single-row (M=1) for each of the 4 prompts.
+      std::vector<std::uint32_t> single_ids(4);
+      for (std::uint32_t p = 0; p < 4U; ++p) {
+        inference::ResolvedSamplingPolicy pol{};
+        pol.temperature = dc.temperature;
+        pol.top_k = dc.top_k;
+        pol.top_p = dc.top_p;
+        pol.seed = dc.base_seed + p;
+        pol.generation_index = dc.gen_idx;
+        metal::PredictionSampleRow sr{};
+        sr.turn_id = p + 1U;
+        sr.slot_index = p;
+        sr.retained_logits = &mr.retained[p];
+        sr.sampling = pol;
+        metal::PredictionRowResult sr_out{};
+        auto res = mr.runner->project_and_sample(std::span(&sr, 1),
+                                                 std::span(&sr_out, 1));
+        if (!res || sr_out.has_error) {
+          std::cerr << "det single failed: " << dc.name << " " << mr.mode_name
+                    << "\n";
+          return 1;
+        }
+        single_ids[p] = sr_out.selected_token_id;
+      }
+
+      // Batched (M=4) forward order [0, 1, 2, 3].
+      std::array<metal::PredictionSampleRow, 4> batch_fwd{};
+      for (std::uint32_t p = 0; p < 4U; ++p) {
+        inference::ResolvedSamplingPolicy pol{};
+        pol.temperature = dc.temperature;
+        pol.top_k = dc.top_k;
+        pol.top_p = dc.top_p;
+        pol.seed = dc.base_seed + p;
+        pol.generation_index = dc.gen_idx;
+        batch_fwd[p].turn_id = p + 1U;
+        batch_fwd[p].slot_index = p;
+        batch_fwd[p].retained_logits = &mr.retained[p];
+        batch_fwd[p].sampling = pol;
+      }
+      std::array<metal::PredictionRowResult, 4> fwd_out{};
+      auto fwd_res = mr.runner->project_and_sample(batch_fwd, fwd_out);
+      if (!fwd_res) {
+        std::cerr << "det batch_fwd failed: " << dc.name << "\n";
+        return 1;
+      }
+      std::vector<std::uint32_t> batch_fwd_ids(4);
+      for (std::size_t p = 0; p < 4; ++p) {
+        batch_fwd_ids[p] = fwd_out[p].selected_token_id;
+      }
+
+      // Batched (M=4) reversed order [3, 2, 1, 0].
+      std::array<metal::PredictionSampleRow, 4> batch_rev = {
+          batch_fwd[3], batch_fwd[2], batch_fwd[1], batch_fwd[0]};
+      std::array<metal::PredictionRowResult, 4> rev_out{};
+      auto rev_res = mr.runner->project_and_sample(batch_rev, rev_out);
+      if (!rev_res) {
+        std::cerr << "det batch_rev failed: " << dc.name << "\n";
+        return 1;
+      }
+      std::vector<std::uint32_t> batch_rev_ids_by_prompt(4);
+      for (std::size_t i = 0; i < 4; ++i) {
+        batch_rev_ids_by_prompt[3U - i] = rev_out[i].selected_token_id;
+      }
+
+      if (!first_det) jf << ",\n";
+      first_det = false;
+      jf << "    {\"name\":\"" << dc.name << "\",\"mode\":\"" << mr.mode_name
+         << "\",\"temperature\":" << dc.temperature << ",\"top_k\":" << dc.top_k
+         << ",\"top_p\":" << dc.top_p << ",\"base_seed\":" << dc.base_seed
+         << ",\"generation_index\":" << dc.gen_idx
+         << ",\"single_ids\":" << json_u32_vec(single_ids)
+         << ",\"batch_fwd_ids\":" << json_u32_vec(batch_fwd_ids)
+         << ",\"batch_rev_ids\":" << json_u32_vec(batch_rev_ids_by_prompt)
+         << "}";
+    }
+  }
+  jf << "\n  ],\n";
+
+  // Mixed-policy batch check (4 distinct policies in one submission, forward
+  // and reversed).
+  jf << "  \"mixed_batch\": [\n";
+  bool first_mix = true;
+  const std::array<inference::ResolvedSamplingPolicy, 4> mix_pols = {{
+      {.temperature = 0.0F,
+       .top_k = 0U,
+       .top_p = 1.0F,
+       .seed = 2001ULL,
+       .generation_index = 0ULL},
+      {.temperature = 0.6F,
+       .top_k = 20U,
+       .top_p = 0.95F,
+       .seed = 2002ULL,
+       .generation_index = 1ULL},
+      {.temperature = 0.8F,
+       .top_k = 64U,
+       .top_p = 0.92F,
+       .seed = 2003ULL,
+       .generation_index = 2ULL},
+      {.temperature = 0.8F,
+       .top_k = 0U,
+       .top_p = 0.90F,
+       .seed = 2004ULL,
+       .generation_index = 3ULL},
+  }};
+  for (ModeRun& mr : modes) {
+    std::array<metal::PredictionSampleRow, 4> rows_fwd{};
+    for (std::uint32_t p = 0; p < 4U; ++p) {
+      rows_fwd[p].turn_id = 100U + p;
+      rows_fwd[p].slot_index = p;
+      rows_fwd[p].retained_logits = &mr.retained[p];
+      rows_fwd[p].sampling = mix_pols[p];
+    }
+    std::array<metal::PredictionRowResult, 4> fwd_out{};
+    auto fwd_res = mr.runner->project_and_sample(rows_fwd, fwd_out);
+    std::array<metal::PredictionSampleRow, 4> rows_rev = {
+        rows_fwd[3], rows_fwd[2], rows_fwd[1], rows_fwd[0]};
+    std::array<metal::PredictionRowResult, 4> rev_out{};
+    auto rev_res = mr.runner->project_and_sample(rows_rev, rev_out);
+    if (!fwd_res || !rev_res) {
+      std::cerr << "mixed batch failed for " << mr.mode_name << "\n";
+      return 1;
+    }
+    std::vector<std::uint32_t> fwd_ids(4), rev_ids(4);
+    for (std::size_t i = 0; i < 4; ++i) {
+      fwd_ids[i] = fwd_out[i].selected_token_id;
+      rev_ids[3U - i] = rev_out[i].selected_token_id;
+    }
+    if (!first_mix) jf << ",\n";
+    first_mix = false;
+    jf << "    {\"mode\":\"" << mr.mode_name
+       << "\",\"fwd_ids\":" << json_u32_vec(fwd_ids)
+       << ",\"rev_ids\":" << json_u32_vec(rev_ids) << "}";
+  }
+  jf << "\n  ],\n";
+
+  // Stochastic distribution batches (2000 seeds per distribution in batches
+  // of 16 using retained logits so zero vocab projections occur).
+  jf << "  \"distributions\": [\n";
+  bool first_dist = true;
+  for (const DistCase& dc : dist_cases) {
+    for (ModeRun& mr : modes) {
+      std::vector<std::uint32_t> samples;
+      samples.reserve(dc.draws);
+      const std::uint32_t batch_cap = std::max<std::uint32_t>(
+          1U,
+          std::min<std::uint32_t>(16U, mr.prepared->plan().max_sequences()));
+      for (std::uint32_t base = 0; base < dc.draws; base += batch_cap) {
+        const std::uint32_t chunk =
+            std::min<std::uint32_t>(batch_cap, dc.draws - base);
+        std::vector<metal::PredictionSampleRow> rows(chunk);
+        for (std::uint32_t j = 0; j < chunk; ++j) {
+          inference::ResolvedSamplingPolicy pol{};
+          pol.temperature = dc.temperature;
+          pol.top_k = dc.top_k;
+          pol.top_p = dc.top_p;
+          pol.seed = dc.seed_start + base + j;
+          pol.generation_index = 0ULL;
+          rows[j].turn_id = static_cast<std::uint64_t>(base) +
+                            static_cast<std::uint64_t>(j) + 1ULL;
+          rows[j].slot_index = j;
+          rows[j].retained_logits = &mr.retained[dc.prompt_idx];
+          rows[j].sampling = pol;
+        }
+        std::vector<metal::PredictionRowResult> out_rows(chunk);
+        auto res = mr.runner->project_and_sample(rows, out_rows);
+        if (!res) {
+          std::cerr << "dist batch failed: " << dc.name << " " << mr.mode_name
+                    << ": " << res.error().detail.view() << "\n";
+          return 1;
+        }
+        for (const auto& rr : out_rows) {
+          if (rr.has_error || !rr.produced_token) {
+            std::cerr << "dist row error: " << dc.name << "\n";
+            return 1;
+          }
+          samples.push_back(rr.selected_token_id);
+        }
+      }
+      if (!first_dist) jf << ",\n";
+      first_dist = false;
+      jf << "    {\"name\":\"" << dc.name << "\",\"mode\":\"" << mr.mode_name
+         << "\",\"prompt_idx\":" << dc.prompt_idx
+         << ",\"temperature\":" << dc.temperature << ",\"top_k\":" << dc.top_k
+         << ",\"top_p\":" << dc.top_p << ",\"seed_start\":" << dc.seed_start
+         << ",\"draws\":" << dc.draws
+         << ",\"samples\":" << json_u32_vec(samples) << "}";
+    }
+  }
+  jf << "\n  ]\n}\n";
+  if (!jf) {
+    std::cerr << "failed to write sampling_results.json\n";
+    return 1;
+  }
+
+  std::cout << "sampling_oracle_suite: exported 4x" << vocab << " FP32 logits, "
+            << det_cases.size() << " deterministic cases, and "
+            << dist_cases.size()
+            << "x2000 distribution draws (default + general_only) to "
             << opt.export_dir << "\n";
   return 0;
 }

@@ -621,6 +621,9 @@ struct GenerationOptions {
   // reaches that exact processed position (within GPU checkpoint budget).
   // Periodic page-boundary snapshots are never taken.
   std::optional<std::uint64_t> known_branch_point = std::nullopt;
+  // Per-request sampling overrides resolved once at admission against the
+  // model's `GenerationDefaultsSpec`.
+  SamplingOptions sampling{};
 };
 
 // Terminal result backed by an owning GenerationRequest lease.
@@ -689,11 +692,14 @@ struct SessionOptions {
 //    `host_storage_requirements().total_host_bytes` are rejected before
 //    allocating engine pools.
 //  - At most one live `InferenceEngine` may bind a given `PreparedModel` at a
-//    time so host pools and reserved session capacity are never duplicated or
-//    double-spent against one reservation. Attempting to bind a second engine
-//    fails with transient `ErrorCode::kBusy` without affecting the bound
-//    engine, its sessions, or ledger balances; rebinding succeeds once the
-//    prior engine and all handles retaining it are destroyed.
+//    time, and binding is mutually exclusive with active direct-runner work or
+//    live runner leases (`HandoffRowLease` / `RetainedLogitsLease`) on the same
+//    `PreparedModel` so host pools, KV cache pages, handoff rows, and retained
+//    logits are never duplicated or overwritten across incompatible owners.
+//    Attempting to bind while another engine or active runner use holds the
+//    model fails with transient `ErrorCode::kBusy` without affecting existing
+//    readers, sessions, or ledger balances; rebinding succeeds once the prior
+//    owner and its live leases are released.
 struct EngineConfig {
   models::ResolvedModel model;
   std::shared_ptr<const tokenizer::PreparedTokenizer> tokenizer;

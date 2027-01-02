@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <iterator>
 #include <string>
 #include <variant>
 
@@ -102,22 +103,29 @@ TEST_P(Qwen3AdapterTest, ResolvesEveryRole) {
 TEST_P(Qwen3AdapterTest, TiedHeadBindsEmbedding) {
   Qwen3Shape shape;
   shape.tied = true;
-  auto model = resolve(shape);
-  ASSERT_TRUE(model) << model.error().detail;
-  EXPECT_TRUE(model->output.tied_embedding);
-  const auto find_binding = [&](TensorRole role) {
-    return std::find_if(model->bindings.begin(), model->bindings.end(),
-                        [&](const auto& b) { return b.role == role; });
-  };
-  const auto head = find_binding(TensorRole::kOutputHead);
-  const auto emb = find_binding(TensorRole::kTokenEmbedding);
-  ASSERT_NE(head, model->bindings.end());
-  ASSERT_NE(emb, model->bindings.end());
-  EXPECT_EQ(head->tensor, emb->tensor);
-  if (!head->alias_of_binding.has_value()) {
-    GTEST_FAIL() << "missing alias_of_binding";
+  // Safetensors can include a redundant lm_head even with explicit tying.
+  // GGUF expresses the same relationship by omitting the output matrix.
+  for (bool duplicate : {false, true}) {
+    if (duplicate && GetParam()) continue;
+    shape.store_tied_head = duplicate;
+    auto model = resolve(shape);
+    ASSERT_TRUE(model) << model.error().detail;
+    EXPECT_TRUE(model->output.tied_embedding);
+    const auto find_binding = [&](TensorRole role) {
+      return std::find_if(model->bindings.begin(), model->bindings.end(),
+                          [&](const auto& b) { return b.role == role; });
+    };
+    const auto head = find_binding(TensorRole::kOutputHead);
+    const auto emb = find_binding(TensorRole::kTokenEmbedding);
+    ASSERT_NE(head, model->bindings.end());
+    ASSERT_NE(emb, model->bindings.end());
+    EXPECT_EQ(head->tensor, emb->tensor);
+    if (!head->alias_of_binding.has_value()) {
+      GTEST_FAIL() << "missing alias_of_binding";
+    }
+    EXPECT_EQ(*head->alias_of_binding, static_cast<std::uint32_t>(std::distance(
+                                           model->bindings.begin(), emb)));
   }
-  EXPECT_EQ(*head->alias_of_binding, 0U);
 }
 
 struct Mutation {
@@ -444,6 +452,90 @@ TEST(AdapterRegistryTest, NamesUnclaimedArchitecture) {
   ASSERT_FALSE(model);
   EXPECT_EQ(model.error().code, ErrorCode::kUnsupported);
   EXPECT_NE(model.error().detail.find("LlamaForCausalLM"), std::string::npos);
+}
+
+// Contract: Qwen3 adapter resolves generation_config.json sampling defaults
+// (do_sample, temperature, top_k, top_p) with provenance, leaves defaults
+// unset when generation_config.json is absent, and rejects out-of-range
+// generation_config.json values.
+TEST(Qwen3GenerationDefaultsTest,
+     ResolvesValidGenerationConfigAndRejectsInvalidValues) {
+  {
+    testing::TempDir dir;
+    const ModelStore store = testing::open_store(dir.path());
+    auto files = testing::qwen3_safetensors(Qwen3Shape{});
+    files.push_back(
+        {"generation_config.json",
+         testing::to_bytes("{\"do_sample\":true,\"temperature\":0.6,"
+                           "\"top_k\":20,\"top_p\":0.95}")});
+    auto artifact =
+        inspect(testing::publish_files(store, files), ParseLimits{});
+    ASSERT_TRUE(artifact) << artifact.error().detail;
+    auto model =
+        AdapterRegistry::default_adapters().resolve(artifact->description());
+    ASSERT_TRUE(model) << model.error().detail;
+    const auto& gd = model->generation_defaults;
+    if (!gd.do_sample.has_value() || !gd.temperature.has_value() ||
+        !gd.top_k.has_value() || !gd.top_p.has_value()) {
+      FAIL() << "expected all generation_defaults fields to be populated";
+    }
+    EXPECT_TRUE(gd.do_sample.value());
+    EXPECT_NEAR(gd.temperature.value(), 0.6, 1e-6);
+    EXPECT_EQ(gd.top_k.value(), 20U);
+    EXPECT_NEAR(gd.top_p.value(), 0.95, 1e-6);
+
+    auto has_prov = [&](std::string_view param, std::string_view src) {
+      for (const auto& p : model->config_provenance) {
+        if (p.parameter == param && p.origin == ConfigOrigin::kExplicit &&
+            p.source == src) {
+          return true;
+        }
+      }
+      return false;
+    };
+    EXPECT_TRUE(
+        has_prov("generation.do_sample", "generation_config.json:do_sample"));
+    EXPECT_TRUE(has_prov("generation.temperature",
+                         "generation_config.json:temperature"));
+    EXPECT_TRUE(has_prov("generation.top_k", "generation_config.json:top_k"));
+    EXPECT_TRUE(has_prov("generation.top_p", "generation_config.json:top_p"));
+  }
+  {
+    testing::TempDir dir;
+    const ModelStore store = testing::open_store(dir.path());
+    auto files = testing::qwen3_safetensors(Qwen3Shape{});
+    auto artifact =
+        inspect(testing::publish_files(store, files), ParseLimits{});
+    ASSERT_TRUE(artifact) << artifact.error().detail;
+    auto model =
+        AdapterRegistry::default_adapters().resolve(artifact->description());
+    ASSERT_TRUE(model) << model.error().detail;
+    EXPECT_FALSE(model->generation_defaults.do_sample.has_value());
+    EXPECT_FALSE(model->generation_defaults.temperature.has_value());
+    EXPECT_FALSE(model->generation_defaults.top_k.has_value());
+    EXPECT_FALSE(model->generation_defaults.top_p.has_value());
+    for (const auto& p : model->config_provenance) {
+      EXPECT_FALSE(p.parameter.starts_with("generation."))
+          << "unexpected generation provenance: " << p.parameter;
+    }
+  }
+  for (const std::string_view bad_cfg : {
+           std::string_view("{\"temperature\":-0.1}"),
+           std::string_view("{\"top_p\":0.0}"),
+           std::string_view("{\"top_p\":1.5}"),
+           std::string_view("{\"top_k\":-5}"),
+       }) {
+    testing::TempDir dir;
+    const ModelStore store = testing::open_store(dir.path());
+    auto files = testing::qwen3_safetensors(Qwen3Shape{});
+    files.push_back({"generation_config.json", testing::to_bytes(bad_cfg)});
+    auto artifact =
+        inspect(testing::publish_files(store, files), ParseLimits{});
+    ASSERT_TRUE(artifact) << artifact.error().detail;
+    auto model =
+        AdapterRegistry::default_adapters().resolve(artifact->description());
+    EXPECT_FALSE(model) << "expected rejection for " << bad_cfg;
+  }
 }
 
 }  // namespace

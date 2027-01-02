@@ -989,13 +989,45 @@ void PreparedModel::on_active_use_released() const noexcept {
 }
 
 bool PreparedModel::try_bind_engine() const noexcept {
-  bool expected = false;
-  return state_->engine_bound.compare_exchange_strong(
-      expected, true, std::memory_order_acq_rel, std::memory_order_acquire);
+  std::uint64_t expected = 0ULL;
+  return state_->owner_state.compare_exchange_strong(
+      expected, State::kEngineBoundBit, std::memory_order_acq_rel,
+      std::memory_order_acquire);
 }
 
 void PreparedModel::unbind_engine() const noexcept {
-  state_->engine_bound.store(false, std::memory_order_release);
+  state_->owner_state.fetch_and(~State::kEngineBoundBit,
+                                std::memory_order_release);
+}
+
+bool PreparedModel::is_engine_bound() const noexcept {
+  return (state_->owner_state.load(std::memory_order_acquire) &
+          State::kEngineBoundBit) != 0ULL;
+}
+
+bool PreparedModel::try_acquire_direct_runner_use() const noexcept {
+  std::uint64_t cur = state_->owner_state.load(std::memory_order_acquire);
+  while (true) {
+    if ((cur & State::kEngineBoundBit) != 0ULL) {
+      return false;
+    }
+    if ((cur & State::kRunnerUseMask) == State::kRunnerUseMask) {
+      return false;
+    }
+    if (state_->owner_state.compare_exchange_weak(cur, cur + 1ULL,
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_acquire)) {
+      return true;
+    }
+  }
+}
+
+void PreparedModel::acquire_additional_direct_runner_use() const noexcept {
+  state_->owner_state.fetch_add(1ULL, std::memory_order_acq_rel);
+}
+
+void PreparedModel::release_direct_runner_use() const noexcept {
+  state_->owner_state.fetch_sub(1ULL, std::memory_order_acq_rel);
 }
 
 bool PreparedModel::try_charge_overlapping_host_bytes(

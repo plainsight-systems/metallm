@@ -218,6 +218,10 @@ class PreparedModel : public std::enable_shared_from_this<PreparedModel> {
   friend struct preparation_internal::PreparedModelAccess;
   bool try_bind_engine() const noexcept;
   void unbind_engine() const noexcept;
+  bool is_engine_bound() const noexcept;
+  bool try_acquire_direct_runner_use() const noexcept;
+  void acquire_additional_direct_runner_use() const noexcept;
+  void release_direct_runner_use() const noexcept;
   bool try_charge_overlapping_host_bytes(std::uint64_t bytes) const noexcept;
   void release_overlapping_host_bytes(std::uint64_t bytes) const noexcept;
   void on_active_use_released() const noexcept;

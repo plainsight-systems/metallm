@@ -30,8 +30,13 @@ std::string_view kernel_selection_mode_name(KernelSelectionMode mode) noexcept;
 // Scopes which logical operations a Metal 4 ExecutionImplementation configures
 // and executes.
 // Invariants:
-//  - `kFullModel` (the default) requires complete logical-graph coverage and
-//    rejects incomplete models with `ErrorCode::kUnsupported` naming the
+//  - `kFullModel` (the default) requires complete logical-graph coverage from
+//    token embedding through all resolved layers, final model RMSNorm,
+//    vocabulary projection (tied or independent), logit processing, and GPU
+//    sampling. Models requiring unavailable operations (such as logit
+//    soft-capping, unit-offset or gated norms, post-norms, layer scalars,
+//    embedding scaling, MoE, Gated DeltaNet, PLE, or quantized weights) are
+//    rejected at configuration with `ErrorCode::kUnsupported` naming the
 //    uncovered operation.
 //  - `kAttentionLayer` and `kEmbeddingToAttentionLayer` scope configuration
 //    honestly to the implemented shared Metal 4 attention segment for
@@ -97,6 +102,44 @@ enum class AttentionDecodeMode : std::uint8_t {
 };
 
 std::string_view attention_decode_mode_name(AttentionDecodeMode mode) noexcept;
+
+// Final normalization policy for `ExecutionScope::kFullModel`, resolved once
+// at configuration time.
+// Invariants:
+//  - Both paths preserve exact BF16 rounding at the final decoder residual sum
+//    before FP32 RMSNorm reduction over the full hidden dimension.
+//  - `kDefault` selects the measured default (standalone unless fusion is
+//    measured to win with production bindings).
+//  - `kStandalone` emits the final decoder residual add and final RMSNorm as
+//    separate dispatches.
+//  - `kFusedFinalResidualRmsNorm` fuses the final layer's residual addition
+//    with final model RMSNorm for supported rows, preserving BF16 boundaries.
+enum class OutputNormMode : std::uint8_t {
+  kDefault,
+  kStandalone,
+  kFusedFinalResidualRmsNorm,
+};
+
+std::string_view output_norm_mode_name(OutputNormMode mode) noexcept;
+
+// GPU token-selection kernel policy for `ExecutionScope::kFullModel`, resolved
+// once at configuration time.
+// Invariants:
+//  - `kDefault` selects specialized bounded top-k and Gumbel-max kernels only
+//    for measured device and head geometries (such as the 1,024 x 151,936 tied
+//    BF16 head on Apple M3 Max, using direct reduction for greedy and single-
+//    row top-k, 128-column blocks for batched k <= 20, and 256-column blocks
+//    for batched 21 <= k <= 64) and automatically selects exact general GPU
+//    sampling for compatible untuned heads.
+//  - `kGeneralOnly` routes positive-temperature sampling through the exact
+//    general GPU path without requiring or compiling specialized top-k
+//    pipelines.
+enum class SamplingKernelMode : std::uint8_t {
+  kDefault,
+  kGeneralOnly,
+};
+
+std::string_view sampling_kernel_mode_name(SamplingKernelMode mode) noexcept;
 
 #ifdef METALLM_DIAGNOSTICS
 // Explicitly scoped partial execution segments available ONLY in diagnostic
@@ -167,6 +210,15 @@ struct SegmentCaptureView {
   // logits (all turns set `uses_retained_logits == true`) and GPU dispatch was
   // skipped without touching projection output storage.
   bool dispatch_skipped = false;
+  // For full-model diagnostic captures: raw FP32 logits (`projected_row_count
+  // * vocab_size` floats, row-major) captured directly from the native output
+  // projection before request temperature scaling or filtering, and selected
+  // token IDs (`row_count`) with their corresponding `turn_id`s. Empty outside
+  // diagnostic full-model capture.
+  std::uint32_t vocab_size = 0;
+  std::span<const float> raw_logits_f32;
+  std::span<const std::uint32_t> selected_token_ids;
+  std::span<const std::uint64_t> selected_turn_ids;
 };
 
 using SegmentCaptureCallback =
@@ -231,6 +283,18 @@ struct MetalExecutionOptions {
   // hidden rows into `DecoderStackRequest::output_bf16` while holding the
   // exclusive output lease. All intermediate activations remain GPU-private.
   bool share_decoder_output_buffer = false;
+  // Final model RMSNorm fusion policy for `ExecutionScope::kFullModel`.
+  OutputNormMode output_norm_mode = OutputNormMode::kDefault;
+  // GPU sampling kernel selection policy for `ExecutionScope::kFullModel`.
+  SamplingKernelMode sampling_kernel_mode = SamplingKernelMode::kDefault;
+  // When true (default), `ExecutionScope::kFullModel` budgets persistent FP32
+  // retained-logits slots inside `cache_budget_bytes` (independent of reusable
+  // projection scratch) so exact prefix hits can skip projection and replay
+  // immutable raw logits under different sampling policies.
+  bool enable_retained_logits = true;
+  // Optional cap on budgeted persistent retained-logits slots (`0` uses the
+  // planner default derived from `max_cache_entries` and `max_sequences`).
+  std::uint32_t max_retained_logits_slots = 0;
 #ifdef METALLM_DIAGNOSTICS
   DiagnosticSegment diagnostic_segment = DiagnosticSegment::kNone;
   // Optional resolved layer index (`< effective decoder_layer_count`) whose
@@ -261,6 +325,11 @@ struct MetalExecutionOptions {
   // Metal buffers (no shared arena padding) to verify partial-tile bounds under
   // Metal shader validation.
   bool minimal_legal_backing = false;
+  // When true in diagnostic builds (`METALLM_DIAGNOSTICS=1`), places
+  // `ExecutionScope::kFullModel` projection logits scratch in CPU-visible
+  // shared storage so `SegmentCaptureSink` can inspect raw native FP32 logits
+  // for offline external oracle alignment. Compiled out of Release builds.
+  bool capture_full_model_logits = false;
 #endif
 };
 
@@ -548,6 +617,237 @@ class DecoderStackRunner {
 
  private:
   friend struct State;
+  std::shared_ptr<State> state_;
+};
+
+// ---------------------------------------------------------------------------
+// Production full-model scheduled prediction step interface
+// (`ExecutionScope::kFullModel`).
+//
+// Executes the complete native Metal 4 path:
+//  - Prefill chunks advance KV state without sampling; final prompt chunks
+//    normalize ONLY the final valid row of each completed prompt into an
+//    exclusively leased `HandoffRowLease`.
+//  - First-token projection and sampling run in a separate Metal submission,
+//    compacting only rows needing fresh projection while reading immutable
+//    `RetainedLogitsLease` rows directly from the persistent pool.
+//  - Decode batches consume supplied pending token IDs and execute all decoder
+//    layers, final RMSNorm, vocabulary projection, optional logits retention,
+//    and GPU sampling in ONE Metal submission with GPU dependencies and zero
+//    intermediate CPU waits or logits readback.
+
+class MetalPredictionRunner;
+
+// Move-only RAII lease over one planned `ExecutionPhase::kHandoff` final
+// normalized row slot produced by a final prefill chunk and consumed by
+// `project_and_sample`. Disjoint from active prefill, decode, and projection
+// scratch while held. Retains the owning `PreparedModel` and its model-wide
+// release authority even if the runner that produced it is destroyed first,
+// freeing the slot only after all GPU readers have completed.
+class HandoffRowLease {
+ public:
+  HandoffRowLease() noexcept = default;
+  HandoffRowLease(HandoffRowLease&& other) noexcept;
+  HandoffRowLease& operator=(HandoffRowLease&& other) noexcept;
+  HandoffRowLease(const HandoffRowLease&) = delete;
+  HandoffRowLease& operator=(const HandoffRowLease&) = delete;
+  ~HandoffRowLease();
+
+  explicit operator bool() const noexcept { return owner_ != nullptr; }
+  std::uint32_t slot_index() const noexcept { return lease_.slot_index; }
+  const inference::BatchScratchLease& scratch_lease() const noexcept {
+    return lease_;
+  }
+  void release() noexcept;
+
+ private:
+  friend class MetalPredictionRunner;
+  HandoffRowLease(std::shared_ptr<const void> owner,
+                  std::uint32_t placement_index,
+                  inference::BatchScratchLease lease,
+                  std::uint64_t owner_tag) noexcept;
+
+  std::shared_ptr<const void> owner_;
+  std::uint32_t placement_index_ = 0;
+  std::uint64_t owner_tag_ = 0;
+  inference::BatchScratchLease lease_{};
+};
+
+// Move-only RAII pin over one immutable raw-logits row in `PreparedModel`'s
+// persistent `retained_logits_pool()`. May be replayed across multiple
+// `project_and_sample` submissions with different sampling policies while held.
+// Retains the owning `PreparedModel` and its model-wide release authority even
+// if the runner that produced it is destroyed first; destruction (or
+// `release()`) returns the slot only after all GPU submissions reading it have
+// completed.
+class RetainedLogitsLease {
+ public:
+  RetainedLogitsLease() noexcept = default;
+  RetainedLogitsLease(RetainedLogitsLease&& other) noexcept;
+  RetainedLogitsLease& operator=(RetainedLogitsLease&& other) noexcept;
+  RetainedLogitsLease(const RetainedLogitsLease&) = delete;
+  RetainedLogitsLease& operator=(const RetainedLogitsLease&) = delete;
+  ~RetainedLogitsLease();
+
+  explicit operator bool() const noexcept { return owner_ != nullptr; }
+  std::uint32_t slot_id() const noexcept { return binding_.slot_id; }
+  const inference::BatchRetainedLogitsBinding& binding() const noexcept {
+    return binding_;
+  }
+  void release() noexcept;
+
+ private:
+  friend class MetalPredictionRunner;
+  RetainedLogitsLease(std::shared_ptr<const void> owner,
+                      inference::BatchRetainedLogitsBinding binding) noexcept;
+
+  std::shared_ptr<const void> owner_;
+  inference::BatchRetainedLogitsBinding binding_{};
+};
+
+// Per-row input for a scheduled prefill chunk (`MetalPredictionRunner`).
+// When `is_final_chunk` is true, `handoff_out` MUST be non-null and receives
+// the leased final normalized hidden row upon successful completion.
+struct PredictionPrefillRow {
+  std::uint64_t turn_id = 0;
+  std::uint32_t slot_index = 0;
+  std::uint64_t backing_id = 0;
+  std::uint64_t start_position = 0;
+  std::uint32_t valid_tokens = 0;
+  std::uint32_t padded_tokens = 0;
+  bool is_final_chunk = false;
+  std::uint64_t earliest_retained_token = 0;
+  std::uint64_t page_table_base_logical_page = 0;
+  std::uint64_t page_table_version = 0;
+  std::span<const std::uint32_t> input_tokens;
+  std::span<const std::uint32_t> page_table;
+  std::span<const inference::BatchPhysicalGroupBinding> physical_groups;
+  std::span<const inference::BatchStateCopy> pending_copies;
+  HandoffRowLease* handoff_out = nullptr;
+};
+
+// Per-row input for a separate `ExecutionPhase::kProjectAndSample` submission.
+// Supply EITHER `handoff_row` (for fresh vocabulary projection) OR
+// `retained_logits` (for zero-projection reuse of immutable retained raw
+// logits), never both and never neither.
+// When `retain_logits_out` is non-null on a fresh row, raw FP32 logits are
+// published into an independent persistent pool slot before returning.
+struct PredictionSampleRow {
+  std::uint64_t turn_id = 0;
+  std::uint32_t slot_index = 0;
+  const HandoffRowLease* handoff_row = nullptr;
+  const RetainedLogitsLease* retained_logits = nullptr;
+  inference::ResolvedSamplingPolicy sampling{};
+  RetainedLogitsLease* retain_logits_out = nullptr;
+};
+
+// Per-row input for a single-submission decode batch consuming one supplied
+// pending token ID per row through final RMSNorm, projection, and GPU sampling.
+// `input_token` is consumed at `start_position`, advancing processed position
+// to `start_position + 1`; the newly selected token ID remains pending.
+struct PredictionDecodeRow {
+  std::uint64_t turn_id = 0;
+  std::uint32_t slot_index = 0;
+  std::uint64_t backing_id = 0;
+  std::uint64_t start_position = 0;
+  std::uint32_t input_token = 0;
+  std::uint64_t earliest_retained_token = 0;
+  std::uint64_t page_table_base_logical_page = 0;
+  std::uint64_t page_table_version = 0;
+  std::span<const std::uint32_t> page_table;
+  std::span<const inference::BatchPhysicalGroupBinding> physical_groups;
+  std::span<const inference::BatchStateCopy> pending_copies;
+  inference::ResolvedSamplingPolicy sampling{};
+  RetainedLogitsLease* retain_logits_out = nullptr;
+};
+
+// Per-row outcome published for one scheduled prediction step (1:1 with input
+// rows, preserving turn identity regardless of row ordering or compaction).
+struct PredictionRowResult {
+  std::uint64_t turn_id = 0;
+  std::uint32_t slot_index = 0;
+  std::uint32_t consumed_tokens = 0;
+  bool produced_token = false;
+  std::uint32_t selected_token_id = 0;
+  bool sampled_token_processed = false;
+  bool state_confirmed = false;
+  bool retained_logits_written = false;
+  bool has_error = false;
+  ErrorCode error_code = ErrorCode::kInvalidArgument;
+};
+
+// Asynchronous completion callback for `MetalPredictionRunner::submit_*`.
+// Invoked exactly once per accepted submission on commit feedback.
+using PredictionStepCallback = void (*)(void* ctx,
+                                        const Result<void>& status) noexcept;
+
+// Smallest coherent production runner for one scheduled full-model prediction
+// step (`ExecutionScope::kFullModel`). Reuses the prepared plan, phase
+// schedules, scratch/handoff leases, persistent retained-logits pool,
+// `PreparedModel::ActiveUse`, and `BatchExecutor` without manufacturing cache
+// state or tokens.
+// Invariants:
+//  - Refuses non-full-model `PreparedModel`s.
+//  - Destructor drains all in-flight GPU work before releasing resources.
+//  - Steady-state `prefill_chunk`, `project_and_sample`, `decode_step`, and
+//    their `submit_*` counterparts perform zero metallm heap or device backing
+//    allocations.
+class MetalPredictionRunner {
+ public:
+  struct State;
+
+  static Result<std::shared_ptr<MetalPredictionRunner>> create(
+      std::shared_ptr<const runtime::PreparedModel> prepared_model,
+      MetalExecutorOptions options = {});
+
+  ~MetalPredictionRunner();
+  MetalPredictionRunner(const MetalPredictionRunner&) = delete;
+  MetalPredictionRunner& operator=(const MetalPredictionRunner&) = delete;
+
+  // Synchronous scheduled step entry points (wait on single-submission commit
+  // feedback; never issue device-wide waits).
+  Result<void> prefill_chunk(std::span<const PredictionPrefillRow> rows,
+                             std::span<PredictionRowResult> out_results) const;
+
+  Result<void> project_and_sample(
+      std::span<const PredictionSampleRow> rows,
+      std::span<PredictionRowResult> out_results) const;
+
+  Result<void> decode_step(std::span<const PredictionDecodeRow> rows,
+                           std::span<PredictionRowResult> out_results) const;
+
+  // Asynchronous scheduled step entry points supporting up to
+  // `max_in_flight_submissions()` concurrent submissions on disjoint leases.
+  // Refusal leaves `on_complete` uninvoked and releases provisional leases
+  // immediately. Acceptance invokes `on_complete(ctx, status)` exactly once.
+  // Keep `out_results`, any `handoff_out`/`retain_logits_out`, any read
+  // `handoff_row`/`retained_logits` leases, and `ctx` alive until completion.
+  Result<void> submit_prefill_chunk(std::span<const PredictionPrefillRow> rows,
+                                    std::span<PredictionRowResult> out_results,
+                                    PredictionStepCallback on_complete,
+                                    void* ctx) const noexcept;
+
+  Result<void> submit_project_and_sample(
+      std::span<const PredictionSampleRow> rows,
+      std::span<PredictionRowResult> out_results,
+      PredictionStepCallback on_complete, void* ctx) const noexcept;
+
+  Result<void> submit_decode_step(std::span<const PredictionDecodeRow> rows,
+                                  std::span<PredictionRowResult> out_results,
+                                  PredictionStepCallback on_complete,
+                                  void* ctx) const noexcept;
+
+  std::uint32_t max_in_flight_submissions() const noexcept;
+  std::uint32_t layer_count() const noexcept;
+  std::uint32_t vocab_size() const noexcept;
+  std::uint32_t retained_logits_capacity() const noexcept;
+
+  explicit MetalPredictionRunner(std::shared_ptr<State> state);
+
+ private:
+  friend struct State;
+  friend class HandoffRowLease;
+  friend class RetainedLogitsLease;
   std::shared_ptr<State> state_;
 };
 

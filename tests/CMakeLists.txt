@@ -69,4 +69,15 @@ if(METALLM_GPU_TESTS)
     gtest_discover_tests(metallm_decoder_gpu_tests
         PROPERTIES LABELS gpu TIMEOUT 90
         DISCOVERY_TIMEOUT 30)
+
+    # Metal 4 full-model output head & GPU sampling contract tests.
+    add_executable(metallm_output_sampling_gpu_tests
+        integration/output_sampling_gpu_test.cpp)
+    target_link_libraries(metallm_output_sampling_gpu_tests PRIVATE
+        metallm::metallm metallm_build_options GTest::gtest_main)
+    target_include_directories(metallm_output_sampling_gpu_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/tests")
+    gtest_discover_tests(metallm_output_sampling_gpu_tests
+        PROPERTIES LABELS gpu TIMEOUT 120
+        DISCOVERY_TIMEOUT 30)
 endif()

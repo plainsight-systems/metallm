@@ -50,6 +50,7 @@ struct QueuedTurnInput {
   std::optional<std::size_t> private_known_match;
   std::string_view shared_prefix_scope;
   std::optional<std::uint64_t> known_branch_point;
+  ResolvedSamplingPolicy sampling_policy{};
   ResumePlan* resume_plan_out = nullptr;
   SequenceCachePool::Lease* base_cache_lease_out = nullptr;
 };
@@ -85,8 +86,12 @@ struct TurnWorkerEvent {
 struct BatchCompletionFactory {
   static BatchCompletion make(void* ctx, BatchCompletion::PublishFn publish,
                               BatchSubmissionKey key,
-                              std::span<BatchRowOutcome> outcomes) noexcept {
-    return BatchCompletion(ctx, publish, key, outcomes);
+                              std::span<BatchRowOutcome> outcomes,
+                              bool policy_prevalidated = false) noexcept {
+    return BatchCompletion(ctx, publish, key, outcomes, policy_prevalidated);
+  }
+  static bool policy_prevalidated(const BatchCompletion& completion) noexcept {
+    return completion.policy_prevalidated_;
   }
   static void disarm(BatchCompletion& completion) noexcept {
     completion.disarm();
@@ -414,6 +419,8 @@ class HostScheduler {
     std::size_t error_detail_len = 0;
     std::span<const std::uint32_t> prompt_tokens;
     std::optional<std::uint64_t> known_branch_point;
+    ResolvedSamplingPolicy sampling_policy{};
+    std::uint64_t generation_index = 0;
     PrefillHandoffRoute prefill_route = PrefillHandoffRoute::kMetal;
     // Independent per-owner overrides + flat preallocated checkpoint buffer.
     std::vector<OwnerOverrideState> owner_overrides;

@@ -78,6 +78,13 @@ std::vector<std::uint32_t> resolve_eos_tokens(
     std::span<const std::pair<const MetadataEntry*, std::string_view>> sources,
     std::vector<ConfigProvenance>& provenance);
 
+// Resolves generation defaults (`do_sample`, `temperature`, `top_k`, `top_p`)
+// from checkpoint metadata (such as `generation_config.json`), recording
+// provenance for each declared field and rejecting malformed values.
+Result<GenerationDefaultsSpec> resolve_generation_defaults(
+    const ArtifactDescription& artifact, const AdapterMetadata& m,
+    std::vector<ConfigProvenance>& provenance);
+
 std::shared_ptr<const ModelAdapter> make_qwen3_adapter();
 std::shared_ptr<const ModelAdapter> make_qwen4_moe_adapter();
 std::shared_ptr<const ModelAdapter> make_gemma4_adapter();

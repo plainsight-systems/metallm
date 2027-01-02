@@ -67,6 +67,8 @@ std::string compute_pipeline_key(const PipelineSpec& spec,
   material += spec.has_linear_constants ? "1" : "0";
   material += "|attn=";
   material += spec.has_attention_constants ? "1" : "0";
+  material += "|osamp=";
+  material += spec.has_output_sampling_constants ? "1" : "0";
   material += "|noc=";
   material += spec.has_no_constants ? "1" : "0";
   material += "|f32=";
@@ -77,6 +79,12 @@ std::string compute_pipeline_key(const PipelineSpec& spec,
   material += spec.use_row_indices ? "1" : "0";
   material += "|ares=";
   material += spec.add_residual ? "1" : "0";
+  if (spec.has_output_sampling_constants) {
+    material += "|obw=";
+    material += std::to_string(spec.output_block_width);
+    material += "|otk=";
+    material += std::to_string(spec.output_topk_cap);
+  }
   if (spec.has_attention_constants) {
     material += "|hq=";
     material += std::to_string(spec.attn_num_q_heads);
@@ -433,6 +441,80 @@ std::string compute_program_key(const MetalDispatchProgram& program,
                   std::to_string(lm.decode_single_pipeline_id) + "," +
                   std::to_string(lm.decode_split_pipeline_id) + "," +
                   std::to_string(lm.decode_merge_pipeline_id);
+    }
+  }
+  if (program.output_head.enabled) {
+    const OutputHeadProgramMeta& oh = program.output_head;
+    material += "|OH:rqn=";
+    material +=
+        std::to_string(static_cast<std::uint32_t>(oh.requested_norm_mode));
+    material += ",rsn=";
+    material +=
+        std::to_string(static_cast<std::uint32_t>(oh.resolved_norm_mode));
+    material += ",rqsm=";
+    material +=
+        std::to_string(static_cast<std::uint32_t>(oh.requested_sampling_mode));
+    material += ",rssm=";
+    material +=
+        std::to_string(static_cast<std::uint32_t>(oh.resolved_sampling_mode));
+    material += ",tk=";
+    material += std::to_string(oh.topk_small_cap) + ":" +
+                std::to_string(oh.topk_small_block_width) + "/" +
+                std::to_string(oh.topk_large_cap) + ":" +
+                std::to_string(oh.topk_large_block_width);
+    material += ",onb=";
+    material += std::to_string(oh.output_norm_binding_index);
+    material += ",ohb=";
+    material += std::to_string(oh.output_head_binding_index);
+    material += ",tied=";
+    material += oh.output_head_tied_to_embed ? "1" : "0";
+    material += ",eps=";
+    material +=
+        std::to_string(std::bit_cast<std::uint32_t>(oh.output_norm_eps));
+    material += ",V=";
+    material += std::to_string(oh.vocab_size);
+    material += ",mpr=";
+    material += std::to_string(oh.max_prediction_rows);
+    material += ",hs=";
+    material += std::to_string(oh.handoff_slot_count);
+    material += ",ls=";
+    material += std::to_string(oh.logits_stride_elems);
+    material += ",ps=";
+    material += std::to_string(oh.pair_scratch_stride_pairs);
+    material += ",pt=";
+    material += std::to_string(oh.pair_scratch_total_pairs);
+    material += ",ret=";
+    material += oh.enable_retained_logits ? "1" : "0";
+    material += ",cap=";
+    material += oh.capture_logits ? "1" : "0";
+    material += ",pids=";
+    material += std::to_string(oh.final_rmsnorm_decode_pipeline_id) + "," +
+                std::to_string(oh.final_fused_res_norm_decode_pipeline_id) +
+                "," + std::to_string(oh.final_rmsnorm_selected_pipeline_id) +
+                "," +
+                std::to_string(oh.final_fused_res_norm_selected_pipeline_id) +
+                "," + std::to_string(oh.handoff_gather_pipeline_id) + "," +
+                std::to_string(oh.copy_retained_logits_pipeline_id) + "," +
+                std::to_string(oh.sample_argmax_tile_pipeline_id) + "," +
+                std::to_string(oh.sample_argmax_final_pipeline_id) + "," +
+                std::to_string(oh.sample_topk20_tile_pipeline_id) + "," +
+                std::to_string(oh.sample_topk20_merge_pipeline_id) + "," +
+                std::to_string(oh.sample_block_max_128_pipeline_id) + "," +
+                std::to_string(oh.sample_block_gather_20_128_pipeline_id) +
+                "," + std::to_string(oh.sample_topk20_draw_pipeline_id) + "," +
+                std::to_string(oh.sample_topk64_tile_pipeline_id) + "," +
+                std::to_string(oh.sample_topk64_merge_pipeline_id) + "," +
+                std::to_string(oh.sample_block_max_256_pipeline_id) + "," +
+                std::to_string(oh.sample_block_gather_64_256_pipeline_id) +
+                "," + std::to_string(oh.sample_topk64_draw_pipeline_id) + "," +
+                std::to_string(oh.sample_general_pipeline_id);
+    for (const RowRangeVariant& rr : oh.vocab_row_ranges) {
+      material += ",vrr=";
+      material += std::to_string(rr.min_rows);
+      material += '-';
+      material += std::to_string(rr.max_rows);
+      material += '@';
+      material += std::to_string(rr.pipeline_id);
     }
   }
   return sha256_str(material);
@@ -1279,8 +1361,16 @@ Result<DecoderStackFacts> validate_decoder_stack_model(
         kStage, ErrorCode::kUnsupported,
         "Metal 4 decoder stack supports BF16 and F16 KV cache encodings only");
   }
+  const bool is_full = workload_is_full_model(config.workload);
+  if (is_full && config.base.decoder_layer_count != 0U &&
+      config.base.decoder_layer_count != model.layers.size()) {
+    return internal::fail(
+        kStage, ErrorCode::kInvalidArgument,
+        "ExecutionScope::kFullModel requires all resolved layers "
+        "(decoder_layer_count must be 0 or match model layer count)");
+  }
   const std::uint32_t resolved_layers =
-      config.base.decoder_layer_count == 0U
+      (is_full || config.base.decoder_layer_count == 0U)
           ? static_cast<std::uint32_t>(model.layers.size())
           : config.base.decoder_layer_count;
   if (resolved_layers == 0U || resolved_layers > model.layers.size()) {
@@ -1552,6 +1642,111 @@ Result<DecoderStackFacts> validate_decoder_stack_model(
         .ffn_op_id = *ffn_op,
         .ffn_residual_add_op_id = *ffn_add_op,
     });
+  }
+
+  out.graph_op_count = static_cast<std::uint32_t>(graph->ops.size());
+  if (is_full) {
+    if (model.output.final_hyper_connection_mixer.has_value()) {
+      return internal::fail(kStage, ErrorCode::kUnsupported,
+                            "Metal 4 full-model output head does not cover "
+                            "final_hyper_connection_mixer");
+    }
+    if (model.output.logit_softcapping.has_value()) {
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          "Metal 4 full-model output head does not cover "
+          "logit_softcapping (uncovered model logit transform)");
+    }
+    if (!model.output.final_norm.has_value()) {
+      return internal::fail(
+          kStage, ErrorCode::kUnsupported,
+          "Metal 4 full-model output head requires a standard final RMSNorm");
+    }
+    if (auto ok = validate_standard_block_norm(*model.output.final_norm,
+                                               "output final_norm");
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+    if (auto ok = inference::resolve_sampling_policy(
+            {}, model.generation_defaults, 0ULL);
+        !ok) {
+      return std::unexpected(internal::restage(ok.error(), kStage));
+    }
+
+    std::optional<std::uint32_t> out_norm_b;
+    std::optional<std::uint32_t> out_head_b;
+    for (std::uint32_t i = 0; i < model.bindings.size(); ++i) {
+      const models::TensorBinding& b = model.bindings[i];
+      if (b.layer.has_value()) {
+        continue;
+      }
+      if (b.role == models::TensorRole::kOutputNorm) {
+        out_norm_b = i;
+      } else if (b.role == models::TensorRole::kOutputHead) {
+        out_head_b = i;
+      }
+    }
+    if (!out_norm_b.has_value() || !out_head_b.has_value()) {
+      return internal::fail(
+          kStage, ErrorCode::kInconsistent,
+          "full model is missing required kOutputNorm or kOutputHead binding");
+    }
+    if (auto ok = check_bf16_vector_binding(
+            model, {*out_norm_b, model.hidden_size, "output_norm"});
+        !ok) {
+      return std::unexpected(ok.error());
+    }
+    const models::TensorBinding& head_b = model.bindings[*out_head_b];
+    const bool tied = head_b.alias_of_binding.has_value() &&
+                      *head_b.alias_of_binding == *embed_binding;
+    if (!tied) {
+      if (head_b.alias_of_binding.has_value()) {
+        return internal::fail(
+            kStage, ErrorCode::kUnsupported,
+            "kOutputHead aliases an unsupported non-embedding binding");
+      }
+      if (auto ok = check_bf16_matrix_binding(
+              model, {*out_head_b, model.vocabulary_size, model.hidden_size,
+                      "output_head"});
+          !ok) {
+        return std::unexpected(ok.error());
+      }
+    }
+
+    std::optional<std::uint32_t> out_norm_op;
+    std::optional<std::uint32_t> out_head_op;
+    for (const runtime::GraphOp& op : graph->ops) {
+      if (op.layer.has_value()) {
+        continue;
+      }
+      if (op.kind == runtime::GraphOpKind::kTokenEmbedding) {
+        continue;
+      }
+      if (op.kind == runtime::GraphOpKind::kNorm &&
+          op.name.find("output_norm") != std::string::npos) {
+        out_norm_op = op.id;
+      } else if (op.kind == runtime::GraphOpKind::kOutputProjection) {
+        out_head_op = op.id;
+      } else {
+        return internal::fail(kStage, ErrorCode::kUnsupported,
+                              "Metal 4 full-model backend does not cover "
+                              "model-level operation '" +
+                                  op.name + "'");
+      }
+    }
+    if (!out_norm_op.has_value() || !out_head_op.has_value()) {
+      return internal::fail(
+          kStage, ErrorCode::kInconsistent,
+          "logical graph is missing output_norm or output_projection op");
+    }
+
+    out.has_output_head = true;
+    out.output_norm_eps = static_cast<float>(model.output.final_norm->epsilon);
+    out.output_norm_binding_index = *out_norm_b;
+    out.output_head_binding_index = *out_head_b;
+    out.output_head_tied_to_embed = tied;
+    out.output_norm_op_id = *out_norm_op;
+    out.output_head_op_id = *out_head_op;
   }
   return out;
 }
@@ -1881,6 +2076,7 @@ Result<Qwen3ModelFacts> validate_qwen3_segment_model(
     case SegmentWorkloadKind::kLayerAttention:
     case SegmentWorkloadKind::kEmbeddingToLayerAttention:
     case SegmentWorkloadKind::kDecoderStack:
+    case SegmentWorkloadKind::kFullModel:
       break;
   }
 
@@ -3267,6 +3463,108 @@ Result<ProgramDispatchCapacities> compute_program_dispatch_capacities(
     cap.cow_meta_bytes = 0ULL;
   }
 
+  if (program.output_head.enabled) {
+    const OutputHeadProgramMeta& oh = program.output_head;
+    const std::uint64_t v = std::max<std::uint64_t>(1ULL, oh.vocab_size);
+    const std::uint64_t m_pred =
+        std::max<std::uint64_t>(1ULL, oh.max_prediction_rows);
+    std::uint32_t out_disps = 4U + 2U + 1U;
+    if (oh.resolved_sampling_mode == SamplingKernelMode::kDefault &&
+        oh.topk_small_cap > 0U && oh.topk_small_block_width > 0U &&
+        oh.topk_large_cap > 0U && oh.topk_large_block_width > 0U) {
+      auto count_merge_passes = [](std::uint64_t items,
+                                   std::uint64_t k_cap) -> std::uint32_t {
+        std::uint32_t passes = 0U;
+        std::uint64_t cur = items;
+        while (cur > k_cap) {
+          const std::uint64_t chunks = (cur + 255ULL) / 256ULL;
+          ++passes;
+          if (chunks <= 1ULL) {
+            break;
+          }
+          cur = chunks * k_cap;
+        }
+        return passes;
+      };
+      const std::uint64_t tiles256 = (v + 255ULL) / 256ULL;
+      const std::uint64_t k_small = oh.topk_small_cap;
+      const std::uint64_t blk_small = oh.topk_small_block_width;
+      const std::uint64_t blks_small = (v + blk_small - 1ULL) / blk_small;
+      const std::uint32_t k_small_single_disps =
+          1U + count_merge_passes(tiles256 * k_small, k_small) + 1U;
+      const std::uint32_t k_small_batch_disps =
+          1U + count_merge_passes(blks_small, k_small) + 1U +
+          count_merge_passes(
+              ((std::min<std::uint64_t>(blks_small, k_small) * blk_small +
+                255ULL) /
+               256ULL) *
+                  k_small,
+              k_small) +
+          1U;
+      const std::uint64_t k_large = oh.topk_large_cap;
+      const std::uint64_t blk_large = oh.topk_large_block_width;
+      const std::uint64_t blks_large = (v + blk_large - 1ULL) / blk_large;
+      const std::uint32_t k_large_single_disps =
+          1U + count_merge_passes(tiles256 * k_large, k_large) + 1U;
+      const std::uint32_t k_large_batch_disps =
+          1U + count_merge_passes(blks_large, k_large) + 1U +
+          count_merge_passes(
+              ((std::min<std::uint64_t>(blks_large, k_large) * blk_large +
+                255ULL) /
+               256ULL) *
+                  k_large,
+              k_large) +
+          1U;
+      // Upper bound across all simultaneous mixed policy buckets in one
+      // submission: final norm (1) + handoff gather (1) + vocab proj (1) +
+      // retained copy (1) + greedy (2) + temp-only (2) + k_small + k_large +
+      // general (1).
+      out_disps = 4U + 2U + 2U +
+                  std::max(k_small_single_disps, k_small_batch_disps) +
+                  std::max(k_large_single_disps, k_large_batch_disps) + 1U;
+    }
+    cap.max_output_dispatches = out_disps;
+    cap.max_sample_params_slices = std::max<std::uint32_t>(16U, out_disps + 4U);
+
+    const auto norm_tgt_al = internal::align_up(
+        std::max<std::uint64_t>(256ULL, m_pred * sizeof(OutputNormRowTarget)),
+        256ULL);
+    const auto gather_al =
+        internal::align_up(std::max<std::uint64_t>(
+                               256ULL, m_pred * sizeof(HandoffGatherRowSource)),
+                           256ULL);
+    const auto copy_al = internal::align_up(
+        std::max<std::uint64_t>(256ULL, m_pred * sizeof(LogitsCopyPair)),
+        256ULL);
+    const auto desc_al = internal::align_up(
+        std::max<std::uint64_t>(256ULL, m_pred * sizeof(SamplingRowDesc)),
+        256ULL);
+    const auto dparams_bytes = internal::checked_mul(
+        static_cast<std::uint64_t>(cap.max_sample_params_slices),
+        static_cast<std::uint64_t>(kParamsSliceBytes));
+    if (!norm_tgt_al || !gather_al || !copy_al || !desc_al || !dparams_bytes) {
+      return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                            "output/sampling staging buffer size overflow");
+    }
+    cap.sample_norm_targets_offset = 0ULL;
+    cap.sample_gather_sources_offset = *norm_tgt_al;
+    cap.sample_copy_pairs_offset =
+        cap.sample_gather_sources_offset + *gather_al;
+    cap.sample_row_descs_offset = cap.sample_copy_pairs_offset + *copy_al;
+    cap.sample_dispatch_params_offset = cap.sample_row_descs_offset + *desc_al;
+    const auto total_samp_buf = internal::checked_add(
+        cap.sample_dispatch_params_offset, *dparams_bytes);
+    const auto next_enc =
+        internal::checked_add(encoded, static_cast<std::uint64_t>(out_disps));
+    if (!total_samp_buf || !next_enc) {
+      return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                            "output/sampling capacity overflow");
+    }
+    cap.sample_params_buffer_bytes = *total_samp_buf;
+    encoded = *next_enc;
+    slices += 2ULL;  // Final norm + vocab projection in decode params buffer.
+  }
+
   if (encoded > UINT32_MAX || slices > UINT32_MAX) {
     return internal::fail(kStage, ErrorCode::kLimitExceeded,
                           "Metal dispatch program capacity overflow");
@@ -3310,6 +3608,7 @@ struct DecoderBufferFlags {
   std::uint32_t max_in_flight = 1;
   std::uint32_t layer_count = 0;
   std::uint32_t diag_capture_layer = UINT32_MAX;
+  std::int32_t decode_live_last = 6;
   bool any_standalone_prep = false;
   bool needs_branch_scratch = false;
   bool use_fused_swiglu = false;
@@ -3431,15 +3730,15 @@ void allocate_decoder_activation_buffers(MetalDispatchProgram& program,
     const std::uint32_t dres_a =
         add_buf("dec_decode_residual_a" + sp, runtime::ExecutionPhase::kDecode,
                 runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0,
-                6, false, !fl.separate_primary);
+                fl.decode_live_last, false, !fl.separate_primary);
     const std::uint32_t dres_b =
         add_buf("dec_decode_residual_b" + sp, runtime::ExecutionPhase::kDecode,
                 runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 3,
-                6, false, false);
+                fl.decode_live_last, false, false);
     const std::uint32_t dnorm_b =
         add_buf("dec_decode_norm_out" + sp, runtime::ExecutionPhase::kDecode,
                 runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0,
-                6, false, false);
+                fl.decode_live_last, false, false);
     const std::uint32_t dqkv_b =
         add_buf("dec_decode_qkv_scratch" + sp, runtime::ExecutionPhase::kDecode,
                 runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_qkv, 1, 2,
@@ -3481,8 +3780,8 @@ void allocate_decoder_activation_buffers(MetalDispatchProgram& program,
           false, false));
       dm.decode_ffn_branch_out_buffer_ids.push_back(add_buf(
           "dec_decode_ffn_branch" + sp, runtime::ExecutionPhase::kDecode,
-          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 6, 6,
-          false, false));
+          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 6,
+          fl.decode_live_last, false, false));
     }
     if (!fl.use_fused_swiglu) {
       dm.decode_gate_up_scratch_buffer_ids.push_back(
@@ -3538,34 +3837,34 @@ void allocate_decoder_activation_buffers(MetalDispatchProgram& program,
       dm.decode_diag_layer_in_buffer_ids.push_back(
           add_buf("dec_decode_diag_in" + sp, runtime::ExecutionPhase::kDecode,
                   runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden,
-                  0, 6, true, true));
+                  0, fl.decode_live_last, true, true));
       dm.decode_diag_layer_in_norm_buffer_ids.push_back(add_buf(
           "dec_decode_diag_in_norm" + sp, runtime::ExecutionPhase::kDecode,
-          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0, 6,
-          true, true));
+          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0,
+          fl.decode_live_last, true, true));
       dm.decode_diag_layer_post_attn_res_buffer_ids.push_back(add_buf(
           "dec_decode_diag_post_attn" + sp, runtime::ExecutionPhase::kDecode,
-          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0, 6,
-          true, true));
+          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0,
+          fl.decode_live_last, true, true));
       dm.decode_diag_layer_ffn_norm_buffer_ids.push_back(add_buf(
           "dec_decode_diag_ffn_norm" + sp, runtime::ExecutionPhase::kDecode,
-          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0, 6,
-          true, true));
+          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0,
+          fl.decode_live_last, true, true));
       dm.decode_diag_layer_out_buffer_ids.push_back(
           add_buf("dec_decode_diag_out" + sp, runtime::ExecutionPhase::kDecode,
                   runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden,
-                  0, 6, true, true));
+                  0, fl.decode_live_last, true, true));
       dm.decode_diag_next_in_norm_buffer_ids.push_back(add_buf(
           "dec_decode_diag_next_norm" + sp, runtime::ExecutionPhase::kDecode,
-          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0, 6,
-          true, true));
+          runtime::ScratchBufferRole::kOutputHandoff, p, sz.dec_hidden, 0,
+          fl.decode_live_last, true, true));
     }
   }
 
   dm.page_table_buffer_id =
       add_buf("decoder_device_page_tables", runtime::ExecutionPhase::kHandoff,
-              runtime::ScratchBufferRole::kStateTransfer, 0, sz.pt_al, 0, 6,
-              true, false);
+              runtime::ScratchBufferRole::kStateTransfer, 0, sz.pt_al, 0,
+              fl.decode_live_last, true, false);
 }
 
 struct DecoderDispatchEmitContext {
@@ -4859,6 +5158,12 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
   }
 
   std::uint32_t next_buf_id = 1U;
+  const std::int32_t proj_step =
+      facts->has_output_head && facts->graph_op_count > 0U
+          ? static_cast<std::int32_t>(facts->graph_op_count - 1U)
+          : 6;
+  const std::int32_t decode_live_last = facts->has_output_head ? proj_step : 6;
+
   allocate_decoder_activation_buffers(
       program, next_buf_id,
       DecoderBufferSizes{
@@ -4882,6 +5187,7 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
           .max_in_flight = max_in_flight,
           .layer_count = facts->layer_count,
           .diag_capture_layer = diag_capture_layer,
+          .decode_live_last = decode_live_last,
           .any_standalone_prep = any_standalone_prep,
           .needs_branch_scratch = needs_branch_scratch,
           .use_fused_swiglu = use_fused_swiglu,
@@ -4922,15 +5228,330 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
     return std::unexpected(ok.error());
   }
 
+  if (facts->has_output_head) {
+    auto sampling_sel = select_output_sampling_profile(
+        facts->hidden_size, facts->vocab_size, facts->output_head_tied_to_embed,
+        device, options.sampling_kernel_mode);
+    if (!sampling_sel) {
+      return std::unexpected(sampling_sel.error());
+    }
+    const OutputSamplingSelection& ssel = *sampling_sel;
+
+    OutputHeadProgramMeta& oh = program.output_head;
+    oh.enabled = true;
+    oh.requested_norm_mode = options.output_norm_mode;
+    oh.requested_sampling_mode = ssel.requested_mode;
+    oh.resolved_sampling_mode = ssel.resolved_mode;
+    oh.topk_small_cap = ssel.topk_small_cap;
+    oh.topk_small_block_width = ssel.topk_small_block_width;
+    oh.topk_large_cap = ssel.topk_large_cap;
+    oh.topk_large_block_width = ssel.topk_large_block_width;
+    oh.output_norm_binding_index = facts->output_norm_binding_index;
+    oh.output_head_binding_index = facts->output_head_binding_index;
+    oh.output_head_tied_to_embed = facts->output_head_tied_to_embed;
+    oh.output_norm_eps = facts->output_norm_eps;
+    oh.output_norm_op_id = facts->output_norm_op_id;
+    oh.output_head_op_id = facts->output_head_op_id;
+    oh.vocab_size = facts->vocab_size;
+    oh.max_prediction_rows = max_decode_tokens;
+    oh.handoff_slot_count =
+        std::max<std::uint32_t>(max_sequences, max_in_flight);
+    oh.enable_retained_logits = options.enable_retained_logits;
+#ifdef METALLM_DIAGNOSTICS
+    oh.capture_logits = options.capture_full_model_logits;
+#else
+    oh.capture_logits = false;
+#endif
+
+    const auto logits_stride_opt = internal::align_up(
+        static_cast<std::uint64_t>(facts->vocab_size), 64ULL);
+    if (!logits_stride_opt || *logits_stride_opt > UINT32_MAX) {
+      return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                            "vocabulary logits stride overflow");
+    }
+    oh.logits_stride_elems = static_cast<std::uint32_t>(*logits_stride_opt);
+
+    const std::uint64_t v64 = facts->vocab_size;
+    const std::uint64_t tiles256 = (v64 + 255ULL) / 256ULL;
+    std::uint64_t batched_pairs_raw = std::max<std::uint64_t>(tiles256, 32ULL);
+    std::uint64_t single_pairs_raw = std::max<std::uint64_t>(tiles256, 32ULL);
+    if (ssel.use_specialized_topk) {
+      const std::uint64_t k_small = ssel.topk_small_cap;
+      const std::uint64_t blk_small = ssel.topk_small_block_width;
+      const std::uint64_t k_large = ssel.topk_large_cap;
+      const std::uint64_t blk_large = ssel.topk_large_block_width;
+      const std::uint64_t blks_small = (v64 + blk_small - 1ULL) / blk_small;
+      const std::uint64_t blks_large = (v64 + blk_large - 1ULL) / blk_large;
+      const std::uint64_t small_pick_chunks =
+          (std::min<std::uint64_t>(blks_small, k_small) * blk_small + 255ULL) /
+          256ULL;
+      const std::uint64_t large_pick_chunks =
+          (std::min<std::uint64_t>(blks_large, k_large) * blk_large + 255ULL) /
+          256ULL;
+      batched_pairs_raw = std::max({tiles256, blks_small, blks_large,
+                                    small_pick_chunks * k_small,
+                                    large_pick_chunks * k_large, k_large});
+      single_pairs_raw = std::max<std::uint64_t>(tiles256 * k_large, k_large);
+    }
+    const auto batched_stride_opt =
+        internal::align_up(batched_pairs_raw, 32ULL);
+    const auto single_pairs_opt = internal::align_up(single_pairs_raw, 32ULL);
+    const auto batched_total_opt =
+        batched_stride_opt
+            ? internal::checked_mul(
+                  static_cast<std::uint64_t>(oh.max_prediction_rows),
+                  *batched_stride_opt)
+            : std::nullopt;
+    if (!batched_stride_opt || *batched_stride_opt > UINT32_MAX ||
+        !single_pairs_opt || !batched_total_opt) {
+      return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                            "sampling pair scratch size overflow");
+    }
+    oh.pair_scratch_stride_pairs =
+        static_cast<std::uint32_t>(*batched_stride_opt);
+    oh.pair_scratch_total_pairs =
+        std::max(*batched_total_opt, *single_pairs_opt);
+
+    const bool can_fuse_final_norm =
+        (ssel.out_fused_sel != nullptr && fused_res_norm_k != nullptr &&
+         resolved_residual_mode !=
+             DecoderResidualMode::kFusedProjectionResidual);
+    if (options.output_norm_mode ==
+        OutputNormMode::kFusedFinalResidualRmsNorm) {
+      if (!can_fuse_final_norm) {
+        return internal::fail(
+            kStage, ErrorCode::kUnsupported,
+            "OutputNormMode::kFusedFinalResidualRmsNorm is unsupported for "
+            "this hidden size, device, or residual mode");
+      }
+      oh.resolved_norm_mode = OutputNormMode::kFusedFinalResidualRmsNorm;
+    } else {
+      oh.resolved_norm_mode = OutputNormMode::kStandalone;
+    }
+
+    auto add_hidden_pipe = [&](const KernelEntry& entry) -> std::uint32_t {
+      const std::uint32_t tg =
+          choose_threads_per_group(entry, facts->hidden_size, device);
+      PipelineSpec spec{};
+      spec.entry_point = std::string(entry.entry_point);
+      spec.input_dim = facts->hidden_size;
+      spec.output_dim = 0;
+      spec.threads_per_group = tg;
+      spec.required_threadgroup_memory_bytes =
+          entry.required_threadgroup_memory_bytes;
+      spec.multiple_of_execution_width = (tg % 32U) == 0U;
+      return add_pipeline(std::move(spec));
+    };
+    struct OutPipeArgs {
+      std::uint32_t dim0 = 0;
+      std::uint32_t blk_w = 0;
+      std::uint32_t k_cap = 0;
+    };
+    auto add_out_pipe = [&](const KernelEntry& entry,
+                            OutPipeArgs args) -> std::uint32_t {
+      const std::uint32_t tg =
+          choose_threads_per_group(entry, args.dim0, device);
+      PipelineSpec spec{};
+      spec.entry_point = std::string(entry.entry_point);
+      spec.input_dim = args.dim0;
+      spec.output_dim = 0;
+      spec.threads_per_group = tg;
+      spec.has_output_sampling_constants = true;
+      spec.output_block_width = args.blk_w;
+      spec.output_topk_cap = args.k_cap;
+      spec.required_threadgroup_memory_bytes =
+          entry.required_threadgroup_memory_bytes;
+      spec.multiple_of_execution_width = (tg % 32U) == 0U;
+      return add_pipeline(std::move(spec));
+    };
+
+    oh.final_rmsnorm_decode_pipeline_id = add_hidden_pipe(*rmsnorm_k);
+    oh.final_rmsnorm_selected_pipeline_id =
+        add_out_pipe(*ssel.out_norm_sel, {.dim0 = facts->hidden_size});
+    if (oh.resolved_norm_mode == OutputNormMode::kFusedFinalResidualRmsNorm) {
+      oh.final_fused_res_norm_decode_pipeline_id =
+          add_hidden_pipe(*fused_res_norm_k);
+      oh.final_fused_res_norm_selected_pipeline_id =
+          add_out_pipe(*ssel.out_fused_sel, {.dim0 = facts->hidden_size});
+    }
+    oh.handoff_gather_pipeline_id =
+        add_out_pipe(*ssel.handoff_gather, {.dim0 = facts->hidden_size});
+    oh.copy_retained_logits_pipeline_id =
+        add_out_pipe(*ssel.copy_retained, {.dim0 = facts->vocab_size});
+    oh.sample_argmax_tile_pipeline_id =
+        add_out_pipe(*ssel.argmax_tile,
+                     {.dim0 = facts->vocab_size, .blk_w = 256U, .k_cap = 1U});
+    oh.sample_argmax_final_pipeline_id = add_out_pipe(
+        *ssel.argmax_final, {.dim0 = facts->vocab_size, .k_cap = 1U});
+    if (ssel.use_specialized_topk) {
+      oh.sample_topk20_tile_pipeline_id =
+          add_out_pipe(*ssel.topk_tile, {.dim0 = facts->vocab_size,
+                                         .blk_w = 256U,
+                                         .k_cap = ssel.topk_small_cap});
+      oh.sample_topk20_merge_pipeline_id =
+          add_out_pipe(*ssel.topk_merge, {.dim0 = facts->vocab_size,
+                                          .blk_w = 256U,
+                                          .k_cap = ssel.topk_small_cap});
+      oh.sample_block_max_128_pipeline_id =
+          add_out_pipe(*ssel.block_max, {.dim0 = facts->vocab_size,
+                                         .blk_w = ssel.topk_small_block_width,
+                                         .k_cap = ssel.topk_small_cap});
+      oh.sample_block_gather_20_128_pipeline_id = add_out_pipe(
+          *ssel.block_gather, {.dim0 = facts->vocab_size,
+                               .blk_w = ssel.topk_small_block_width,
+                               .k_cap = ssel.topk_small_cap});
+      oh.sample_topk20_draw_pipeline_id = add_out_pipe(
+          *ssel.topk_draw,
+          {.dim0 = facts->vocab_size, .k_cap = ssel.topk_small_cap});
+      oh.sample_topk64_tile_pipeline_id =
+          add_out_pipe(*ssel.topk_tile, {.dim0 = facts->vocab_size,
+                                         .blk_w = 256U,
+                                         .k_cap = ssel.topk_large_cap});
+      oh.sample_topk64_merge_pipeline_id =
+          add_out_pipe(*ssel.topk_merge, {.dim0 = facts->vocab_size,
+                                          .blk_w = 256U,
+                                          .k_cap = ssel.topk_large_cap});
+      oh.sample_block_max_256_pipeline_id =
+          add_out_pipe(*ssel.block_max, {.dim0 = facts->vocab_size,
+                                         .blk_w = ssel.topk_large_block_width,
+                                         .k_cap = ssel.topk_large_cap});
+      oh.sample_block_gather_64_256_pipeline_id = add_out_pipe(
+          *ssel.block_gather, {.dim0 = facts->vocab_size,
+                               .blk_w = ssel.topk_large_block_width,
+                               .k_cap = ssel.topk_large_cap});
+      oh.sample_topk64_draw_pipeline_id = add_out_pipe(
+          *ssel.topk_draw,
+          {.dim0 = facts->vocab_size, .k_cap = ssel.topk_large_cap});
+    }
+    oh.sample_general_pipeline_id =
+        add_out_pipe(*ssel.general_row, {.dim0 = facts->vocab_size});
+
+    auto vocab_ranges = select_linear_row_ranges(
+        ProjectionRole::kVocabulary, facts->hidden_size, facts->vocab_size,
+        oh.max_prediction_rows, Encoding::kF32, false, device,
+        config.linear_variant);
+    if (!vocab_ranges) {
+      return std::unexpected(vocab_ranges.error());
+    }
+    oh.vocab_row_ranges.reserve(vocab_ranges->size());
+    for (const SelectedLinearRange& r : *vocab_ranges) {
+      const std::uint32_t tg =
+          choose_threads_per_group(*r.kernel, facts->hidden_size, device);
+      PipelineSpec spec{};
+      spec.entry_point = std::string(r.kernel->entry_point);
+      spec.input_dim = facts->hidden_size;
+      spec.output_dim = facts->vocab_size;
+      spec.threads_per_group = tg;
+      spec.has_linear_constants = true;
+      spec.output_f32 = true;
+      spec.round_gate_up_bf16 = false;
+      spec.use_row_indices = false;
+      spec.add_residual = false;
+      spec.required_threadgroup_memory_bytes =
+          r.kernel->required_threadgroup_memory_bytes;
+      spec.multiple_of_execution_width = (tg % 32U) == 0U;
+      const std::uint32_t pid = add_pipeline(std::move(spec));
+      oh.vocab_row_ranges.push_back(RowRangeVariant{
+          .min_rows = r.min_rows,
+          .max_rows = r.max_rows,
+          .pipeline_id = pid,
+          .tile_m = r.kernel->tile_m,
+          .tile_n = r.kernel->tile_n,
+          .threads_per_group = tg,
+          .uses_tensor_ops = r.kernel->uses_tensor_ops,
+          .uses_row_indices = false,
+      });
+    }
+
+    const auto handoff_row_bytes =
+        checked_tensor_bytes(1U, facts->hidden_size, Encoding::kBF16, false);
+    const auto compact_in_bytes = checked_tensor_bytes(
+        oh.max_prediction_rows, facts->hidden_size, Encoding::kBF16, false);
+    const auto logits_bytes = checked_tensor_bytes(
+        oh.max_prediction_rows, oh.logits_stride_elems, Encoding::kF32, false);
+    const auto pair_raw =
+        internal::checked_mul(oh.pair_scratch_total_pairs, sizeof(ScorePair));
+    const auto pair_bytes =
+        pair_raw ? internal::align_up(
+                       std::max<std::uint64_t>(256ULL, *pair_raw), 256ULL)
+                 : std::nullopt;
+    const auto result_raw = internal::checked_mul(
+        static_cast<std::uint64_t>(oh.max_prediction_rows),
+        sizeof(std::uint32_t));
+    const auto result_bytes =
+        result_raw ? internal::align_up(
+                         std::max<std::uint64_t>(256ULL, *result_raw), 256ULL)
+                   : std::nullopt;
+    if (!handoff_row_bytes || !compact_in_bytes || !logits_bytes ||
+        !pair_bytes || !result_bytes) {
+      return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                            "output head scratch buffer size overflow");
+    }
+    if (device.max_buffer_length > 0 &&
+        (*logits_bytes > device.max_buffer_length ||
+         *pair_bytes > device.max_buffer_length)) {
+      return internal::fail(
+          kStage, ErrorCode::kResourceExhausted,
+          "output head logits or sampling scratch exceeds device "
+          "max_buffer_length");
+    }
+
+    oh.handoff_row_buffer_ids.reserve(oh.handoff_slot_count);
+    for (std::uint32_t h = 0; h < oh.handoff_slot_count; ++h) {
+      oh.handoff_row_buffer_ids.push_back(
+          add_buf("final_row_handoff_slot_" + std::to_string(h),
+                  runtime::ExecutionPhase::kHandoff,
+                  runtime::ScratchBufferRole::kOutputHandoff, h,
+                  *handoff_row_bytes, 0, proj_step, false, true));
+    }
+
+    oh.compact_input_buffer_ids.reserve(max_in_flight);
+    oh.logits_buffer_ids.reserve(max_in_flight);
+    oh.pair_scratch_a_buffer_ids.reserve(max_in_flight);
+    oh.pair_scratch_b_buffer_ids.reserve(max_in_flight);
+    oh.result_tokens_buffer_ids.reserve(max_in_flight);
+    for (std::uint32_t p = 0; p < max_in_flight; ++p) {
+      const std::string sp = "_slot_" + std::to_string(p);
+      oh.compact_input_buffer_ids.push_back(add_buf(
+          "out_compact_input" + sp, runtime::ExecutionPhase::kProjectAndSample,
+          runtime::ScratchBufferRole::kOutputHandoff, p, *compact_in_bytes,
+          proj_step, proj_step, false, false));
+      oh.logits_buffer_ids.push_back(
+          add_buf("out_logits" + sp, runtime::ExecutionPhase::kProjectAndSample,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, *logits_bytes,
+                  proj_step, proj_step, oh.capture_logits, oh.capture_logits));
+      oh.pair_scratch_a_buffer_ids.push_back(
+          add_buf("out_pair_a" + sp, runtime::ExecutionPhase::kProjectAndSample,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, *pair_bytes,
+                  proj_step, proj_step, false, false));
+      oh.pair_scratch_b_buffer_ids.push_back(
+          add_buf("out_pair_b" + sp, runtime::ExecutionPhase::kProjectAndSample,
+                  runtime::ScratchBufferRole::kOutputHandoff, p, *pair_bytes,
+                  proj_step, proj_step, false, false));
+      oh.result_tokens_buffer_ids.push_back(add_buf(
+          "out_result_tokens" + sp, runtime::ExecutionPhase::kProjectAndSample,
+          runtime::ScratchBufferRole::kOutputHandoff, p, *result_bytes,
+          proj_step, proj_step, true, true));
+    }
+  }
+
   const auto cap_res = compute_program_dispatch_capacities(program);
   if (!cap_res) {
     return std::unexpected(cap_res.error());
   }
   const ProgramDispatchCapacities& cap = *cap_res;
+  const std::uint64_t prefill_norm_meta_extra =
+      facts->has_output_head
+          ? (cap.sample_gather_sources_offset + kParamsSliceBytes)
+          : 0ULL;
   const auto attn_meta_pre = internal::checked_add(*row_meta_al, *tok_meta_al);
-  const auto attn_meta_total_opt =
+  const auto attn_meta_with_cow =
       attn_meta_pre ? internal::checked_add(*attn_meta_pre, cap.cow_meta_bytes)
                     : std::nullopt;
+  const auto attn_meta_total_opt =
+      attn_meta_with_cow
+          ? internal::checked_add(*attn_meta_with_cow, prefill_norm_meta_extra)
+          : std::nullopt;
   const auto dec_meta_pre =
       internal::checked_add(*row_meta_al, *dec_tok_meta_al);
   const auto dec_attn_meta_total_opt =
@@ -4945,7 +5566,9 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
   if (device.max_buffer_length > 0 &&
       (cap.params_buffer_bytes > device.max_buffer_length ||
        attn_meta_total > device.max_buffer_length ||
-       dec_attn_meta_total > device.max_buffer_length)) {
+       dec_attn_meta_total > device.max_buffer_length ||
+       (facts->has_output_head &&
+        cap.sample_params_buffer_bytes > device.max_buffer_length))) {
     return internal::fail(
         kStage, ErrorCode::kResourceExhausted,
         "decoder staging metadata buffer exceeds device max_buffer_length");
@@ -4957,6 +5580,9 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
   dm.decode_params_buffer_ids.reserve(command_slots);
   dm.decode_token_ids_buffer_ids.reserve(command_slots);
   dm.decode_attn_meta_buffer_ids.reserve(command_slots);
+  if (facts->has_output_head) {
+    program.output_head.sample_params_buffer_ids.reserve(command_slots);
+  }
   for (std::uint32_t s = 0; s < command_slots; ++s) {
     const std::string ss = "_slot_" + std::to_string(s);
     program.params_buffer_ids.push_back(
@@ -4973,16 +5599,22 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
 
     dm.decode_params_buffer_ids.push_back(add_buf(
         "dec_decode_dispatch_params" + ss, runtime::ExecutionPhase::kDecode,
-        runtime::ScratchBufferRole::kStaging, s, cap.params_buffer_bytes, 0, 6,
-        true, false));
+        runtime::ScratchBufferRole::kStaging, s, cap.params_buffer_bytes, 0,
+        decode_live_last, true, false));
     dm.decode_token_ids_buffer_ids.push_back(
         add_buf("dec_decode_token_ids" + ss, runtime::ExecutionPhase::kDecode,
-                runtime::ScratchBufferRole::kStaging, s, *dec_tok_al, 0, 6,
-                true, false));
+                runtime::ScratchBufferRole::kStaging, s, *dec_tok_al, 0,
+                decode_live_last, true, false));
     dm.decode_attn_meta_buffer_ids.push_back(
         add_buf("dec_decode_attn_meta" + ss, runtime::ExecutionPhase::kDecode,
                 runtime::ScratchBufferRole::kStaging, s, dec_attn_meta_total, 0,
-                6, true, false));
+                decode_live_last, true, false));
+    if (facts->has_output_head) {
+      program.output_head.sample_params_buffer_ids.push_back(add_buf(
+          "out_sample_params" + ss, runtime::ExecutionPhase::kProjectAndSample,
+          runtime::ScratchBufferRole::kStaging, s,
+          cap.sample_params_buffer_bytes, proj_step, proj_step, true, false));
+    }
   }
 
   program.archive_key = compute_archive_key(program, device);
@@ -5279,6 +5911,7 @@ Result<MetalDispatchProgram> select_metal_dispatch_program(
     case SegmentWorkloadKind::kLayerAttention:
     case SegmentWorkloadKind::kEmbeddingToLayerAttention:
     case SegmentWorkloadKind::kDecoderStack:
+    case SegmentWorkloadKind::kFullModel:
       return internal::fail(kStage, ErrorCode::kUnsupported,
                             "no Metal 4 segment workload selected");
   }
@@ -5929,6 +6562,7 @@ Result<MetalDispatchProgram> select_metal_dispatch_program(
     case SegmentWorkloadKind::kLayerAttention:
     case SegmentWorkloadKind::kEmbeddingToLayerAttention:
     case SegmentWorkloadKind::kDecoderStack:
+    case SegmentWorkloadKind::kFullModel:
       break;
   }
 
@@ -6167,6 +6801,102 @@ Result<void> validate_persisted_dispatch_program(
             "persisted Metal decoder layer references invalid pipeline ID");
       }
     }
+    if (workload_is_full_model(config.workload)) {
+      const OutputHeadProgramMeta& oh = persisted.output_head;
+      bool expected_capture = false;
+#ifdef METALLM_DIAGNOSTICS
+      expected_capture = options.capture_full_model_logits;
+#endif
+      if (!oh.enabled || !facts->has_output_head ||
+          oh.requested_norm_mode != options.output_norm_mode ||
+          oh.requested_sampling_mode != options.sampling_kernel_mode ||
+          (options.sampling_kernel_mode == SamplingKernelMode::kGeneralOnly &&
+           oh.resolved_sampling_mode != SamplingKernelMode::kGeneralOnly) ||
+          oh.output_norm_binding_index != facts->output_norm_binding_index ||
+          oh.output_head_binding_index != facts->output_head_binding_index ||
+          oh.output_head_tied_to_embed != facts->output_head_tied_to_embed ||
+          oh.vocab_size != facts->vocab_size ||
+          oh.max_prediction_rows != dm.max_decode_tokens ||
+          oh.enable_retained_logits != options.enable_retained_logits ||
+          oh.capture_logits != expected_capture ||
+          oh.handoff_row_buffer_ids.size() != oh.handoff_slot_count ||
+          oh.handoff_slot_count <
+              std::max(dm.max_sequences, expected_in_flight) ||
+          oh.compact_input_buffer_ids.size() != expected_in_flight ||
+          oh.logits_buffer_ids.size() != expected_in_flight ||
+          oh.pair_scratch_a_buffer_ids.size() != expected_in_flight ||
+          oh.pair_scratch_b_buffer_ids.size() != expected_in_flight ||
+          oh.result_tokens_buffer_ids.size() != expected_in_flight ||
+          oh.sample_params_buffer_ids.size() != expected_slots ||
+          oh.vocab_row_ranges.empty()) {
+        return internal::fail(
+            kStage, ErrorCode::kInconsistent,
+            "persisted Metal full-model output head metadata does not match "
+            "model, shape, norm mode, sampling mode, or capture settings");
+      }
+      const bool specialized_topk =
+          (oh.resolved_sampling_mode == SamplingKernelMode::kDefault);
+      const bool topk_meta_ok =
+          specialized_topk
+              ? (oh.topk_small_cap > 0U && oh.topk_small_block_width > 0U &&
+                 oh.topk_large_cap > oh.topk_small_cap &&
+                 oh.topk_large_block_width > 0U &&
+                 oh.sample_topk20_tile_pipeline_id < p_cnt &&
+                 oh.sample_topk20_merge_pipeline_id < p_cnt &&
+                 oh.sample_block_max_128_pipeline_id < p_cnt &&
+                 oh.sample_block_gather_20_128_pipeline_id < p_cnt &&
+                 oh.sample_topk20_draw_pipeline_id < p_cnt &&
+                 oh.sample_topk64_tile_pipeline_id < p_cnt &&
+                 oh.sample_topk64_merge_pipeline_id < p_cnt &&
+                 oh.sample_block_max_256_pipeline_id < p_cnt &&
+                 oh.sample_block_gather_64_256_pipeline_id < p_cnt &&
+                 oh.sample_topk64_draw_pipeline_id < p_cnt)
+              : (oh.topk_small_cap == 0U && oh.topk_small_block_width == 0U &&
+                 oh.topk_large_cap == 0U && oh.topk_large_block_width == 0U &&
+                 oh.sample_topk20_tile_pipeline_id == UINT32_MAX &&
+                 oh.sample_topk20_merge_pipeline_id == UINT32_MAX &&
+                 oh.sample_block_max_128_pipeline_id == UINT32_MAX &&
+                 oh.sample_block_gather_20_128_pipeline_id == UINT32_MAX &&
+                 oh.sample_topk20_draw_pipeline_id == UINT32_MAX &&
+                 oh.sample_topk64_tile_pipeline_id == UINT32_MAX &&
+                 oh.sample_topk64_merge_pipeline_id == UINT32_MAX &&
+                 oh.sample_block_max_256_pipeline_id == UINT32_MAX &&
+                 oh.sample_block_gather_64_256_pipeline_id == UINT32_MAX &&
+                 oh.sample_topk64_draw_pipeline_id == UINT32_MAX);
+      if (oh.final_rmsnorm_decode_pipeline_id >= p_cnt ||
+          oh.final_rmsnorm_selected_pipeline_id >= p_cnt ||
+          (oh.resolved_norm_mode ==
+               OutputNormMode::kFusedFinalResidualRmsNorm &&
+           (oh.final_fused_res_norm_decode_pipeline_id >= p_cnt ||
+            oh.final_fused_res_norm_selected_pipeline_id >= p_cnt)) ||
+          oh.handoff_gather_pipeline_id >= p_cnt ||
+          oh.copy_retained_logits_pipeline_id >= p_cnt ||
+          oh.sample_argmax_tile_pipeline_id >= p_cnt ||
+          oh.sample_argmax_final_pipeline_id >= p_cnt || !topk_meta_ok ||
+          oh.sample_general_pipeline_id >= p_cnt) {
+        return internal::fail(
+            kStage, ErrorCode::kInconsistent,
+            "persisted Metal full-model output head references invalid "
+            "pipeline ID");
+      }
+      for (std::size_t i = 0; i < oh.vocab_row_ranges.size(); ++i) {
+        const RowRangeVariant& rr = oh.vocab_row_ranges[i];
+        if (rr.pipeline_id >= p_cnt || rr.min_rows > rr.max_rows ||
+            (i == 0 && rr.min_rows != 1U) ||
+            (i + 1 == oh.vocab_row_ranges.size() &&
+             rr.max_rows != oh.max_prediction_rows) ||
+            (i > 0 &&
+             rr.min_rows != oh.vocab_row_ranges[i - 1].max_rows + 1U)) {
+          return internal::fail(
+              kStage, ErrorCode::kInconsistent,
+              "persisted Metal vocabulary projection row ranges are invalid");
+        }
+      }
+    } else if (persisted.output_head.enabled) {
+      return internal::fail(
+          kStage, ErrorCode::kInconsistent,
+          "persisted Metal decoder program unexpectedly enables output head");
+    }
   } else if (workload_is_attention(config.workload)) {
     auto facts = validate_attention_layer_model(model, &device, config);
     if (!facts) {
@@ -6389,11 +7119,18 @@ Result<void> validate_persisted_dispatch_program(
                               sizeof(AttentionTokenMeta));
     const auto dtm_al =
         dtm_raw ? internal::align_up(*dtm_raw, 256ULL) : std::nullopt;
+    const std::uint64_t prefill_norm_extra =
+        persisted.output_head.enabled
+            ? (cap.sample_gather_sources_offset + kParamsSliceBytes)
+            : 0ULL;
     const auto pre_meta =
         (rm_al && tm_al) ? internal::checked_add(*rm_al, *tm_al) : std::nullopt;
-    const auto req_attn_meta =
+    const auto pre_meta_cow =
         pre_meta ? internal::checked_add(*pre_meta, cap.cow_meta_bytes)
                  : std::nullopt;
+    const auto req_attn_meta =
+        pre_meta_cow ? internal::checked_add(*pre_meta_cow, prefill_norm_extra)
+                     : std::nullopt;
     const auto dec_pre_meta = (rm_al && dtm_al)
                                   ? internal::checked_add(*rm_al, *dtm_al)
                                   : std::nullopt;
@@ -6440,6 +7177,15 @@ Result<void> validate_persisted_dispatch_program(
             "undersized");
         !ok) {
       return ok;
+    }
+    if (persisted.output_head.enabled) {
+      if (auto ok = check_min_bufs(
+              persisted.output_head.sample_params_buffer_ids,
+              cap.sample_params_buffer_bytes,
+              "persisted full-model sampling params buffer is undersized");
+          !ok) {
+        return ok;
+      }
     }
   }
 
@@ -6689,11 +7435,15 @@ std::string serialize_dispatch_program(const MetalDispatchProgram& program) {
         {"has_linear_constants", JsonValue::make_bool(p.has_linear_constants)},
         {"has_attention_constants",
          JsonValue::make_bool(p.has_attention_constants)},
+        {"has_output_sampling_constants",
+         JsonValue::make_bool(p.has_output_sampling_constants)},
         {"has_no_constants", JsonValue::make_bool(p.has_no_constants)},
         {"output_f32", JsonValue::make_bool(p.output_f32)},
         {"round_gate_up_bf16", JsonValue::make_bool(p.round_gate_up_bf16)},
         {"use_row_indices", JsonValue::make_bool(p.use_row_indices)},
         {"add_residual", JsonValue::make_bool(p.add_residual)},
+        {"output_block_width", JsonValue::make_unsigned(p.output_block_width)},
+        {"output_topk_cap", JsonValue::make_unsigned(p.output_topk_cap)},
         {"attn_num_q_heads", JsonValue::make_unsigned(p.attn_num_q_heads)},
         {"attn_num_kv_heads", JsonValue::make_unsigned(p.attn_num_kv_heads)},
         {"attn_head_dim", JsonValue::make_unsigned(p.attn_head_dim)},
@@ -7056,6 +7806,113 @@ std::string serialize_dispatch_program(const MetalDispatchProgram& program) {
        JsonValue::make_unsigned(dm.page_table_buffer_id)},
   });
 
+  const OutputHeadProgramMeta& oh = program.output_head;
+  std::vector<JsonValue> vocab_rr_json;
+  vocab_rr_json.reserve(oh.vocab_row_ranges.size());
+  for (const RowRangeVariant& rr : oh.vocab_row_ranges) {
+    vocab_rr_json.push_back(JsonValue::make_object({
+        {"min_rows", JsonValue::make_unsigned(rr.min_rows)},
+        {"max_rows", JsonValue::make_unsigned(rr.max_rows)},
+        {"pipeline_id", JsonValue::make_unsigned(rr.pipeline_id)},
+        {"tile_m", JsonValue::make_unsigned(rr.tile_m)},
+        {"tile_n", JsonValue::make_unsigned(rr.tile_n)},
+        {"threads_per_group", JsonValue::make_unsigned(rr.threads_per_group)},
+        {"uses_tensor_ops", JsonValue::make_bool(rr.uses_tensor_ops)},
+        {"uses_row_indices", JsonValue::make_bool(rr.uses_row_indices)},
+    }));
+  }
+  JsonValue oh_json = JsonValue::make_object({
+      {"enabled", JsonValue::make_bool(oh.enabled)},
+      {"requested_norm_mode",
+       JsonValue::make_unsigned(
+           static_cast<std::uint64_t>(oh.requested_norm_mode))},
+      {"resolved_norm_mode",
+       JsonValue::make_unsigned(
+           static_cast<std::uint64_t>(oh.resolved_norm_mode))},
+      {"requested_sampling_mode",
+       JsonValue::make_unsigned(
+           static_cast<std::uint64_t>(oh.requested_sampling_mode))},
+      {"resolved_sampling_mode",
+       JsonValue::make_unsigned(
+           static_cast<std::uint64_t>(oh.resolved_sampling_mode))},
+      {"topk_small_cap", JsonValue::make_unsigned(oh.topk_small_cap)},
+      {"topk_small_block_width",
+       JsonValue::make_unsigned(oh.topk_small_block_width)},
+      {"topk_large_cap", JsonValue::make_unsigned(oh.topk_large_cap)},
+      {"topk_large_block_width",
+       JsonValue::make_unsigned(oh.topk_large_block_width)},
+      {"output_norm_binding_index",
+       JsonValue::make_unsigned(oh.output_norm_binding_index)},
+      {"output_head_binding_index",
+       JsonValue::make_unsigned(oh.output_head_binding_index)},
+      {"output_head_tied_to_embed",
+       JsonValue::make_bool(oh.output_head_tied_to_embed)},
+      {"output_norm_eps_bits",
+       JsonValue::make_unsigned(
+           std::bit_cast<std::uint32_t>(oh.output_norm_eps))},
+      {"output_norm_op_id", JsonValue::make_unsigned(oh.output_norm_op_id)},
+      {"output_head_op_id", JsonValue::make_unsigned(oh.output_head_op_id)},
+      {"vocab_size", JsonValue::make_unsigned(oh.vocab_size)},
+      {"max_prediction_rows", JsonValue::make_unsigned(oh.max_prediction_rows)},
+      {"handoff_slot_count", JsonValue::make_unsigned(oh.handoff_slot_count)},
+      {"logits_stride_elems", JsonValue::make_unsigned(oh.logits_stride_elems)},
+      {"pair_scratch_stride_pairs",
+       JsonValue::make_unsigned(oh.pair_scratch_stride_pairs)},
+      {"pair_scratch_total_pairs",
+       JsonValue::make_unsigned(oh.pair_scratch_total_pairs)},
+      {"enable_retained_logits",
+       JsonValue::make_bool(oh.enable_retained_logits)},
+      {"capture_logits", JsonValue::make_bool(oh.capture_logits)},
+      {"final_rmsnorm_decode_pipeline_id",
+       JsonValue::make_unsigned(oh.final_rmsnorm_decode_pipeline_id)},
+      {"final_fused_res_norm_decode_pipeline_id",
+       JsonValue::make_unsigned(oh.final_fused_res_norm_decode_pipeline_id)},
+      {"final_rmsnorm_selected_pipeline_id",
+       JsonValue::make_unsigned(oh.final_rmsnorm_selected_pipeline_id)},
+      {"final_fused_res_norm_selected_pipeline_id",
+       JsonValue::make_unsigned(oh.final_fused_res_norm_selected_pipeline_id)},
+      {"handoff_gather_pipeline_id",
+       JsonValue::make_unsigned(oh.handoff_gather_pipeline_id)},
+      {"copy_retained_logits_pipeline_id",
+       JsonValue::make_unsigned(oh.copy_retained_logits_pipeline_id)},
+      {"sample_argmax_tile_pipeline_id",
+       JsonValue::make_unsigned(oh.sample_argmax_tile_pipeline_id)},
+      {"sample_argmax_final_pipeline_id",
+       JsonValue::make_unsigned(oh.sample_argmax_final_pipeline_id)},
+      {"sample_topk20_tile_pipeline_id",
+       JsonValue::make_unsigned(oh.sample_topk20_tile_pipeline_id)},
+      {"sample_topk20_merge_pipeline_id",
+       JsonValue::make_unsigned(oh.sample_topk20_merge_pipeline_id)},
+      {"sample_block_max_128_pipeline_id",
+       JsonValue::make_unsigned(oh.sample_block_max_128_pipeline_id)},
+      {"sample_block_gather_20_128_pipeline_id",
+       JsonValue::make_unsigned(oh.sample_block_gather_20_128_pipeline_id)},
+      {"sample_topk20_draw_pipeline_id",
+       JsonValue::make_unsigned(oh.sample_topk20_draw_pipeline_id)},
+      {"sample_topk64_tile_pipeline_id",
+       JsonValue::make_unsigned(oh.sample_topk64_tile_pipeline_id)},
+      {"sample_topk64_merge_pipeline_id",
+       JsonValue::make_unsigned(oh.sample_topk64_merge_pipeline_id)},
+      {"sample_block_max_256_pipeline_id",
+       JsonValue::make_unsigned(oh.sample_block_max_256_pipeline_id)},
+      {"sample_block_gather_64_256_pipeline_id",
+       JsonValue::make_unsigned(oh.sample_block_gather_64_256_pipeline_id)},
+      {"sample_topk64_draw_pipeline_id",
+       JsonValue::make_unsigned(oh.sample_topk64_draw_pipeline_id)},
+      {"sample_general_pipeline_id",
+       JsonValue::make_unsigned(oh.sample_general_pipeline_id)},
+      {"vocab_row_ranges", JsonValue::make_array(std::move(vocab_rr_json))},
+      {"handoff_row_buffer_ids", make_u32_array(oh.handoff_row_buffer_ids)},
+      {"compact_input_buffer_ids", make_u32_array(oh.compact_input_buffer_ids)},
+      {"logits_buffer_ids", make_u32_array(oh.logits_buffer_ids)},
+      {"pair_scratch_a_buffer_ids",
+       make_u32_array(oh.pair_scratch_a_buffer_ids)},
+      {"pair_scratch_b_buffer_ids",
+       make_u32_array(oh.pair_scratch_b_buffer_ids)},
+      {"result_tokens_buffer_ids", make_u32_array(oh.result_tokens_buffer_ids)},
+      {"sample_params_buffer_ids", make_u32_array(oh.sample_params_buffer_ids)},
+  });
+
   const std::uint32_t eps_bits = std::bit_cast<std::uint32_t>(program.epsilon);
   return internal::write_json(JsonValue::make_object({
       {"format_version", JsonValue::make_unsigned(program.format_version)},
@@ -7122,6 +7979,7 @@ std::string serialize_dispatch_program(const MetalDispatchProgram& program) {
       {"dispatches", JsonValue::make_array(std::move(dispatches_json))},
       {"attention", std::move(attn_json)},
       {"decoder", std::move(dec_json)},
+      {"output_head", std::move(oh_json)},
   }));
 }
 
@@ -7325,11 +8183,14 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
     auto ptg = req_u64(item, "threads_per_group", file);
     auto plin = req_bool(item, "has_linear_constants", file);
     auto pattn = req_bool(item, "has_attention_constants", file);
+    auto posamp = req_bool(item, "has_output_sampling_constants", file);
     auto pnoc = req_bool(item, "has_no_constants", file);
     auto pf32 = req_bool(item, "output_f32", file);
     auto prgu = req_bool(item, "round_gate_up_bf16", file);
     auto pridx = req_bool(item, "use_row_indices", file);
     auto pares = req_bool(item, "add_residual", file);
+    auto pobw = req_u64(item, "output_block_width", file);
+    auto potk = req_u64(item, "output_topk_cap", file);
     auto pahq = req_u64(item, "attn_num_q_heads", file);
     auto pahkv = req_u64(item, "attn_num_kv_heads", file);
     auto pahd = req_u64(item, "attn_head_dim", file);
@@ -7344,9 +8205,9 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
     auto ptgm = req_u64(item, "required_threadgroup_memory_bytes", file);
     auto pmow = req_bool(item, "multiple_of_execution_width", file);
     if (!pid || !pkey || !pep || !pin || !pout || !ptg || !plin || !pattn ||
-        !pnoc || !pf32 || !prgu || !pridx || !pares || !pahq || !pahkv ||
-        !pahd || !pard || !parfd || !paqn || !pakn || !pavn || !pakvc ||
-        !papg || !paqps || !ptgm || !pmow) {
+        !posamp || !pnoc || !pf32 || !prgu || !pridx || !pares || !pobw ||
+        !potk || !pahq || !pahkv || !pahd || !pard || !parfd || !paqn ||
+        !pakn || !pavn || !pakvc || !papg || !paqps || !ptgm || !pmow) {
       return internal::fail(kStage, ErrorCode::kMalformed,
                             "malformed pipeline entry in dispatch program",
                             std::string(file));
@@ -7360,11 +8221,14 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
         .threads_per_group = static_cast<std::uint32_t>(*ptg),
         .has_linear_constants = *plin,
         .has_attention_constants = *pattn,
+        .has_output_sampling_constants = *posamp,
         .has_no_constants = *pnoc,
         .output_f32 = *pf32,
         .round_gate_up_bf16 = *prgu,
         .use_row_indices = *pridx,
         .add_residual = *pares,
+        .output_block_width = static_cast<std::uint32_t>(*pobw),
+        .output_topk_cap = static_cast<std::uint32_t>(*potk),
         .attn_num_q_heads = static_cast<std::uint32_t>(*pahq),
         .attn_num_kv_heads = static_cast<std::uint32_t>(*pahkv),
         .attn_head_dim = static_cast<std::uint32_t>(*pahd),
@@ -7896,6 +8760,172 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
           .decode_split_pipeline_id = static_cast<std::uint32_t>(*p_dk),
           .decode_merge_pipeline_id = static_cast<std::uint32_t>(*p_dm),
       });
+    }
+  }
+
+  if (const JsonValue* oh_val = parsed->find("output_head");
+      oh_val != nullptr && oh_val->is_object()) {
+    auto oh_en = req_bool(*oh_val, "enabled", file);
+    if (!oh_en) {
+      return std::unexpected(oh_en.error());
+    }
+    OutputHeadProgramMeta& oh = prog.output_head;
+    oh.enabled = *oh_en;
+    if (oh.enabled) {
+      auto rqn = req_u64(*oh_val, "requested_norm_mode", file);
+      auto rsn = req_u64(*oh_val, "resolved_norm_mode", file);
+      auto rqsm = req_u64(*oh_val, "requested_sampling_mode", file);
+      auto rssm = req_u64(*oh_val, "resolved_sampling_mode", file);
+      auto tksc = req_u64(*oh_val, "topk_small_cap", file);
+      auto tksb = req_u64(*oh_val, "topk_small_block_width", file);
+      auto tklc = req_u64(*oh_val, "topk_large_cap", file);
+      auto tklb = req_u64(*oh_val, "topk_large_block_width", file);
+      auto onb = req_u64(*oh_val, "output_norm_binding_index", file);
+      auto ohb = req_u64(*oh_val, "output_head_binding_index", file);
+      auto tied = req_bool(*oh_val, "output_head_tied_to_embed", file);
+      auto eps = req_u64(*oh_val, "output_norm_eps_bits", file);
+      auto onop = req_u64(*oh_val, "output_norm_op_id", file);
+      auto ohop = req_u64(*oh_val, "output_head_op_id", file);
+      auto vs = req_u64(*oh_val, "vocab_size", file);
+      auto mpr = req_u64(*oh_val, "max_prediction_rows", file);
+      auto hsc = req_u64(*oh_val, "handoff_slot_count", file);
+      auto lse = req_u64(*oh_val, "logits_stride_elems", file);
+      auto psp = req_u64(*oh_val, "pair_scratch_stride_pairs", file);
+      auto pst = req_u64(*oh_val, "pair_scratch_total_pairs", file);
+      auto ret = req_bool(*oh_val, "enable_retained_logits", file);
+      auto cap = req_bool(*oh_val, "capture_logits", file);
+      auto p_frd = req_u64(*oh_val, "final_rmsnorm_decode_pipeline_id", file);
+      auto p_ffrd =
+          req_u64(*oh_val, "final_fused_res_norm_decode_pipeline_id", file);
+      auto p_frs = req_u64(*oh_val, "final_rmsnorm_selected_pipeline_id", file);
+      auto p_ffrs =
+          req_u64(*oh_val, "final_fused_res_norm_selected_pipeline_id", file);
+      auto p_hg = req_u64(*oh_val, "handoff_gather_pipeline_id", file);
+      auto p_cr = req_u64(*oh_val, "copy_retained_logits_pipeline_id", file);
+      auto p_at = req_u64(*oh_val, "sample_argmax_tile_pipeline_id", file);
+      auto p_af = req_u64(*oh_val, "sample_argmax_final_pipeline_id", file);
+      auto p_t20t = req_u64(*oh_val, "sample_topk20_tile_pipeline_id", file);
+      auto p_t20m = req_u64(*oh_val, "sample_topk20_merge_pipeline_id", file);
+      auto p_bm128 = req_u64(*oh_val, "sample_block_max_128_pipeline_id", file);
+      auto p_bg20 =
+          req_u64(*oh_val, "sample_block_gather_20_128_pipeline_id", file);
+      auto p_t20d = req_u64(*oh_val, "sample_topk20_draw_pipeline_id", file);
+      auto p_t64t = req_u64(*oh_val, "sample_topk64_tile_pipeline_id", file);
+      auto p_t64m = req_u64(*oh_val, "sample_topk64_merge_pipeline_id", file);
+      auto p_bm256 = req_u64(*oh_val, "sample_block_max_256_pipeline_id", file);
+      auto p_bg64 =
+          req_u64(*oh_val, "sample_block_gather_64_256_pipeline_id", file);
+      auto p_t64d = req_u64(*oh_val, "sample_topk64_draw_pipeline_id", file);
+      auto p_gen = req_u64(*oh_val, "sample_general_pipeline_id", file);
+      auto b_hr = parse_u32_vec(*oh_val, "handoff_row_buffer_ids");
+      auto b_ci = parse_u32_vec(*oh_val, "compact_input_buffer_ids");
+      auto b_lg = parse_u32_vec(*oh_val, "logits_buffer_ids");
+      auto b_pa = parse_u32_vec(*oh_val, "pair_scratch_a_buffer_ids");
+      auto b_pb = parse_u32_vec(*oh_val, "pair_scratch_b_buffer_ids");
+      auto b_rt = parse_u32_vec(*oh_val, "result_tokens_buffer_ids");
+      auto b_sp = parse_u32_vec(*oh_val, "sample_params_buffer_ids");
+      const JsonValue* vrr_arr = oh_val->find("vocab_row_ranges");
+      if (!rqn || !rsn || !rqsm || !rssm || !tksc || !tksb || !tklc || !tklb ||
+          !onb || !ohb || !tied || !eps || !onop || !ohop || !vs || !mpr ||
+          !hsc || !lse || !psp || !pst || !ret || !cap || !p_frd || !p_ffrd ||
+          !p_frs || !p_ffrs || !p_hg || !p_cr || !p_at || !p_af || !p_t20t ||
+          !p_t20m || !p_bm128 || !p_bg20 || !p_t20d || !p_t64t || !p_t64m ||
+          !p_bm256 || !p_bg64 || !p_t64d || !p_gen || !b_hr || !b_ci || !b_lg ||
+          !b_pa || !b_pb || !b_rt || !b_sp || vrr_arr == nullptr ||
+          !vrr_arr->is_array()) {
+        return internal::fail(kStage, ErrorCode::kMalformed,
+                              "malformed output_head section in dispatch "
+                              "program",
+                              std::string(file));
+      }
+      oh.requested_norm_mode = static_cast<OutputNormMode>(*rqn);
+      oh.resolved_norm_mode = static_cast<OutputNormMode>(*rsn);
+      oh.requested_sampling_mode = static_cast<SamplingKernelMode>(*rqsm);
+      oh.resolved_sampling_mode = static_cast<SamplingKernelMode>(*rssm);
+      oh.topk_small_cap = static_cast<std::uint32_t>(*tksc);
+      oh.topk_small_block_width = static_cast<std::uint32_t>(*tksb);
+      oh.topk_large_cap = static_cast<std::uint32_t>(*tklc);
+      oh.topk_large_block_width = static_cast<std::uint32_t>(*tklb);
+      oh.output_norm_binding_index = static_cast<std::uint32_t>(*onb);
+      oh.output_head_binding_index = static_cast<std::uint32_t>(*ohb);
+      oh.output_head_tied_to_embed = *tied;
+      oh.output_norm_eps =
+          std::bit_cast<float>(static_cast<std::uint32_t>(*eps));
+      oh.output_norm_op_id = static_cast<std::uint32_t>(*onop);
+      oh.output_head_op_id = static_cast<std::uint32_t>(*ohop);
+      oh.vocab_size = static_cast<std::uint32_t>(*vs);
+      oh.max_prediction_rows = static_cast<std::uint32_t>(*mpr);
+      oh.handoff_slot_count = static_cast<std::uint32_t>(*hsc);
+      oh.logits_stride_elems = static_cast<std::uint32_t>(*lse);
+      oh.pair_scratch_stride_pairs = static_cast<std::uint32_t>(*psp);
+      oh.pair_scratch_total_pairs = *pst;
+      oh.enable_retained_logits = *ret;
+      oh.capture_logits = *cap;
+      oh.final_rmsnorm_decode_pipeline_id = static_cast<std::uint32_t>(*p_frd);
+      oh.final_fused_res_norm_decode_pipeline_id =
+          static_cast<std::uint32_t>(*p_ffrd);
+      oh.final_rmsnorm_selected_pipeline_id =
+          static_cast<std::uint32_t>(*p_frs);
+      oh.final_fused_res_norm_selected_pipeline_id =
+          static_cast<std::uint32_t>(*p_ffrs);
+      oh.handoff_gather_pipeline_id = static_cast<std::uint32_t>(*p_hg);
+      oh.copy_retained_logits_pipeline_id = static_cast<std::uint32_t>(*p_cr);
+      oh.sample_argmax_tile_pipeline_id = static_cast<std::uint32_t>(*p_at);
+      oh.sample_argmax_final_pipeline_id = static_cast<std::uint32_t>(*p_af);
+      oh.sample_topk20_tile_pipeline_id = static_cast<std::uint32_t>(*p_t20t);
+      oh.sample_topk20_merge_pipeline_id = static_cast<std::uint32_t>(*p_t20m);
+      oh.sample_block_max_128_pipeline_id =
+          static_cast<std::uint32_t>(*p_bm128);
+      oh.sample_block_gather_20_128_pipeline_id =
+          static_cast<std::uint32_t>(*p_bg20);
+      oh.sample_topk20_draw_pipeline_id = static_cast<std::uint32_t>(*p_t20d);
+      oh.sample_topk64_tile_pipeline_id = static_cast<std::uint32_t>(*p_t64t);
+      oh.sample_topk64_merge_pipeline_id = static_cast<std::uint32_t>(*p_t64m);
+      oh.sample_block_max_256_pipeline_id =
+          static_cast<std::uint32_t>(*p_bm256);
+      oh.sample_block_gather_64_256_pipeline_id =
+          static_cast<std::uint32_t>(*p_bg64);
+      oh.sample_topk64_draw_pipeline_id = static_cast<std::uint32_t>(*p_t64d);
+      oh.sample_general_pipeline_id = static_cast<std::uint32_t>(*p_gen);
+      oh.handoff_row_buffer_ids = std::move(*b_hr);
+      oh.compact_input_buffer_ids = std::move(*b_ci);
+      oh.logits_buffer_ids = std::move(*b_lg);
+      oh.pair_scratch_a_buffer_ids = std::move(*b_pa);
+      oh.pair_scratch_b_buffer_ids = std::move(*b_pb);
+      oh.result_tokens_buffer_ids = std::move(*b_rt);
+      oh.sample_params_buffer_ids = std::move(*b_sp);
+
+      oh.vocab_row_ranges.reserve(vrr_arr->items.size());
+      for (const JsonValue& rr_item : vrr_arr->items) {
+        if (!rr_item.is_object()) {
+          return internal::fail(kStage, ErrorCode::kMalformed,
+                                "vocab row_range entry is not an object",
+                                std::string(file));
+        }
+        auto mn = req_u64(rr_item, "min_rows", file);
+        auto mx = req_u64(rr_item, "max_rows", file);
+        auto rp = req_u64(rr_item, "pipeline_id", file);
+        auto tm = req_u64(rr_item, "tile_m", file);
+        auto tn = req_u64(rr_item, "tile_n", file);
+        auto rtg = req_u64(rr_item, "threads_per_group", file);
+        auto rto = req_bool(rr_item, "uses_tensor_ops", file);
+        auto rri = req_bool(rr_item, "uses_row_indices", file);
+        if (!mn || !mx || !rp || !tm || !tn || !rtg || !rto || !rri) {
+          return internal::fail(kStage, ErrorCode::kMalformed,
+                                "malformed vocab row_range entry",
+                                std::string(file));
+        }
+        oh.vocab_row_ranges.push_back(RowRangeVariant{
+            .min_rows = static_cast<std::uint32_t>(*mn),
+            .max_rows = static_cast<std::uint32_t>(*mx),
+            .pipeline_id = static_cast<std::uint32_t>(*rp),
+            .tile_m = static_cast<std::uint32_t>(*tm),
+            .tile_n = static_cast<std::uint32_t>(*tn),
+            .threads_per_group = static_cast<std::uint32_t>(*rtg),
+            .uses_tensor_ops = *rto,
+            .uses_row_indices = *rri,
+        });
+      }
     }
   }
 
