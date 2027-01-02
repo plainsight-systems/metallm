@@ -661,6 +661,7 @@ class ExecutionPlan {
   std::uint32_t effective_max_sequences() const;
   const PrefillPlacementPreview& prefill_preview() const;
   const std::optional<AnePrefillCapability>& ane_capability() const;
+  const DecodeLookaheadPlan& decode_lookahead() const;
   const MappedWeightPlan& mapped_source_weights() const;
   const std::vector<TransformAssetBinding>& transform_assets() const;
   const std::vector<std::string>& program_assets() const;

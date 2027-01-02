@@ -56,8 +56,10 @@ struct ObservedPhysicalGroup {
 struct ObservedBatchRow {
   std::uint64_t turn_id = 0;
   std::uint32_t slot_index = 0;
+  std::uint32_t page_table_view = 0;
   inference::BatchRowPhase phase = inference::BatchRowPhase::kDecodeStep;
   std::vector<std::uint32_t> input_tokens;
+  std::optional<inference::DecodeLookaheadInput> lookahead_input;
   std::uint64_t start_position = 0;
   std::uint32_t valid_tokens = 0;
   std::uint32_t padded_tokens = 0;
@@ -488,8 +490,10 @@ class ScriptedBatchExecutor final : public inference::BatchExecutor {
       ObservedBatchRow orow;
       orow.turn_id = r.turn_id;
       orow.slot_index = r.slot_index;
+      orow.page_table_view = r.page_table_view;
       orow.phase = r.phase;
       orow.input_tokens.assign(r.input_tokens.begin(), r.input_tokens.end());
+      orow.lookahead_input = r.lookahead_input;
       orow.start_position = r.start_position;
       orow.valid_tokens = r.valid_tokens;
       orow.padded_tokens = r.padded_tokens;

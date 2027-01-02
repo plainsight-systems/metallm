@@ -191,7 +191,9 @@ void* operator new[](std::size_t sz, const std::nothrow_t& nt) noexcept {
 
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept {
+  std::free(p);  // NOLINT(clang-analyzer-unix.MismatchedDeallocator)
+}
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
@@ -3725,6 +3727,323 @@ void run_metal_full_model_alloc_diag_suite(HarnessState& hs) {
                    metallm::metal::OutputNormMode::kStandalone);
   run_full_variant("metal4_full_model_fused_final_norm",
                    metallm::metal::OutputNormMode::kFusedFinalResidualRmsNorm);
+
+  // 4. Steady-state one-step single-row Metal decode lookahead end-to-end
+  //    through `InferenceEngine` + `HostScheduler` + `MetalBatchExecutor`:
+  //    covers sustained lookahead promotion across page boundaries AND stop/
+  //    discard with multi-turn cache reuse.
+  {
+    testing::SyntheticAttentionModelSpec la_spec = spec;
+    la_spec.family = "qwen3-lookahead-alloc-diag";
+    la_spec.vocab = 261;
+    la_spec.include_tokenizer = true;
+    auto fx = testing::build_synthetic_attention_fixture(la_spec);
+    auto tok = PreparedTokenizer::load(fx.store, fx.model);
+    if (!tok) {
+      throw std::runtime_error("lookahead alloc diag tokenizer load failed: " +
+                               tok.error().detail);
+    }
+
+    metallm::metal::MetalExecutionOptions opts{};
+    opts.execution_scope = metallm::metal::ExecutionScope::kFullModel;
+    opts.enable_retained_logits = true;
+    opts.enable_decode_lookahead = true;
+
+    metallm::runtime::WorkloadSettings settings{};
+    settings.worker_limit = 2;
+    settings.reserved_sessions = 2;
+    settings.max_context_tokens = 256;
+    settings.cache_budget_bytes = 256ULL << 20U;
+    settings.max_batch_tokens = 32;
+
+    auto exec_impl = metallm::metal::make_metal_execution(opts);
+    metallm::runtime::ExecutionRegistry reg;
+    reg.add(exec_impl);
+    std::stop_source stop;
+    auto outcome = metallm::runtime::configure_model(
+        fx.store, fx.model, *dev, reg, settings, stop.get_token(),
+        (*tok)->resources());
+    if (!outcome || !outcome->plan.has_value()) {
+      throw std::runtime_error("lookahead alloc diag configure failed");
+    }
+    const metallm::runtime::ReservationLedger ledger(
+        dev->recommended_max_working_set);
+    const auto assessed =
+        metallm::runtime::assess(*outcome->plan, fx.model, *dev, reg, ledger);
+    if (assessed.status != metallm::runtime::Assessment::Status::kEligible ||
+        !assessed.plan.has_value() ||
+        !assessed.plan->decode_lookahead().enabled) {
+      throw std::runtime_error("lookahead alloc diag assess failed");
+    }
+    auto reservation = ledger.reserve(*assessed.plan);
+    if (!reservation) {
+      throw std::runtime_error("lookahead alloc diag reserve failed");
+    }
+    auto prep = metallm::runtime::prepare(fx.model, *assessed.plan,
+                                          std::move(*reservation), *exec_impl,
+                                          fx.store, stop.get_token());
+    if (!prep) {
+      throw std::runtime_error("lookahead alloc diag prepare failed");
+    }
+    auto batch_exec = metallm::metal::create_metal_batch_executor(*prep);
+    if (!batch_exec) {
+      throw std::runtime_error("lookahead alloc diag executor failed");
+    }
+
+    // Zero-allocation public forwarding adapter observing actual accepted
+    // decode and lookahead submissions during measurement without touching
+    // production code or allocating on the hot path.
+    class ZeroAllocLookaheadObserver final
+        : public metallm::inference::BatchExecutor {
+     public:
+      explicit ZeroAllocLookaheadObserver(
+          std::shared_ptr<const metallm::inference::BatchExecutor> inner)
+          : inner_(std::move(inner)) {}
+
+      metallm::inference::BatchCapabilities capabilities() const override {
+        return inner_->capabilities();
+      }
+
+      metallm::Result<void> submit_batch(
+          const metallm::inference::BatchSubmission& submission,
+          metallm::inference::BatchCompletion&& completion) const override {
+        const bool is_decode =
+            (submission.phase == metallm::runtime::ExecutionPhase::kDecode &&
+             submission.rows.size() == 1U);
+        const bool is_lookahead =
+            is_decode && submission.rows[0].lookahead_input.has_value();
+        auto res = inner_->submit_batch(submission, std::move(completion));
+        if (res && is_decode) {
+          accepted_decode_.fetch_add(1U, std::memory_order_relaxed);
+          if (is_lookahead) {
+            accepted_lookahead_.fetch_add(1U, std::memory_order_relaxed);
+          }
+        }
+        return res;
+      }
+
+      void reset_counts() const noexcept {
+        accepted_decode_.store(0U, std::memory_order_relaxed);
+        accepted_lookahead_.store(0U, std::memory_order_relaxed);
+      }
+
+      std::uint64_t accepted_decode() const noexcept {
+        return accepted_decode_.load(std::memory_order_relaxed);
+      }
+
+      std::uint64_t accepted_lookahead() const noexcept {
+        return accepted_lookahead_.load(std::memory_order_relaxed);
+      }
+
+     private:
+      std::shared_ptr<const metallm::inference::BatchExecutor> inner_;
+      mutable std::atomic<std::uint64_t> accepted_decode_{0};
+      mutable std::atomic<std::uint64_t> accepted_lookahead_{0};
+    };
+
+    auto observer = std::make_shared<ZeroAllocLookaheadObserver>(*batch_exec);
+
+    auto cache_pool = std::make_shared<SequenceCachePool>(8);
+    EngineConfig ecfg{};
+    ecfg.model = fx.model;
+    ecfg.tokenizer = *tok;
+    ecfg.prepared_model = *prep;
+    ecfg.cache_pool = cache_pool;
+    ecfg.batch_executor = observer;
+    auto engine = InferenceEngine::create(std::move(ecfg));
+    if (!engine) {
+      throw std::runtime_error("lookahead alloc diag engine failed");
+    }
+
+    auto sess = (*engine)->open_session(SessionOptions{});
+    if (!sess) {
+      throw std::runtime_error("lookahead alloc diag session failed");
+    }
+
+    PromptMessage warm_msg{};
+    warm_msg.role = MessageRole::kUser;
+    warm_msg.content = "warmup";
+    PromptMessage steady_msg{};
+    steady_msg.role = MessageRole::kUser;
+    steady_msg.content = "steady lookahead";
+    PromptMessage resume_msg{};
+    resume_msg.role = MessageRole::kUser;
+    resume_msg.content = "resume";
+    GenerationOptions g_prom{};
+    g_prom.max_output_tokens = 24;
+    g_prom.sampling.temperature = 0.0F;
+
+    // Derive a concrete mid-stream stop string from the deterministic greedy
+    // output of `steady_msg` outside the measurement window so the stop test
+    // genuinely stops early (kStopString) well before max_output_tokens while
+    // an accepted provisional lookahead tail is active and must be discarded.
+    std::string early_stop_str;
+    {
+      auto wr = (*engine)->generate(std::span(&steady_msg, 1), {}, g_prom);
+      if (!wr) throw std::runtime_error("lookahead warmup failed");
+      const auto& wf = wr->wait();
+      if (wf.generated_token_ids.size() < 16U) {
+        throw std::runtime_error("lookahead warmup produced too few tokens");
+      }
+      std::string dec_buf(256, '\0');
+      auto dec =
+          (*tok)->decode_all(wf.generated_token_ids.subspan(8U, 4U), dec_buf,
+                             /*skip_special_tokens=*/true);
+      if (!dec || *dec == 0U) {
+        throw std::runtime_error("failed to derive early stop string");
+      }
+      early_stop_str.assign(dec_buf.data(), *dec);
+    }
+
+    std::array<std::string_view, 1> early_stops{early_stop_str};
+    GenerationOptions g_early_stop{};
+    g_early_stop.max_output_tokens = 24;
+    g_early_stop.stop_strings = early_stops;
+    g_early_stop.sampling.temperature = 0.0F;
+
+    GenerationOptions g_resume{};
+    g_resume.max_output_tokens = 8;
+    g_resume.sampling.temperature = 0.0F;
+
+    // Warmup both single-turn promotion and session early-stop + resume paths
+    // outside the measurement window so dyld TLS and initial Metal residency
+    // are primed.
+    {
+      auto wr = (*engine)->generate(std::span(&warm_msg, 1), {}, g_prom);
+      if (!wr) throw std::runtime_error("lookahead warmup2 failed");
+      (void)wr->wait();
+      auto ws1 = (*sess)->submit(steady_msg, g_early_stop);
+      if (!ws1) throw std::runtime_error("lookahead stop warmup failed");
+      (void)ws1->wait();
+      auto ws2 = (*sess)->submit(resume_msg, g_resume);
+      if (!ws2) throw std::runtime_error("lookahead resume warmup failed");
+      (void)ws2->wait();
+    }
+    sess->reset();
+
+    // Pre-open two fresh sessions outside the measurement window so both start
+    // from identical empty history and deterministically hit `early_stop_str`
+    // (kStopString) before max_output_tokens, discarding an accepted lookahead
+    // tail and resuming cleanly on turn 2 with zero steady-state allocations.
+    auto stop_sess_a = (*engine)->open_session(SessionOptions{});
+    auto stop_sess_b = (*engine)->open_session(SessionOptions{});
+    if (!stop_sess_a || !stop_sess_b) {
+      throw std::runtime_error("lookahead stop session open failed");
+    }
+
+    const auto alloc_before =
+        metallm::metal::detail::query_metal_executor_allocator_sizes(
+            **batch_exec);
+
+    // 4a. Sustained lookahead promotion across KV page boundaries with
+    //     positive observed evidence of accepted lookahead submissions.
+    {
+      observer->reset_counts();
+      bool ok = true;
+      std::size_t gen_tokens = 0;
+      auto snap = measure_scenario([&] {
+        for (int it = 0; it < 3; ++it) {
+          auto req = (*engine)->generate(std::span(&steady_msg, 1), {}, g_prom);
+          if (!req) {
+            ok = false;
+            return;
+          }
+          const auto& fin = req->wait();
+          if (fin.finish_reason != FinishReason::kTokenLimit &&
+              fin.finish_reason != FinishReason::kEosToken) {
+            ok = false;
+            return;
+          }
+          gen_tokens += fin.generated_token_ids.size();
+        }
+      });
+      const std::uint64_t la_accepted = observer->accepted_lookahead();
+      const auto alloc_after =
+          metallm::metal::detail::query_metal_executor_allocator_sizes(
+              **batch_exec);
+      const bool stable = (alloc_before == alloc_after);
+      hs.report_gpu("metal4_decode_lookahead_steady_promotion", snap,
+                    g_cpp_new_calls.load(std::memory_order_relaxed),
+                    g_cpp_new_bytes.load(std::memory_order_relaxed),
+                    ok && stable && gen_tokens > 0U && la_accepted > 0U,
+                    "ok=" + std::to_string(ok) +
+                        " tokens=" + std::to_string(gen_tokens) +
+                        " la_accepted=" + std::to_string(la_accepted) +
+                        " cmd_alloc_stable=" + std::to_string(stable));
+    }
+
+    // 4b. Actual early-stop discard of an accepted provisional lookahead tail
+    //     (kStopString well before max_output_tokens) plus multi-turn KV cache
+    //     resume, requiring positive observed evidence that accepted decode
+    //     submissions exceeded delivered decode tokens (actual tail discard).
+    {
+      bool ok = true;
+      std::size_t early_stops_ok = 0;
+      std::size_t resumes_ok = 0;
+      std::uint64_t la_accepted_total = 0;
+      std::uint64_t discarded_tails = 0;
+
+      std::array<metallm::inference::Session*, 2> sessions{stop_sess_a->get(),
+                                                           stop_sess_b->get()};
+      auto snap = measure_scenario([&] {
+        for (metallm::inference::Session* s : sessions) {
+          observer->reset_counts();
+          auto r1 = s->submit(steady_msg, g_early_stop);
+          if (!r1) {
+            ok = false;
+            return;
+          }
+          const auto& f1 = r1->wait();
+          const std::uint64_t dec_sub = observer->accepted_decode();
+          const std::uint64_t la_sub = observer->accepted_lookahead();
+          const std::uint64_t delivered_dec =
+              f1.generated_token_ids.size() > 1U
+                  ? static_cast<std::uint64_t>(f1.generated_token_ids.size() -
+                                               1U)
+                  : 0ULL;
+          la_accepted_total += la_sub;
+          if (dec_sub > delivered_dec) {
+            discarded_tails += (dec_sub - delivered_dec);
+          }
+          if (!f1.turn_committed ||
+              f1.finish_reason != FinishReason::kStopString) {
+            ok = false;
+            return;
+          }
+          ++early_stops_ok;
+
+          auto r2 = s->submit(resume_msg, g_resume);
+          if (!r2) {
+            ok = false;
+            return;
+          }
+          const auto& f2 = r2->wait();
+          if (!f2.turn_committed || f2.resume_plan.full_recompute ||
+              f2.resume_plan.resume_position == 0U) {
+            ok = false;
+            return;
+          }
+          ++resumes_ok;
+        }
+      });
+      const auto alloc_after =
+          metallm::metal::detail::query_metal_executor_allocator_sizes(
+              **batch_exec);
+      const bool stable = (alloc_before == alloc_after);
+      const bool passed = ok && stable && early_stops_ok == 2U &&
+                          resumes_ok == 2U && la_accepted_total > 0U &&
+                          discarded_tails > 0U;
+      hs.report_gpu("metal4_decode_lookahead_stop_and_reuse", snap,
+                    g_cpp_new_calls.load(std::memory_order_relaxed),
+                    g_cpp_new_bytes.load(std::memory_order_relaxed), passed,
+                    "ok=" + std::to_string(ok) +
+                        " early_stops=" + std::to_string(early_stops_ok) +
+                        " resumes=" + std::to_string(resumes_ok) +
+                        " la_accepted=" + std::to_string(la_accepted_total) +
+                        " discarded_tails=" + std::to_string(discarded_tails) +
+                        " cmd_alloc_stable=" + std::to_string(stable));
+    }
+  }
 }
 
 int main(int argc, char** argv) try {

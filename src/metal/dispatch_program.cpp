@@ -183,6 +183,12 @@ std::string compute_program_key(const MetalDispatchProgram& program,
   material += std::to_string(program.max_in_flight_submissions);
   material += "|SL=";
   material += std::to_string(program.command_slots);
+  material += "|PTV=";
+  material += std::to_string(program.decoder.page_table_views_per_sequence);
+  material += "|DLA=";
+  material += program.output_head.decode_lookahead_enabled ? "1" : "0";
+  material += "|SIDS=";
+  material += std::to_string(program.output_head.selected_id_slot_count);
   material += "|eps=";
   material += std::to_string(eps_bits);
   material += "|emb=";
@@ -4521,15 +4527,36 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
                           "MetalExecutionOptions::max_in_flight_submissions "
                           "must be at least 1");
   }
-  const std::uint32_t max_in_flight = options.max_in_flight_submissions;
-  const std::uint32_t command_slots =
-      options.command_slots == 0 ? std::max<std::uint32_t>(2U, max_in_flight)
-                                 : options.command_slots;
+  const bool all_full_history_kv =
+      !model.state.empty() &&
+      std::all_of(model.state.begin(), model.state.end(),
+                  [](const models::StateSpec& st) noexcept {
+                    return std::holds_alternative<models::FullHistoryKvState>(
+                        st.geometry);
+                  }) &&
+      std::all_of(facts->layers.begin(), facts->layers.end(),
+                  [](const DecoderLayerFacts& lf) noexcept {
+                    return lf.attention.sliding_window == 0U;
+                  });
+  bool decode_lookahead_enabled =
+      facts->has_output_head && options.enable_decode_lookahead &&
+      all_full_history_kv &&
+      (options.command_slots == 0U || options.command_slots >= 2U);
+  std::uint32_t max_in_flight =
+      decode_lookahead_enabled
+          ? std::max<std::uint32_t>(2U, options.max_in_flight_submissions)
+          : options.max_in_flight_submissions;
+  std::uint32_t command_slots = options.command_slots == 0
+                                    ? std::max<std::uint32_t>(2U, max_in_flight)
+                                    : options.command_slots;
   if (command_slots < max_in_flight) {
     return internal::fail(kStage, ErrorCode::kInvalidArgument,
                           "MetalExecutionOptions::command_slots must be at "
                           "least max_in_flight_submissions");
   }
+  std::uint32_t page_table_views_per_seq = decode_lookahead_enabled ? 2U : 1U;
+  std::uint32_t selected_id_slots =
+      decode_lookahead_enabled ? (max_in_flight + 1U) : 0U;
   const std::uint32_t max_sequences =
       std::max<std::uint32_t>(1U, shape.max_sequences);
   if (max_sequences > kMaxAttentionBatchRows) {
@@ -4806,20 +4833,47 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
       dec_tok_raw ? internal::align_up(
                         std::max<std::uint64_t>(256ULL, *dec_tok_raw), 256ULL)
                   : std::nullopt;
-  const auto pt_elems = internal::checked_mul(
-      static_cast<std::uint64_t>(max_sequences) *
-          static_cast<std::uint64_t>(physical_group_count),
-      static_cast<std::uint64_t>(max_pages_per_seq));
-  const auto pt_raw =
-      pt_elems ? internal::checked_mul(*pt_elems, sizeof(std::uint32_t))
-               : std::nullopt;
-  const auto pt_al =
-      pt_raw
-          ? internal::align_up(std::max<std::uint64_t>(256ULL, *pt_raw), 256ULL)
-          : std::nullopt;
+  auto compute_pt_al = [&](std::uint32_t views_per_seq) noexcept
+      -> std::optional<std::uint64_t> {
+    const auto seq_views =
+        internal::checked_mul(static_cast<std::uint64_t>(max_sequences),
+                              static_cast<std::uint64_t>(views_per_seq));
+    const auto group_views =
+        seq_views
+            ? internal::checked_mul(
+                  *seq_views, static_cast<std::uint64_t>(physical_group_count))
+            : std::nullopt;
+    const auto pt_elems =
+        group_views
+            ? internal::checked_mul(
+                  *group_views, static_cast<std::uint64_t>(max_pages_per_seq))
+            : std::nullopt;
+    const auto pt_raw =
+        pt_elems ? internal::checked_mul(*pt_elems, sizeof(std::uint32_t))
+                 : std::nullopt;
+    return pt_raw ? internal::align_up(std::max<std::uint64_t>(256ULL, *pt_raw),
+                                       256ULL)
+                  : std::nullopt;
+  };
+  auto pt_al = compute_pt_al(page_table_views_per_seq);
   if (!tok_al || !dec_tok_al || !pt_al) {
     return internal::fail(kStage, ErrorCode::kLimitExceeded,
                           "decoder staging or page table size overflow");
+  }
+  if (decode_lookahead_enabled && device.max_buffer_length > 0ULL &&
+      *pt_al > device.max_buffer_length) {
+    decode_lookahead_enabled = false;
+    max_in_flight = options.max_in_flight_submissions;
+    command_slots = options.command_slots == 0U
+                        ? std::max<std::uint32_t>(2U, max_in_flight)
+                        : options.command_slots;
+    page_table_views_per_seq = 1U;
+    selected_id_slots = 0U;
+    pt_al = compute_pt_al(1U);
+    if (!pt_al) {
+      return internal::fail(kStage, ErrorCode::kLimitExceeded,
+                            "decoder page table size overflow");
+    }
   }
 
   MetalDispatchProgram program;
@@ -4860,6 +4914,7 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
   dm.max_decode_tokens = max_decode_tokens;
   dm.max_context_tokens = static_cast<std::uint32_t>(max_context);
   dm.max_pages_per_seq = max_pages_per_seq;
+  dm.page_table_views_per_sequence = page_table_views_per_seq;
   dm.physical_group_count = physical_group_count;
   dm.decode_mode = options.attention_decode_mode;
   dm.share_output_buffer = share_output;
@@ -5030,8 +5085,7 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
     const auto total_with_split =
         total_split ? internal::checked_add(base_total, *total_split)
                     : std::nullopt;
-    const bool fits_buf = total_with_split.has_value() &&
-                          (device.max_buffer_length == 0 ||
+    const bool fits_buf = (device.max_buffer_length == 0 ||
                            (max_split_ms_bytes <= device.max_buffer_length &&
                             max_split_v_bytes <= device.max_buffer_length));
     const bool fits_ws =
@@ -5040,7 +5094,7 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
          *total_with_split <= device.recommended_max_working_set) &&
         (shape.metal_scratch_budget_bytes == 0 ||
          *total_with_split <= shape.metal_scratch_budget_bytes);
-    if (!(fits_buf && fits_ws)) {
+    if (!fits_buf || (!fits_ws && !decode_lookahead_enabled)) {
       if (options.attention_decode_mode == AttentionDecodeMode::kDefault) {
         any_split_kv = false;
         max_split_ms_bytes = 0ULL;
@@ -5257,6 +5311,8 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
     oh.handoff_slot_count =
         std::max<std::uint32_t>(max_sequences, max_in_flight);
     oh.enable_retained_logits = options.enable_retained_logits;
+    oh.decode_lookahead_enabled = decode_lookahead_enabled;
+    oh.selected_id_slot_count = selected_id_slots;
 #ifdef METALLM_DIAGNOSTICS
     oh.capture_logits = options.capture_full_model_logits;
 #else
@@ -5509,7 +5565,9 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
     oh.logits_buffer_ids.reserve(max_in_flight);
     oh.pair_scratch_a_buffer_ids.reserve(max_in_flight);
     oh.pair_scratch_b_buffer_ids.reserve(max_in_flight);
-    oh.result_tokens_buffer_ids.reserve(max_in_flight);
+    oh.result_tokens_buffer_ids.reserve(oh.decode_lookahead_enabled
+                                            ? oh.selected_id_slot_count
+                                            : max_in_flight);
     for (std::uint32_t p = 0; p < max_in_flight; ++p) {
       const std::string sp = "_slot_" + std::to_string(p);
       oh.compact_input_buffer_ids.push_back(add_buf(
@@ -5528,10 +5586,22 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
           add_buf("out_pair_b" + sp, runtime::ExecutionPhase::kProjectAndSample,
                   runtime::ScratchBufferRole::kOutputHandoff, p, *pair_bytes,
                   proj_step, proj_step, false, false));
-      oh.result_tokens_buffer_ids.push_back(add_buf(
-          "out_result_tokens" + sp, runtime::ExecutionPhase::kProjectAndSample,
-          runtime::ScratchBufferRole::kOutputHandoff, p, *result_bytes,
-          proj_step, proj_step, true, true));
+      if (!oh.decode_lookahead_enabled) {
+        oh.result_tokens_buffer_ids.push_back(
+            add_buf("out_result_tokens" + sp,
+                    runtime::ExecutionPhase::kProjectAndSample,
+                    runtime::ScratchBufferRole::kOutputHandoff, p,
+                    *result_bytes, proj_step, proj_step, true, true));
+      }
+    }
+    if (oh.decode_lookahead_enabled) {
+      for (std::uint32_t s = 0; s < oh.selected_id_slot_count; ++s) {
+        oh.result_tokens_buffer_ids.push_back(
+            add_buf("out_result_tokens_id_" + std::to_string(s),
+                    runtime::ExecutionPhase::kProjectAndSample,
+                    runtime::ScratchBufferRole::kPrediction, s, *result_bytes,
+                    0, proj_step, true, true));
+      }
     }
   }
 
@@ -5614,6 +5684,23 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
           "out_sample_params" + ss, runtime::ExecutionPhase::kProjectAndSample,
           runtime::ScratchBufferRole::kStaging, s,
           cap.sample_params_buffer_bytes, proj_step, proj_step, true, false));
+    }
+  }
+
+  if (decode_lookahead_enabled && (shape.metal_scratch_budget_bytes > 0ULL ||
+                                   device.recommended_max_working_set > 0ULL)) {
+    const auto packed = runtime::plan_scratch_layout(
+        build_scratch_schedule_from_program(program), device.max_buffer_length);
+    const bool over_budget =
+        !packed ||
+        (shape.metal_scratch_budget_bytes > 0ULL &&
+         packed->total_metal_bytes > shape.metal_scratch_budget_bytes) ||
+        (device.recommended_max_working_set > 0ULL &&
+         packed->total_metal_bytes > device.recommended_max_working_set);
+    if (over_budget) {
+      SegmentConfigOptions fallback = config;
+      fallback.base.enable_decode_lookahead = false;
+      return select_decoder_dispatch_program(model, device, shape, fallback);
     }
   }
 
@@ -6623,6 +6710,13 @@ Result<MetalDispatchProgram> finalize_dispatch_program_layout(
   std::size_t matched_placements = 0;
   for (const runtime::ScratchPlacement& p : scratch_layout.placements) {
     if (const auto it = buf_by_id.find(p.buffer_id); it != buf_by_id.end()) {
+      if (it->second->cpu_visible != p.cpu_visible ||
+          it->second->size_bytes != p.size_bytes) {
+        return internal::fail(
+            kStage, ErrorCode::kInconsistent,
+            "ScratchLayoutPlan buffer visibility or size disagrees with Metal "
+            "dispatch program");
+      }
       it->second->arena_id = p.arena_id;
       it->second->offset = p.offset;
       ++matched_placements;
@@ -6728,6 +6822,36 @@ Result<void> validate_persisted_dispatch_program(
 #endif
     const std::uint32_t expected_pg_count =
         count_model_kv_physical_groups(model);
+    const bool persisted_lookahead =
+        workload_is_full_model(config.workload) &&
+        persisted.output_head.decode_lookahead_enabled;
+    const std::uint32_t dec_expected_in_flight =
+        persisted_lookahead ? std::max<std::uint32_t>(2U, expected_in_flight)
+                            : expected_in_flight;
+    const std::uint32_t dec_expected_slots =
+        options.command_slots == 0U
+            ? std::max<std::uint32_t>(2U, dec_expected_in_flight)
+            : options.command_slots;
+    const std::uint32_t expected_pt_views = persisted_lookahead ? 2U : 1U;
+    const bool all_full_history_kv =
+        !model.state.empty() &&
+        std::all_of(model.state.begin(), model.state.end(),
+                    [](const models::StateSpec& st) noexcept {
+                      return std::holds_alternative<models::FullHistoryKvState>(
+                          st.geometry);
+                    }) &&
+        std::all_of(facts->layers.begin(), facts->layers.end(),
+                    [](const DecoderLayerFacts& lf) noexcept {
+                      return lf.attention.sliding_window == 0U;
+                    });
+    if (persisted_lookahead &&
+        (!options.enable_decode_lookahead || !all_full_history_kv ||
+         dec_expected_in_flight < 2U || dec_expected_slots < 2U)) {
+      return internal::fail(
+          kStage, ErrorCode::kInconsistent,
+          "persisted Metal decode lookahead program is incompatible with "
+          "options, state layout, or concurrency limits");
+    }
     if (!dm.enabled || dm.layer_count != facts->layer_count ||
         dm.layers.size() != facts->layers.size() ||
         dm.requested_residual_mode != options.decoder_residual_mode ||
@@ -6739,21 +6863,22 @@ Result<void> validate_persisted_dispatch_program(
         dm.diagnostic_capture_layer != expected_dcap ||
         dm.max_sequences > kMaxAttentionBatchRows ||
         dm.max_sequences != std::max<std::uint32_t>(1U, shape.max_sequences) ||
+        dm.page_table_views_per_sequence != expected_pt_views ||
         dm.physical_group_count != expected_pg_count ||
         dm.max_decode_tokens !=
             std::max<std::uint32_t>(
                 1U, std::min(dm.max_sequences, expected_max_tokens)) ||
         dm.max_context_tokens != shape.max_context_tokens ||
-        dm.decode_primary_out_buffer_ids.size() != expected_in_flight ||
-        dm.decode_params_buffer_ids.size() != expected_slots ||
-        dm.decode_token_ids_buffer_ids.size() != expected_slots ||
-        dm.decode_attn_meta_buffer_ids.size() != expected_slots ||
+        dm.decode_primary_out_buffer_ids.size() != dec_expected_in_flight ||
+        dm.decode_params_buffer_ids.size() != dec_expected_slots ||
+        dm.decode_token_ids_buffer_ids.size() != dec_expected_slots ||
+        dm.decode_attn_meta_buffer_ids.size() != dec_expected_slots ||
         persisted.hidden_size != facts->hidden_size ||
         persisted.vocab_size != facts->vocab_size ||
         persisted.embed_binding_index != facts->embed_binding_index ||
         persisted.max_batch_tokens != expected_max_tokens ||
-        persisted.max_in_flight_submissions != expected_in_flight ||
-        persisted.command_slots != expected_slots) {
+        persisted.max_in_flight_submissions != dec_expected_in_flight ||
+        persisted.command_slots != dec_expected_slots) {
       return internal::fail(
           kStage, ErrorCode::kInconsistent,
           "persisted Metal decoder dispatch program does not match model, "
@@ -6821,13 +6946,19 @@ Result<void> validate_persisted_dispatch_program(
           oh.capture_logits != expected_capture ||
           oh.handoff_row_buffer_ids.size() != oh.handoff_slot_count ||
           oh.handoff_slot_count <
-              std::max(dm.max_sequences, expected_in_flight) ||
-          oh.compact_input_buffer_ids.size() != expected_in_flight ||
-          oh.logits_buffer_ids.size() != expected_in_flight ||
-          oh.pair_scratch_a_buffer_ids.size() != expected_in_flight ||
-          oh.pair_scratch_b_buffer_ids.size() != expected_in_flight ||
-          oh.result_tokens_buffer_ids.size() != expected_in_flight ||
-          oh.sample_params_buffer_ids.size() != expected_slots ||
+              std::max(dm.max_sequences, dec_expected_in_flight) ||
+          oh.compact_input_buffer_ids.size() != dec_expected_in_flight ||
+          oh.logits_buffer_ids.size() != dec_expected_in_flight ||
+          oh.pair_scratch_a_buffer_ids.size() != dec_expected_in_flight ||
+          oh.pair_scratch_b_buffer_ids.size() != dec_expected_in_flight ||
+          (oh.decode_lookahead_enabled
+               ? (oh.selected_id_slot_count != dec_expected_in_flight + 1U ||
+                  oh.result_tokens_buffer_ids.size() !=
+                      oh.selected_id_slot_count)
+               : (oh.selected_id_slot_count != 0U ||
+                  oh.result_tokens_buffer_ids.size() !=
+                      dec_expected_in_flight)) ||
+          oh.sample_params_buffer_ids.size() != dec_expected_slots ||
           oh.vocab_row_ranges.empty()) {
         return internal::fail(
             kStage, ErrorCode::kInconsistent,
@@ -7370,6 +7501,20 @@ Result<runtime::ExecutionShapeCosts> compute_shape_costs_from_program(
   auto host_total = internal::checked_add(kExecutorBaseHostBytes, *slot_host);
   host_total = host_total ? internal::checked_add(*host_total, *pipe_host)
                           : std::nullopt;
+  if (program.decoder.enabled) {
+    const std::uint64_t pt_cache_entries =
+        static_cast<std::uint64_t>(program.decoder.physical_group_count) *
+        static_cast<std::uint64_t>(program.decoder.max_sequences) *
+        static_cast<std::uint64_t>(std::max<std::uint32_t>(
+            1U, program.decoder.page_table_views_per_sequence));
+    const std::uint64_t extra_meta_host =
+        pt_cache_entries * 48ULL +
+        static_cast<std::uint64_t>(program.output_head.selected_id_slot_count) *
+            64ULL;
+    host_total = host_total
+                     ? internal::checked_add(*host_total, extra_meta_host)
+                     : std::nullopt;
+  }
   host_total = host_total
                    ? internal::checked_add(*host_total, capture_host_bytes)
                    : std::nullopt;
@@ -7717,6 +7862,8 @@ std::string serialize_dispatch_program(const MetalDispatchProgram& program) {
       {"max_decode_tokens", JsonValue::make_unsigned(dm.max_decode_tokens)},
       {"max_context_tokens", JsonValue::make_unsigned(dm.max_context_tokens)},
       {"max_pages_per_seq", JsonValue::make_unsigned(dm.max_pages_per_seq)},
+      {"page_table_views_per_sequence",
+       JsonValue::make_unsigned(dm.page_table_views_per_sequence)},
       {"physical_group_count",
        JsonValue::make_unsigned(dm.physical_group_count)},
       {"decode_mode",
@@ -7863,6 +8010,10 @@ std::string serialize_dispatch_program(const MetalDispatchProgram& program) {
       {"enable_retained_logits",
        JsonValue::make_bool(oh.enable_retained_logits)},
       {"capture_logits", JsonValue::make_bool(oh.capture_logits)},
+      {"decode_lookahead_enabled",
+       JsonValue::make_bool(oh.decode_lookahead_enabled)},
+      {"selected_id_slot_count",
+       JsonValue::make_unsigned(oh.selected_id_slot_count)},
       {"final_rmsnorm_decode_pipeline_id",
        JsonValue::make_unsigned(oh.final_rmsnorm_decode_pipeline_id)},
       {"final_fused_res_norm_decode_pipeline_id",
@@ -8523,6 +8674,7 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
     auto mdt = req_u64(*dec_obj, "max_decode_tokens", file);
     auto mc = req_u64(*dec_obj, "max_context_tokens", file);
     auto mp = req_u64(*dec_obj, "max_pages_per_seq", file);
+    auto ptv = req_u64(*dec_obj, "page_table_views_per_sequence", file);
     auto pgc = req_u64(*dec_obj, "physical_group_count", file);
     auto dmode = req_u64(*dec_obj, "decode_mode", file);
     auto sh = req_bool(*dec_obj, "share_output_buffer", file);
@@ -8581,15 +8733,15 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
         parse_u32_vec(*dec_obj, "decode_diag_next_in_norm_buffer_ids");
     auto pt_b = req_u64(*dec_obj, "page_table_buffer_id", file);
     if (!en || !lc || !rqrm || !rsrm || !lpcb || !cbs || !pg || !kvc || !kva ||
-        !ms || !mdt || !mc || !mp || !pgc || !dmode || !sh || !sep || !p_cow ||
-        !mqkv || !mq || !mkv || !mffn || !dcap || layers_arr == nullptr ||
-        !layers_arr->is_array() || !rb_b || !qkv_b || !q_b || !kt_b || !vt_b ||
-        !ao_b || !ab_b || !gu_b || !fa_b || !fb_b || !am_b || !dra_b ||
-        !drb_b || !dn_b || !dp_b || !dqkv_b || !dq_b || !dkt_b || !dvt_b ||
-        !dao_b || !dab_b || !dgu_b || !dfa_b || !dfb_b || !sms_b || !sv_b ||
-        !dpar_b || !dtok_b || !dam_b || !di_b || !din_b || !dpa_b || !dfn_b ||
-        !dout_b || !dnn_b || !ddi_b || !ddin_b || !ddpa_b || !ddfn_b ||
-        !ddout_b || !ddnn_b || !pt_b) {
+        !ms || !mdt || !mc || !mp || !ptv || *ptv == 0U || !pgc || !dmode ||
+        !sh || !sep || !p_cow || !mqkv || !mq || !mkv || !mffn || !dcap ||
+        layers_arr == nullptr || !layers_arr->is_array() || !rb_b || !qkv_b ||
+        !q_b || !kt_b || !vt_b || !ao_b || !ab_b || !gu_b || !fa_b || !fb_b ||
+        !am_b || !dra_b || !drb_b || !dn_b || !dp_b || !dqkv_b || !dq_b ||
+        !dkt_b || !dvt_b || !dao_b || !dab_b || !dgu_b || !dfa_b || !dfb_b ||
+        !sms_b || !sv_b || !dpar_b || !dtok_b || !dam_b || !di_b || !din_b ||
+        !dpa_b || !dfn_b || !dout_b || !dnn_b || !ddi_b || !ddin_b || !ddpa_b ||
+        !ddfn_b || !ddout_b || !ddnn_b || !pt_b) {
       return internal::fail(kStage, ErrorCode::kMalformed,
                             "malformed decoder object in dispatch program",
                             std::string(file));
@@ -8608,6 +8760,7 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
     dm.max_decode_tokens = static_cast<std::uint32_t>(*mdt);
     dm.max_context_tokens = static_cast<std::uint32_t>(*mc);
     dm.max_pages_per_seq = static_cast<std::uint32_t>(*mp);
+    dm.page_table_views_per_sequence = static_cast<std::uint32_t>(*ptv);
     dm.physical_group_count = static_cast<std::uint32_t>(*pgc);
     dm.decode_mode = static_cast<AttentionDecodeMode>(*dmode);
     dm.share_output_buffer = *sh;
@@ -8794,6 +8947,8 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
       auto pst = req_u64(*oh_val, "pair_scratch_total_pairs", file);
       auto ret = req_bool(*oh_val, "enable_retained_logits", file);
       auto cap = req_bool(*oh_val, "capture_logits", file);
+      auto dla_en = req_bool(*oh_val, "decode_lookahead_enabled", file);
+      auto sids = req_u64(*oh_val, "selected_id_slot_count", file);
       auto p_frd = req_u64(*oh_val, "final_rmsnorm_decode_pipeline_id", file);
       auto p_ffrd =
           req_u64(*oh_val, "final_fused_res_norm_decode_pipeline_id", file);
@@ -8827,12 +8982,12 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
       const JsonValue* vrr_arr = oh_val->find("vocab_row_ranges");
       if (!rqn || !rsn || !rqsm || !rssm || !tksc || !tksb || !tklc || !tklb ||
           !onb || !ohb || !tied || !eps || !onop || !ohop || !vs || !mpr ||
-          !hsc || !lse || !psp || !pst || !ret || !cap || !p_frd || !p_ffrd ||
-          !p_frs || !p_ffrs || !p_hg || !p_cr || !p_at || !p_af || !p_t20t ||
-          !p_t20m || !p_bm128 || !p_bg20 || !p_t20d || !p_t64t || !p_t64m ||
-          !p_bm256 || !p_bg64 || !p_t64d || !p_gen || !b_hr || !b_ci || !b_lg ||
-          !b_pa || !b_pb || !b_rt || !b_sp || vrr_arr == nullptr ||
-          !vrr_arr->is_array()) {
+          !hsc || !lse || !psp || !pst || !ret || !cap || !dla_en || !sids ||
+          !p_frd || !p_ffrd || !p_frs || !p_ffrs || !p_hg || !p_cr || !p_at ||
+          !p_af || !p_t20t || !p_t20m || !p_bm128 || !p_bg20 || !p_t20d ||
+          !p_t64t || !p_t64m || !p_bm256 || !p_bg64 || !p_t64d || !p_gen ||
+          !b_hr || !b_ci || !b_lg || !b_pa || !b_pb || !b_rt || !b_sp ||
+          vrr_arr == nullptr || !vrr_arr->is_array()) {
         return internal::fail(kStage, ErrorCode::kMalformed,
                               "malformed output_head section in dispatch "
                               "program",
@@ -8861,6 +9016,8 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
       oh.pair_scratch_total_pairs = *pst;
       oh.enable_retained_logits = *ret;
       oh.capture_logits = *cap;
+      oh.decode_lookahead_enabled = *dla_en;
+      oh.selected_id_slot_count = static_cast<std::uint32_t>(*sids);
       oh.final_rmsnorm_decode_pipeline_id = static_cast<std::uint32_t>(*p_frd);
       oh.final_fused_res_norm_decode_pipeline_id =
           static_cast<std::uint32_t>(*p_ffrd);

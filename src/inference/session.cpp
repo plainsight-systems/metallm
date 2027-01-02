@@ -319,6 +319,7 @@ struct GenerationRequest::Slot {
   std::condition_variable data_cv;
   std::condition_variable space_cv;
   ByteRing output_ring;
+  std::atomic<std::size_t> output_ring_used_bytes{0};
   bool stream_discarded = false;
   bool cancelled = false;
   bool finished = false;
@@ -491,6 +492,8 @@ bool push_output(std::string_view chunk) {
         return true;
       }
       output_ring.write(piece);
+      output_ring_used_bytes.store(output_ring.size(),
+                                   std::memory_order_release);
 #ifdef METALLM_DIAGNOSTICS
       update_ring_peak(output_ring.size());
 #endif
@@ -506,6 +509,7 @@ void discard_pending_output() noexcept {
     const std::scoped_lock lock(mutex);
     stream_discarded = true;
     output_ring.clear();
+    output_ring_used_bytes.store(0, std::memory_order_release);
   }
   space_cv.notify_all();
   data_cv.notify_all();
@@ -560,6 +564,7 @@ struct GenerationRequest::Pool {
     // Reset per-turn state (zero heap allocations, including cancellation).
     slot->cancel_state.reset();
     slot->output_ring.reset(logical_queue_limit);
+    slot->output_ring_used_bytes.store(0, std::memory_order_release);
     slot->stream_discarded = false;
     slot->cancelled = false;
     slot->finished = false;
@@ -1698,11 +1703,13 @@ void cancel_slot(InferenceEngine::State& eng, GenerationRequest::Slot* slot) {
     if (slot->finished) {
       slot->stream_discarded = true;
       slot->output_ring.clear();
+      slot->output_ring_used_bytes.store(0, std::memory_order_release);
       return;
     }
     slot->cancelled = true;
     slot->stream_discarded = true;
     slot->output_ring.clear();
+    slot->output_ring_used_bytes.store(0, std::memory_order_release);
   }
   slot->cancel_state.request_stop();
   slot->space_cv.notify_all();
@@ -1812,7 +1819,9 @@ void InferenceEngine::State::enqueue_slot(GenerationRequest::Slot* slot) {
       .known_branch_point = slot->known_branch_point,
       .sampling_policy = slot->sampling_policy,
       .resume_plan_out = &slot->resume_plan,
-      .base_cache_lease_out = &slot->base_cache_lease});
+      .base_cache_lease_out = &slot->base_cache_lease,
+      .output_ring_used = &slot->output_ring_used_bytes,
+      .output_ring_capacity = slot->output_ring.limit()});
 }
 
 // --- Persistent Worker Loop ------------------------------------------------
@@ -2059,6 +2068,8 @@ std::optional<std::size_t> GenerationRequest::next_output(std::span<char> dst) {
       return std::nullopt;
     }
     n = slot_->output_ring.read(dst);
+    slot_->output_ring_used_bytes.store(slot_->output_ring.size(),
+                                        std::memory_order_release);
   }
   slot_->space_cv.notify_all();
   return n;
@@ -2078,6 +2089,7 @@ const GenerationResult& GenerationRequest::wait() {
     // deadlock when the caller skips reading output.
     slot_->stream_discarded = true;
     slot_->output_ring.clear();
+    slot_->output_ring_used_bytes.store(0, std::memory_order_release);
     lock.unlock();
     slot_->space_cv.notify_all();
     slot_->data_cv.notify_all();

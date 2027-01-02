@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -43,6 +46,7 @@ struct PreparePredParams {
   std::uint32_t workers = 4;
   std::uint32_t batch_tokens = 64;
   std::uint64_t context_tokens = 256;
+  std::uint32_t extra_paged_cache_pages = 0;
   bool reopen_existing = false;
   bool create_runner = true;
   std::shared_ptr<const tokenizer::PreparedTokenizer> tokenizer;
@@ -68,6 +72,7 @@ PreparedPredictionModel prepare_full_model(
   ws.reserved_sessions = params.workers;
   ws.max_batch_tokens = params.batch_tokens;
   ws.max_context_tokens = params.context_tokens;
+  ws.extra_paged_cache_pages = params.extra_paged_cache_pages;
   ws.cache_budget_bytes = 2ULL * kGiB;
 
   using TokRes = std::decay_t<decltype(params.tokenizer->resources())>;
@@ -1218,6 +1223,674 @@ TEST(MetalOutputSamplingGpuTest,
       static_cast<std::uint64_t>(fin2.prompt_tokens) +
       static_cast<std::uint64_t>(fin2.generated_token_ids.size() - 1U);
   EXPECT_EQ(cache_pool->live_tokens(), expected_processed_after_turn2);
+}
+
+// Contract: On the real Metal 4 GPU path (`InferenceEngine` + `HostScheduler`
+// + `MetalBatchExecutor` on a single-worker `PreparedModel`), one-step decode
+// lookahead actually accepts and completes dependent Metal submissions with
+// distinct live page-table views, full producer selected-ID lease retention,
+// disjoint writable scratch leases, monotonic generation coordinates, exact
+// serial parity across greedy and seeded stochastic sampling, committed KV
+// cache reuse, survival across concurrent creation of a second executor on the
+// same `PreparedModel`, explicit 16-way split-KV budget fallback + reopen, and
+// clean `kUnsupported` refusal on non-lookahead plans.
+TEST(MetalOutputSamplingGpuTest,
+     DecodeLookaheadSerialParityStopReuseAndExecutorContracts) {
+  auto spec = make_tied_tokenizer_spec();
+  spec.vocab = 261;  // Match minimal_qwen3_tokenizer_json defined token count.
+  auto fx = build_synthetic_attention_fixture(spec);
+  auto tok = tokenizer::PreparedTokenizer::load(fx.store, fx.model);
+  ASSERT_TRUE(tok) << tok.error().detail;
+
+  MetalExecutionOptions mopts{};
+  mopts.execution_scope = ExecutionScope::kFullModel;
+  mopts.enable_retained_logits = true;
+  mopts.enable_decode_lookahead = true;
+  // Single logical worker: lookahead must overlap two submissions without
+  // increasing worker count.
+  auto pm = prepare_full_model(fx, mopts,
+                               {.workers = 1,
+                                .batch_tokens = 32,
+                                .context_tokens = 256,
+                                .reopen_existing = false,
+                                .create_runner = false,
+                                .tokenizer = *tok});
+  ASSERT_TRUE(pm.prepared->plan().decode_lookahead().enabled);
+  EXPECT_EQ(pm.prepared->plan().max_sequences(), 1U);
+  EXPECT_EQ(pm.prepared->plan().decode_lookahead().max_lead_steps, 1U);
+  EXPECT_GE(pm.prepared->plan().decode_lookahead().selected_id_slots, 3U);
+  EXPECT_GE(
+      pm.prepared->plan().decode_lookahead().page_table_views_per_sequence, 2U);
+
+  // Reopening the persisted active configuration from disk must preserve the
+  // DecodeLookaheadPlan and plan ID without rebuilding.
+  auto pm_reopened = prepare_full_model(fx, mopts,
+                                        {.workers = 1,
+                                         .batch_tokens = 32,
+                                         .context_tokens = 256,
+                                         .reopen_existing = true,
+                                         .create_runner = false,
+                                         .tokenizer = *tok});
+  EXPECT_EQ(pm_reopened.plan_id, pm.plan_id);
+  EXPECT_EQ(pm_reopened.prepared->plan().decode_lookahead(),
+            pm.prepared->plan().decode_lookahead());
+
+  // Public forwarding adapter around the real MetalBatchExecutor that observes
+  // actual accepted lookahead dependencies, distinct live views, complete
+  // producer lease membership, writable disjointness, and optional
+  // non-blocking deferral of one lookahead successor.
+  struct ProbeState {
+    struct DecodeRecord {
+      std::uint32_t slot_index = 0;
+      std::uint32_t page_table_view = 0;
+      std::vector<inference::BatchScratchLease> leases;
+    };
+    struct PendingSubmission {
+      inference::BatchSubmission submission{};
+      inference::BatchCompletion completion;
+      std::uint64_t producer_gen_index = 0;
+      bool present = false;
+      bool forwarding = false;
+    };
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::map<std::uint64_t, DecodeRecord> seen_decodes;
+    std::uint32_t lookahead_submitted = 0;
+    bool all_producer_leases_listed = true;
+    bool all_views_distinct = true;
+    bool all_writable_leases_disjoint = true;
+    std::vector<std::uint64_t> decode_gen_indices;
+
+    // Optional non-blocking deferral: when enabled, accepts one matching
+    // lookahead successor locally so the coordinator stays free to publish the
+    // producer's output before the test forwards the deferred submission.
+    bool defer_matching_lookahead = false;
+    std::vector<bool> defer_eligible_producer_gen;
+    PendingSubmission deferred;
+  };
+
+  class ObservingForwardExecutor final : public inference::BatchExecutor {
+   public:
+    ObservingForwardExecutor(
+        std::shared_ptr<const inference::BatchExecutor> inner,
+        std::shared_ptr<ProbeState> state)
+        : inner_(std::move(inner)), state_(std::move(state)) {}
+
+    inference::BatchCapabilities capabilities() const override {
+      return inner_->capabilities();
+    }
+
+    Result<void> submit_batch(
+        const inference::BatchSubmission& submission,
+        inference::BatchCompletion&& completion) const override {
+      const bool is_decode =
+          (submission.phase == runtime::ExecutionPhase::kDecode &&
+           submission.rows.size() == 1U);
+      const bool is_lookahead =
+          is_decode && submission.rows[0].lookahead_input.has_value();
+
+      auto leases_overlap = [](const inference::BatchScratchLease& a,
+                               const inference::BatchScratchLease& b) {
+        if (a.target != b.target || a.arena_id != b.arena_id) {
+          return false;
+        }
+        const std::uint64_t a_end = a.offset + a.size_bytes;
+        const std::uint64_t b_end = b.offset + b.size_bytes;
+        return a.offset < b_end && b.offset < a_end;
+      };
+
+      if (is_decode) {
+        const inference::BatchRow& row = submission.rows[0];
+        std::unique_lock lock(state_->mutex);
+        // Do not let a subsequent lookahead overtake a still-deferred
+        // predecessor; transient refusal keeps the deferred predecessor intact.
+        if (state_->deferred.present && is_lookahead) {
+          Error err{};
+          err.stage = Stage::kInference;
+          err.code = ErrorCode::kBusy;
+          err.retryability = Retryability::kTransient;
+          err.detail = "deferred lookahead predecessor pending";
+          return std::unexpected(std::move(err));
+        }
+
+        state_->decode_gen_indices.push_back(row.sampling.generation_index);
+        if (row.lookahead_input.has_value()) {
+          const inference::DecodeLookaheadInput& li = *row.lookahead_input;
+          bool found_exact_lease = false;
+          for (const auto& s : submission.scratch_leases) {
+            if (s == li.selected_id_lease) {
+              found_exact_lease = true;
+              break;
+            }
+          }
+          if (!found_exact_lease) {
+            state_->all_producer_leases_listed = false;
+          }
+          if (const auto it =
+                  state_->seen_decodes.find(li.producer_submission_id);
+              it != state_->seen_decodes.end()) {
+            if (row.page_table_view == it->second.page_table_view) {
+              state_->all_views_distinct = false;
+            }
+            for (const auto& sl : submission.scratch_leases) {
+              if (sl == li.selected_id_lease) {
+                continue;  // Exempt only the exact producer read lease.
+              }
+              for (const auto& pl : it->second.leases) {
+                if (leases_overlap(sl, pl)) {
+                  state_->all_writable_leases_disjoint = false;
+                }
+              }
+            }
+          }
+        }
+
+        state_->seen_decodes[submission.submission_id] =
+            ProbeState::DecodeRecord{
+                .slot_index = row.slot_index,
+                .page_table_view = row.page_table_view,
+                .leases = {submission.scratch_leases.begin(),
+                           submission.scratch_leases.end()},
+            };
+
+        if (is_lookahead && state_->defer_matching_lookahead &&
+            !state_->deferred.present &&
+            row.sampling.generation_index >= 2ULL) {
+          const std::size_t prod_gen =
+              static_cast<std::size_t>(row.sampling.generation_index - 1ULL);
+          if (prod_gen < state_->defer_eligible_producer_gen.size() &&
+              state_->defer_eligible_producer_gen[prod_gen]) {
+            state_->defer_matching_lookahead = false;
+            state_->deferred.submission = submission;
+            state_->deferred.completion = std::move(completion);
+            state_->deferred.producer_gen_index = prod_gen;
+            state_->deferred.present = true;
+            state_->cv.notify_all();
+            return {};
+          }
+        }
+      }
+
+      auto ok = inner_->submit_batch(submission, std::move(completion));
+      if (ok && is_lookahead) {
+        const std::scoped_lock lk(state_->mutex);
+        ++state_->lookahead_submitted;
+      }
+      return ok;
+    }
+
+    Result<void> forward_deferred() const {
+      inference::BatchSubmission sub{};
+      inference::BatchCompletion comp;
+      {
+        const std::scoped_lock lk(state_->mutex);
+        if (!state_->deferred.present || state_->deferred.forwarding) {
+          Error err{};
+          err.stage = Stage::kInference;
+          err.code = ErrorCode::kInconsistent;
+          err.detail = "no deferred lookahead submission present";
+          return std::unexpected(std::move(err));
+        }
+        sub = state_->deferred.submission;
+        comp = std::move(state_->deferred.completion);
+        state_->deferred.forwarding = true;
+      }
+      auto ok = inner_->submit_batch(sub, std::move(comp));
+      {
+        const std::scoped_lock lk(state_->mutex);
+        state_->deferred.present = false;
+        state_->deferred.forwarding = false;
+        if (ok) {
+          ++state_->lookahead_submitted;
+        }
+      }
+      return ok;
+    }
+
+    void abort_deferred() const noexcept {
+      inference::BatchCompletion comp;
+      {
+        const std::scoped_lock lk(state_->mutex);
+        state_->defer_matching_lookahead = false;
+        if (!state_->deferred.present || state_->deferred.forwarding) {
+          return;
+        }
+        comp = std::move(state_->deferred.completion);
+        state_->deferred.present = false;
+      }
+      if (static_cast<bool>(comp)) {
+        comp.complete(inference::BatchCompletionStatus{
+            .ok = false,
+            .error_code = ErrorCode::kCancelled,
+            .retryability = Retryability::kTransient,
+            .detail = "test unwind aborted deferred submission",
+            .fallback_eligible = false});
+      }
+    }
+
+   private:
+    std::shared_ptr<const inference::BatchExecutor> inner_;
+    std::shared_ptr<ProbeState> state_;
+  };
+
+  struct TwoTurnRequest {
+    const models::ResolvedModel* model = nullptr;
+    std::shared_ptr<const tokenizer::PreparedTokenizer> tokenizer;
+    std::shared_ptr<const PreparedModel> prepared;
+    bool enable_lookahead = false;
+    inference::SamplingOptions sampling{};
+    std::uint32_t turn1_tokens = 0;
+    std::uint32_t turn2_tokens = 0;
+    bool expect_turn2_kv_reuse = false;
+  };
+  struct TwoTurnResult {
+    std::vector<std::uint32_t> t1;
+    std::vector<std::uint32_t> t2;
+    std::uint64_t live_t1 = 0;
+    std::uint64_t live_t2 = 0;
+    std::uint64_t resume_pos_t2 = 0;
+    std::shared_ptr<ProbeState> probe;
+  };
+  auto run_two_turns = [&](const TwoTurnRequest& spec_req) {
+    TwoTurnResult out{};
+    out.probe = std::make_shared<ProbeState>();
+    MetalExecutorOptions ex_opts{};
+    ex_opts.enable_decode_lookahead = spec_req.enable_lookahead;
+    auto real_exec = create_metal_batch_executor(spec_req.prepared, ex_opts);
+    EXPECT_TRUE(real_exec) << (real_exec ? "" : real_exec.error().detail);
+    if (!real_exec) {
+      return out;
+    }
+    EXPECT_EQ((*real_exec)->capabilities().supports_decode_lookahead,
+              spec_req.enable_lookahead);
+    EXPECT_GE((*real_exec)->capabilities().page_table_views_per_sequence, 2U);
+
+    auto adapter =
+        std::make_shared<ObservingForwardExecutor>(*real_exec, out.probe);
+
+    auto pool = std::make_shared<inference::SequenceCachePool>(8);
+    inference::EngineConfig ecfg{};
+    ecfg.model = spec_req.model != nullptr ? *spec_req.model : fx.model;
+    ecfg.tokenizer = spec_req.tokenizer ? spec_req.tokenizer : *tok;
+    ecfg.prepared_model = spec_req.prepared;
+    ecfg.cache_pool = pool;
+    ecfg.batch_executor = adapter;
+    auto engine = inference::InferenceEngine::create(std::move(ecfg));
+    EXPECT_TRUE(engine) << (engine ? "" : engine.error().detail);
+    if (!engine) {
+      return out;
+    }
+
+    auto sess = (*engine)->open_session({});
+    EXPECT_TRUE(sess) << (sess ? "" : sess.error().detail);
+    if (!sess) {
+      return out;
+    }
+
+    tokenizer::PromptMessage msg1{};
+    msg1.role = tokenizer::MessageRole::kUser;
+    msg1.content = "hello world";
+    inference::GenerationOptions g1{};
+    g1.max_output_tokens = spec_req.turn1_tokens;
+    g1.sampling = spec_req.sampling;
+    auto r1 = (*sess)->submit(msg1, g1);
+    EXPECT_TRUE(r1) << (r1 ? "" : r1.error().detail);
+    if (!r1) {
+      return out;
+    }
+    const auto& fin1 = r1->wait();
+    EXPECT_TRUE(fin1.finish_reason == inference::FinishReason::kTokenLimit ||
+                fin1.finish_reason == inference::FinishReason::kEosToken)
+        << "turn1 err=" << fin1.error_detail;
+    EXPECT_TRUE(fin1.turn_committed);
+    out.t1.assign(fin1.generated_token_ids.begin(),
+                  fin1.generated_token_ids.end());
+    out.live_t1 = pool->live_tokens();
+
+    tokenizer::PromptMessage msg2{};
+    msg2.role = tokenizer::MessageRole::kUser;
+    msg2.content = "follow up";
+    inference::GenerationOptions g2{};
+    g2.max_output_tokens = spec_req.turn2_tokens;
+    g2.sampling = spec_req.sampling;
+    auto r2 = (*sess)->submit(msg2, g2);
+    EXPECT_TRUE(r2) << (r2 ? "" : r2.error().detail);
+    if (!r2) {
+      return out;
+    }
+    const auto& fin2 = r2->wait();
+    EXPECT_TRUE(fin2.finish_reason == inference::FinishReason::kTokenLimit ||
+                fin2.finish_reason == inference::FinishReason::kEosToken)
+        << "turn2 err=" << fin2.error_detail;
+    EXPECT_TRUE(fin2.turn_committed);
+    if (spec_req.expect_turn2_kv_reuse) {
+      EXPECT_FALSE(fin2.resume_plan.full_recompute);
+      EXPECT_GT(fin2.resume_plan.resume_position, 0U);
+    }
+    out.resume_pos_t2 = fin2.resume_plan.resume_position;
+    out.t2.assign(fin2.generated_token_ids.begin(),
+                  fin2.generated_token_ids.end());
+    out.live_t2 = pool->live_tokens();
+    return out;
+  };
+
+  // 1. Greedy parity crossing KV page boundaries (24 tokens > 16-token page)
+  //    on a single logical worker, proving actual Metal lookahead acceptance,
+  //    distinct live views, exact producer lease retention, disjoint writable
+  //    leases, and monotonic generation indices.
+  std::vector<std::uint32_t> greedy_serial_t1;
+  {
+    inference::SamplingOptions greedy{};
+    greedy.temperature = 0.0F;
+    const auto ser = run_two_turns({.model = &fx.model,
+                                    .tokenizer = *tok,
+                                    .prepared = pm.prepared,
+                                    .enable_lookahead = false,
+                                    .sampling = greedy,
+                                    .turn1_tokens = 24U,
+                                    .turn2_tokens = 12U,
+                                    .expect_turn2_kv_reuse = false});
+    const auto la = run_two_turns({.model = &fx.model,
+                                   .tokenizer = *tok,
+                                   .prepared = pm.prepared,
+                                   .enable_lookahead = true,
+                                   .sampling = greedy,
+                                   .turn1_tokens = 24U,
+                                   .turn2_tokens = 12U,
+                                   .expect_turn2_kv_reuse = false});
+    EXPECT_EQ(la.t1, ser.t1);
+    EXPECT_EQ(la.t2, ser.t2);
+    EXPECT_EQ(la.live_t1, ser.live_t1);
+    EXPECT_EQ(la.live_t2, ser.live_t2);
+    EXPECT_EQ(ser.probe->lookahead_submitted, 0U);
+    EXPECT_GT(la.probe->lookahead_submitted, 0U);
+    EXPECT_TRUE(la.probe->all_producer_leases_listed);
+    EXPECT_TRUE(la.probe->all_views_distinct);
+    EXPECT_TRUE(la.probe->all_writable_leases_disjoint);
+    EXPECT_GE(la.probe->decode_gen_indices.size(),
+              (la.t1.size() - 1U) + (la.t2.size() - 1U));
+    EXPECT_EQ(la.probe->decode_gen_indices.front(), 1U);
+    greedy_serial_t1 = ser.t1;
+  }
+
+  // 2. Seeded stochastic sampling parity on the same single-worker plan, plus
+  //    committed multi-turn KV cache reuse on a two-backing-slice plan running
+  //    one active session.
+  {
+    inference::SamplingOptions sto{};
+    sto.temperature = 0.7F;
+    sto.top_k = 20U;
+    sto.top_p = 0.95F;
+    sto.seed = 0x12345678ULL;
+    const auto ser = run_two_turns({.model = &fx.model,
+                                    .tokenizer = *tok,
+                                    .prepared = pm.prepared,
+                                    .enable_lookahead = false,
+                                    .sampling = sto,
+                                    .turn1_tokens = 20U,
+                                    .turn2_tokens = 10U,
+                                    .expect_turn2_kv_reuse = false});
+    const auto la = run_two_turns({.model = &fx.model,
+                                   .tokenizer = *tok,
+                                   .prepared = pm.prepared,
+                                   .enable_lookahead = true,
+                                   .sampling = sto,
+                                   .turn1_tokens = 20U,
+                                   .turn2_tokens = 10U,
+                                   .expect_turn2_kv_reuse = false});
+    EXPECT_EQ(la.t1, ser.t1);
+    EXPECT_EQ(la.t2, ser.t2);
+    EXPECT_EQ(la.live_t1, ser.live_t1);
+    EXPECT_EQ(la.live_t2, ser.live_t2);
+    EXPECT_GT(la.probe->lookahead_submitted, 0U);
+    EXPECT_TRUE(la.probe->all_producer_leases_listed);
+    EXPECT_TRUE(la.probe->all_views_distinct);
+    EXPECT_TRUE(la.probe->all_writable_leases_disjoint);
+
+    // Committed KV cache reuse across Turn 1 -> Turn 2 with lookahead active.
+    auto fx_reuse = build_synthetic_attention_fixture(spec);
+    auto tok_reuse =
+        tokenizer::PreparedTokenizer::load(fx_reuse.store, fx_reuse.model);
+    ASSERT_TRUE(tok_reuse) << tok_reuse.error().detail;
+    auto pm_reuse = prepare_full_model(fx_reuse, mopts,
+                                       {.workers = 2,
+                                        .batch_tokens = 32,
+                                        .context_tokens = 256,
+                                        .reopen_existing = false,
+                                        .create_runner = false,
+                                        .tokenizer = *tok_reuse});
+    inference::SamplingOptions greedy{};
+    greedy.temperature = 0.0F;
+    const auto ser_r = run_two_turns({.model = &fx_reuse.model,
+                                      .tokenizer = *tok_reuse,
+                                      .prepared = pm_reuse.prepared,
+                                      .enable_lookahead = false,
+                                      .sampling = greedy,
+                                      .turn1_tokens = 24U,
+                                      .turn2_tokens = 12U,
+                                      .expect_turn2_kv_reuse = true});
+    const auto la_r = run_two_turns({.model = &fx_reuse.model,
+                                     .tokenizer = *tok_reuse,
+                                     .prepared = pm_reuse.prepared,
+                                     .enable_lookahead = true,
+                                     .sampling = greedy,
+                                     .turn1_tokens = 24U,
+                                     .turn2_tokens = 12U,
+                                     .expect_turn2_kv_reuse = true});
+    EXPECT_EQ(la_r.t1, ser_r.t1);
+    EXPECT_EQ(la_r.t2, ser_r.t2);
+    EXPECT_EQ(la_r.live_t1, ser_r.live_t1);
+    EXPECT_EQ(la_r.live_t2, ser_r.live_t2);
+    EXPECT_EQ(la_r.resume_pos_t2, ser_r.resume_pos_t2);
+    EXPECT_GT(la_r.probe->lookahead_submitted, 0U);
+  }
+
+  // 3. Regression: creating a second MetalBatchExecutor on the same one-worker
+  //    PreparedModel AFTER the producer has written its selected ID on GPU and
+  //    BEFORE its lookahead successor reads that ID must preserve the selected
+  //    ID and match serial output identically.
+  {
+    // Mark every decode producer step (gen_idx >= 1) whose selected token is
+    // non-zero and emits visible UTF-8 bytes so draining `next_output()` proves
+    // the producer completed on GPU before creating the second executor.
+    std::vector<bool> eligible_producers(greedy_serial_t1.size(), false);
+    std::vector<std::size_t> prefix_bytes_by_idx(greedy_serial_t1.size(), 0);
+    bool has_eligible_producer = false;
+    std::string dec_buf(512, '\0');
+    for (std::size_t idx = 1; idx + 1 < greedy_serial_t1.size(); ++idx) {
+      if (greedy_serial_t1[idx] == 0U) {
+        continue;
+      }
+      auto prev_len = (*tok)->decode_all(
+          std::span(greedy_serial_t1.data(), idx), dec_buf, false);
+      auto cur_len = (*tok)->decode_all(
+          std::span(greedy_serial_t1.data(), idx + 1U), dec_buf, false);
+      if (prev_len && cur_len && *cur_len > *prev_len) {
+        eligible_producers[idx] = true;
+        prefix_bytes_by_idx[idx] = *cur_len;
+        has_eligible_producer = true;
+      }
+    }
+    ASSERT_TRUE(has_eligible_producer);
+
+    auto probe = std::make_shared<ProbeState>();
+    probe->defer_matching_lookahead = true;
+    probe->defer_eligible_producer_gen = std::move(eligible_producers);
+
+    MetalExecutorOptions ex_opts{};
+    ex_opts.enable_decode_lookahead = true;
+    auto real_exec = create_metal_batch_executor(pm.prepared, ex_opts);
+    ASSERT_TRUE(real_exec) << real_exec.error().detail;
+    auto adapter =
+        std::make_shared<ObservingForwardExecutor>(*real_exec, probe);
+
+    auto pool = std::make_shared<inference::SequenceCachePool>(8);
+    inference::EngineConfig ecfg{};
+    ecfg.model = fx.model;
+    ecfg.tokenizer = *tok;
+    ecfg.prepared_model = pm.prepared;
+    ecfg.cache_pool = pool;
+    ecfg.batch_executor = adapter;
+    auto engine = inference::InferenceEngine::create(std::move(ecfg));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    auto sess = (*engine)->open_session({});
+    ASSERT_TRUE(sess) << sess.error().detail;
+
+    tokenizer::PromptMessage msg1{};
+    msg1.role = tokenizer::MessageRole::kUser;
+    msg1.content = "hello world";
+    inference::GenerationOptions g1{};
+    g1.max_output_tokens = 24U;
+    g1.skip_special_tokens = false;
+    g1.sampling.temperature = 0.0F;
+    auto r1 = (*sess)->submit(msg1, g1);
+    ASSERT_TRUE(r1) << r1.error().detail;
+
+    // Declare unwind guard AFTER `r1` so any early exit aborts a pending
+    // deferred submission BEFORE `~GenerationRequest` waits on drain.
+    struct DeferredGuard {
+      std::shared_ptr<ObservingForwardExecutor> exec;
+      ~DeferredGuard() { exec->abort_deferred(); }
+    } guard{adapter};
+
+    // 1) Wait for one eligible lookahead successor to be accepted and deferred
+    //    locally (coordinator stays free to publish the producer's completion).
+    std::size_t prod_gen = 0;
+    {
+      std::unique_lock lk(probe->mutex);
+      ASSERT_TRUE(probe->cv.wait_for(lk, std::chrono::seconds(5), [&] {
+        return probe->deferred.present;
+      })) << "timed out waiting for deferred lookahead successor";
+      prod_gen = static_cast<std::size_t>(probe->deferred.producer_gen_index);
+    }
+    ASSERT_LT(prod_gen, prefix_bytes_by_idx.size());
+    const std::size_t required_prefix_bytes = prefix_bytes_by_idx[prod_gen];
+    ASSERT_GT(required_prefix_bytes, 0U);
+
+    // 2) Drain `next_output()` through the producer's bytes while the successor
+    //    remains deferred, proving the producer already wrote its selected ID.
+    std::size_t received_bytes = 0;
+    std::array<char, 64> chunk{};
+    while (received_bytes < required_prefix_bytes) {
+      auto n = r1->next_output(chunk);
+      if (!n.has_value()) {
+        FAIL() << "unexpected EOF before producer output arrived";
+        return;
+      }
+      received_bytes += *n;
+    }
+
+    // 3) Construct a second executor on the same PreparedModel in the live
+    //    window between producer GPU write and successor GPU submission.
+    auto second_exec = create_metal_batch_executor(pm.prepared, ex_opts);
+    ASSERT_TRUE(second_exec) << second_exec.error().detail;
+
+    // 4) Forward the deferred successor with its own completion to the real
+    //    Metal backend, verify acceptance, and check exact serial parity.
+    auto fwd = adapter->forward_deferred();
+    ASSERT_TRUE(fwd) << fwd.error().detail;
+
+    const auto& fin1 = r1->wait();
+    ASSERT_TRUE(fin1.turn_committed) << fin1.error_detail;
+    const std::vector<std::uint32_t> actual(fin1.generated_token_ids.begin(),
+                                            fin1.generated_token_ids.end());
+    EXPECT_EQ(actual, greedy_serial_t1);
+    EXPECT_GT(probe->lookahead_submitted, 0U);
+  }
+
+  // 4. Explicit 16-way split-KV configuration and reopening under a serial
+  //    working-set budget falls back cleanly to ordinary explicit split-KV
+  //    and reopens unchanged without rebuilding.
+  {
+    auto dev = runtime::query_default_device();
+    ASSERT_TRUE(dev) << dev.error().detail;
+
+    auto fx_split = build_synthetic_attention_fixture(spec);
+    auto tok_split =
+        tokenizer::PreparedTokenizer::load(fx_split.store, fx_split.model);
+    ASSERT_TRUE(tok_split) << tok_split.error().detail;
+
+    WorkloadSettings ws{};
+    ws.worker_limit = 1;
+    ws.reserved_sessions = 1;
+    ws.max_batch_tokens = 32;
+    ws.max_context_tokens = 256;
+    ws.cache_budget_bytes = 64ULL << 20U;
+
+    MetalExecutionOptions split_serial{};
+    split_serial.execution_scope = ExecutionScope::kFullModel;
+    split_serial.attention_decode_mode = AttentionDecodeMode::kSplitKv;
+    split_serial.split_kv_partitions = 16U;
+    split_serial.enable_decode_lookahead = false;
+    MetalExecutionOptions split_la = split_serial;
+    split_la.enable_decode_lookahead = true;
+
+    ExecutionRegistry reg_ss;
+    reg_ss.add(make_metal_execution(split_serial));
+    ExecutionRegistry reg_sl;
+    reg_sl.add(make_metal_execution(split_la));
+
+    const runtime::ReservationLedger wide_ledger(
+        dev->recommended_max_working_set);
+    const runtime::Assessment a_ss =
+        runtime::assess(fx_split.model, *dev, reg_ss, ws, wide_ledger,
+                        (*tok_split)->resources());
+    ASSERT_EQ(a_ss.status, runtime::Assessment::Status::kEligible)
+        << (a_ss.reasons.empty() ? "" : a_ss.reasons.front().message);
+    if (!a_ss.plan.has_value()) {
+      FAIL() << "expected eligible serial explicit split-KV plan";
+      return;
+    }
+    const std::uint64_t serial_peak = a_ss.plan->estimate().metal_peak();
+
+    runtime::DeviceCapabilities tight_dev = *dev;
+    tight_dev.recommended_max_working_set = serial_peak;
+    std::stop_source stop;
+    auto cfg_fb = runtime::configure_model(
+        fx_split.store, fx_split.model, tight_dev, reg_sl, ws, stop.get_token(),
+        (*tok_split)->resources());
+    ASSERT_TRUE(cfg_fb) << cfg_fb.error().detail;
+    if (!cfg_fb->plan.has_value()) {
+      FAIL() << "expected fallback plan from configure_model";
+      return;
+    }
+    const runtime::ExecutionPlan& fb_plan = *cfg_fb->plan;
+    EXPECT_FALSE(fb_plan.decode_lookahead().enabled);
+    EXPECT_LE(fb_plan.estimate().metal_peak(), serial_peak);
+
+    auto reopened_fb = runtime::load_active_configuration(
+        fx_split.store, fx_split.model, tight_dev, reg_sl,
+        /*allow_local_rebuild=*/false, stop.get_token());
+    ASSERT_TRUE(reopened_fb) << reopened_fb.error().detail;
+    EXPECT_EQ(reopened_fb->plan_id(), fb_plan.plan_id());
+    EXPECT_FALSE(reopened_fb->decode_lookahead().enabled);
+  }
+
+  // 5. Requesting lookahead on a plan prepared without lookahead fails cleanly
+  //    with kUnsupported.
+  {
+    auto fx_serial =
+        build_synthetic_attention_fixture(make_tied_tokenizer_spec());
+    auto tok_s =
+        tokenizer::PreparedTokenizer::load(fx_serial.store, fx_serial.model);
+    ASSERT_TRUE(tok_s) << tok_s.error().detail;
+    MetalExecutionOptions s_mopts{};
+    s_mopts.execution_scope = ExecutionScope::kFullModel;
+    s_mopts.enable_decode_lookahead = false;
+    auto pm_s = prepare_full_model(fx_serial, s_mopts,
+                                   {.workers = 1,
+                                    .batch_tokens = 32,
+                                    .context_tokens = 256,
+                                    .reopen_existing = false,
+                                    .create_runner = false,
+                                    .tokenizer = *tok_s});
+    MetalExecutorOptions want_la{};
+    want_la.enable_decode_lookahead = true;
+    auto bad_exec = create_metal_batch_executor(pm_s.prepared, want_la);
+    EXPECT_FALSE(bad_exec);
+    EXPECT_EQ(bad_exec.error().code, ErrorCode::kUnsupported);
+  }
 }
 
 }  // namespace

@@ -791,5 +791,216 @@ TEST(MetalDecoderContractTest,
   }
 }
 
+// Contract: One-step Metal decode lookahead plans bounded extra page-table
+// views and selected-ID slots without increasing worker count or KV cache
+// capacity, separates compatibility identity from ordinary single-submit plans,
+// round-trips through ExecutionPlan persistence, and falls back cleanly to
+// ordinary execution on ineligible sliding-window models.
+TEST(MetalDecoderContractTest,
+     DecodeLookaheadPlanPersistenceCompatibilityAndIneligibleFallback) {
+  const DeviceCapabilities dev = synthetic_m3_max_device();
+  const ReservationLedger ledger(16 * kGiB, 16 * kGiB);
+  const WorkloadSettings ws = make_settings({.workers = 2,
+                                             .batch_tokens = 32,
+                                             .context_tokens = 256,
+                                             .cache_budget_bytes = 64 * kMiB});
+
+  SyntheticAttentionModelSpec spec{};
+  spec.family = "qwen3-lookahead-contract";
+  spec.layers = 2;
+  spec.hidden = 128;
+  spec.query_heads = 4;
+  spec.kv_heads = 2;
+  spec.head_dim = 32;
+  spec.rope_dim = 32;
+  spec.ffn = 256;
+  spec.vocab = 256;
+  spec.tied_output_head = true;
+  auto fx = build_synthetic_attention_fixture(spec);
+
+  MetalExecutionOptions serial_opts{};
+  serial_opts.execution_scope = ExecutionScope::kFullModel;
+  serial_opts.enable_decode_lookahead = false;
+  serial_opts.max_in_flight_submissions = 1;
+
+  MetalExecutionOptions lookahead_opts = serial_opts;
+  lookahead_opts.enable_decode_lookahead = true;
+
+  ExecutionRegistry reg_serial;
+  reg_serial.add(make_metal_execution(serial_opts));
+  ExecutionRegistry reg_lookahead;
+  reg_lookahead.add(make_metal_execution(lookahead_opts));
+
+  const Assessment a_serial =
+      runtime::assess(fx.model, dev, reg_serial, ws, ledger);
+  ASSERT_EQ(a_serial.status, Assessment::Status::kEligible)
+      << (a_serial.reasons.empty() ? "" : a_serial.reasons.front().message);
+  if (!a_serial.plan.has_value()) {
+    FAIL() << "expected eligible serial plan";
+    return;
+  }
+  const runtime::LoadPlan& p_serial = *a_serial.plan;
+  EXPECT_FALSE(p_serial.decode_lookahead().enabled);
+  EXPECT_EQ(p_serial.decode_lookahead().max_lead_steps, 0U);
+
+  const Assessment a_la =
+      runtime::assess(fx.model, dev, reg_lookahead, ws, ledger);
+  ASSERT_EQ(a_la.status, Assessment::Status::kEligible)
+      << (a_la.reasons.empty() ? "" : a_la.reasons.front().message);
+  if (!a_la.plan.has_value()) {
+    FAIL() << "expected eligible lookahead plan";
+    return;
+  }
+  const runtime::LoadPlan& p_la = *a_la.plan;
+  EXPECT_TRUE(p_la.decode_lookahead().enabled);
+  EXPECT_EQ(p_la.decode_lookahead().max_lead_steps, 1U);
+  EXPECT_GE(p_la.decode_lookahead().selected_id_slots, 3U);
+  EXPECT_GE(p_la.decode_lookahead().page_table_views_per_sequence, 2U);
+
+  // Lookahead must not silently increase worker count or KV cache state bytes,
+  // while accounting for its extra in-flight scratch/ID/page-table overhead.
+  EXPECT_EQ(p_la.max_sequences(), p_serial.max_sequences());
+  EXPECT_EQ(p_la.estimate().state_bytes, p_serial.estimate().state_bytes);
+  EXPECT_GT(p_la.estimate().metal_peak(), p_serial.estimate().metal_peak());
+
+  // Budget boundary: re-assessing at the lookahead plan's advertised working
+  // set preserves lookahead within budget, while 1 byte less falls back cleanly
+  // to ordinary execution within the tightened budget.
+  {
+    const std::uint64_t exact_ws = p_la.estimate().metal_peak();
+    DeviceCapabilities exact_dev = dev;
+    exact_dev.recommended_max_working_set = exact_ws;
+    ReservationLedger exact_ledger(16 * kGiB, exact_ws);
+    const Assessment a_exact =
+        runtime::assess(fx.model, exact_dev, reg_lookahead, ws, exact_ledger);
+    ASSERT_EQ(a_exact.status, Assessment::Status::kEligible)
+        << (a_exact.reasons.empty() ? "" : a_exact.reasons.front().message);
+    if (!a_exact.plan.has_value()) {
+      FAIL() << "expected eligible exact-budget lookahead plan";
+      return;
+    }
+    EXPECT_TRUE(a_exact.plan->decode_lookahead().enabled);
+    EXPECT_LE(a_exact.plan->estimate().metal_peak(), exact_ws);
+
+    const std::uint64_t tight_ws = exact_ws - 1ULL;
+    DeviceCapabilities tight_dev = dev;
+    tight_dev.recommended_max_working_set = tight_ws;
+    ReservationLedger tight_ledger(16 * kGiB, tight_ws);
+    const Assessment a_tight =
+        runtime::assess(fx.model, tight_dev, reg_lookahead, ws, tight_ledger);
+    ASSERT_EQ(a_tight.status, Assessment::Status::kEligible)
+        << (a_tight.reasons.empty() ? "" : a_tight.reasons.front().message);
+    if (!a_tight.plan.has_value()) {
+      FAIL() << "expected eligible tight-budget fallback plan";
+      return;
+    }
+    EXPECT_FALSE(a_tight.plan->decode_lookahead().enabled);
+    EXPECT_LE(a_tight.plan->estimate().metal_peak(), tight_ws);
+  }
+
+  // Explicit 16-way split-KV fallback: when serial explicit split-KV fits the
+  // working set but extra lookahead scratch does not, requesting lookahead
+  // must fall back to ordinary explicit split-KV instead of failing with
+  // resource exhaustion, while still rejecting budgets where even serial
+  // explicit split-KV cannot fit.
+  {
+    MetalExecutionOptions split_serial_opts = serial_opts;
+    split_serial_opts.attention_decode_mode = AttentionDecodeMode::kSplitKv;
+    split_serial_opts.split_kv_partitions = 16U;
+    MetalExecutionOptions split_la_opts = split_serial_opts;
+    split_la_opts.enable_decode_lookahead = true;
+
+    ExecutionRegistry reg_split_serial;
+    reg_split_serial.add(make_metal_execution(split_serial_opts));
+    ExecutionRegistry reg_split_la;
+    reg_split_la.add(make_metal_execution(split_la_opts));
+
+    const Assessment a_ss =
+        runtime::assess(fx.model, dev, reg_split_serial, ws, ledger);
+    ASSERT_EQ(a_ss.status, Assessment::Status::kEligible)
+        << (a_ss.reasons.empty() ? "" : a_ss.reasons.front().message);
+    if (!a_ss.plan.has_value()) {
+      FAIL() << "expected eligible serial explicit split-KV plan";
+      return;
+    }
+    const Assessment a_sl =
+        runtime::assess(fx.model, dev, reg_split_la, ws, ledger);
+    ASSERT_EQ(a_sl.status, Assessment::Status::kEligible)
+        << (a_sl.reasons.empty() ? "" : a_sl.reasons.front().message);
+    if (!a_sl.plan.has_value()) {
+      FAIL() << "expected eligible lookahead explicit split-KV plan";
+      return;
+    }
+    ASSERT_TRUE(a_sl.plan->decode_lookahead().enabled);
+    const std::uint64_t serial_peak = a_ss.plan->estimate().metal_peak();
+    const std::uint64_t la_peak = a_sl.plan->estimate().metal_peak();
+    ASSERT_GT(la_peak, serial_peak);
+
+    auto assess_split_la_at = [&](std::uint64_t budget) {
+      DeviceCapabilities d = dev;
+      d.recommended_max_working_set = budget;
+      ReservationLedger l(16 * kGiB, budget);
+      return runtime::assess(fx.model, d, reg_split_la, ws, l);
+    };
+
+    // Exact serial split-KV budget and serial + 64 KiB (when still below
+    // lookahead peak) both fall back cleanly to serial explicit split-KV.
+    for (const std::uint64_t budget :
+         {serial_peak, std::min(serial_peak + 65536ULL, la_peak - 1ULL),
+          la_peak - 1ULL}) {
+      const Assessment a_fb = assess_split_la_at(budget);
+      ASSERT_EQ(a_fb.status, Assessment::Status::kEligible)
+          << "budget=" << budget << " reason="
+          << (a_fb.reasons.empty() ? "" : a_fb.reasons.front().message);
+      if (!a_fb.plan.has_value()) {
+        FAIL() << "expected eligible fallback plan at budget=" << budget;
+        return;
+      }
+      EXPECT_FALSE(a_fb.plan->decode_lookahead().enabled);
+      EXPECT_LE(a_fb.plan->estimate().metal_peak(), budget);
+    }
+
+    // Exact lookahead explicit split-KV budget keeps lookahead enabled.
+    {
+      const Assessment a_ok = assess_split_la_at(la_peak);
+      ASSERT_EQ(a_ok.status, Assessment::Status::kEligible)
+          << (a_ok.reasons.empty() ? "" : a_ok.reasons.front().message);
+      if (!a_ok.plan.has_value()) {
+        FAIL() << "expected eligible lookahead split-KV plan at la_peak";
+        return;
+      }
+      EXPECT_TRUE(a_ok.plan->decode_lookahead().enabled);
+      EXPECT_LE(a_ok.plan->estimate().metal_peak(), la_peak);
+    }
+
+    // Below serial explicit split-KV budget legitimately fails admission.
+    {
+      const Assessment a_fail = assess_split_la_at(serial_peak - 1ULL);
+      EXPECT_EQ(a_fail.status, Assessment::Status::kIneligible);
+      EXPECT_FALSE(a_fail.plan.has_value());
+    }
+  }
+
+  // Compatibility identity separates serial vs lookahead plans.
+  EXPECT_NE(
+      make_metal_execution(serial_opts)->backend_compatibility_key(dev),
+      make_metal_execution(lookahead_opts)->backend_compatibility_key(dev));
+
+  // Ineligible sliding-window model falls back cleanly to ordinary execution.
+  SyntheticAttentionModelSpec sw_spec = spec;
+  sw_spec.family = "qwen3-sw-lookahead-fallback";
+  sw_spec.sliding_window = 64;
+  auto fx_sw = build_synthetic_attention_fixture(sw_spec);
+  const Assessment a_sw =
+      runtime::assess(fx_sw.model, dev, reg_lookahead, ws, ledger);
+  ASSERT_EQ(a_sw.status, Assessment::Status::kEligible)
+      << (a_sw.reasons.empty() ? "" : a_sw.reasons.front().message);
+  if (!a_sw.plan.has_value()) {
+    FAIL() << "expected eligible sliding-window fallback plan";
+    return;
+  }
+  EXPECT_FALSE(a_sw.plan->decode_lookahead().enabled);
+}
+
 }  // namespace
 }  // namespace metallm::metal

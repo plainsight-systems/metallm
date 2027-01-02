@@ -53,6 +53,8 @@ struct QueuedTurnInput {
   ResolvedSamplingPolicy sampling_policy{};
   ResumePlan* resume_plan_out = nullptr;
   SequenceCachePool::Lease* base_cache_lease_out = nullptr;
+  const std::atomic<std::size_t>* output_ring_used = nullptr;
+  std::size_t output_ring_capacity = 0;
 };
 
 // One event delivered from the coordinator to the turn's owning worker thread.
@@ -111,6 +113,7 @@ struct PhaseLeaseTagFilter {
 struct TrackedScratchPlacement {
   BatchScratchLease lease;
   std::uint64_t owner_tag = 0;
+  std::uint64_t reader_tag = 0;
 };
 
 bool scratch_leases_overlap(const BatchScratchLease& a,
@@ -256,7 +259,36 @@ class HostScheduler {
     kReadyForDecode,
     kInFlight,
     kWaitingWorkerAck,
+    kDrainingProvisional,
     kTerminal,
+  };
+
+  enum class ProvisionalState : std::uint8_t {
+    kNone = 0,
+    kInFlight = 1,
+    kCompletedBuffered = 2,
+  };
+
+  struct ProvisionalDecode {
+    ProvisionalState state = ProvisionalState::kNone;
+    std::uint64_t submission_id = 0;
+    std::uint64_t start_position = 0;
+    std::uint64_t generation_index = 0;
+    std::uint32_t page_table_view = 0;
+    std::optional<std::uint32_t> selected_id_placement;
+
+    bool completed_ok = true;
+    bool row_has_error = false;
+    ErrorCode error_code = ErrorCode::kInvalidArgument;
+    Retryability error_retryability = Retryability::kPermanent;
+    std::size_t error_detail_len = 0;
+    std::array<char, kSchedulerErrorDetailCap> error_detail_buf{};
+    std::uint32_t consumed_tokens = 0;
+    bool state_confirmed = false;
+    bool produced_token = false;
+    std::uint32_t sampled_token_id = 0;
+    bool sampled_token_processed = false;
+    std::uint64_t storage_generation = 0;
   };
 
   using TrackedPlacement = TrackedScratchPlacement;
@@ -433,8 +465,18 @@ class HostScheduler {
 
     std::uint32_t worker_slot = 0;
     std::uint32_t max_output_tokens = 0;
+    std::uint32_t delivered_token_count = 0;
     std::uint32_t next_decode_token = 0;
     std::uint32_t pending_token_id = 0;
+    const std::atomic<std::size_t>* output_ring_used = nullptr;
+    std::size_t output_ring_capacity = 0;
+    std::uint64_t current_submission_id = 0;
+    std::uint64_t current_start_position = 0;
+    std::uint32_t current_page_table_view = 0;
+    std::optional<std::uint32_t> current_selected_id_placement;
+    bool current_is_lookahead_eligible_decode = false;
+    bool lookahead_refused_for_current = false;
+    ProvisionalDecode provisional{};
     std::optional<std::uint32_t> backing_slot_idx;
     std::optional<std::uint32_t> private_retained_logits_slot;
     std::optional<std::uint32_t> confirmed_retained_logits_slot;
@@ -489,6 +531,9 @@ class HostScheduler {
 
     runtime::ExecutionTarget target = runtime::ExecutionTarget::kMetal;
     runtime::ExecutionPhase phase = runtime::ExecutionPhase::kDecode;
+    bool is_provisional_lookahead = false;
+    std::optional<std::uint32_t> selected_id_placement;
+    std::optional<std::uint32_t> producer_selected_id_placement;
     bool in_use = false;
     bool completed_ok = true;
     bool fallback_eligible = false;
@@ -566,6 +611,7 @@ class HostScheduler {
       runtime::ExecutionTarget cand_target) const noexcept;
   bool try_build_decode_or_project_locked(std::uint32_t sub_slot);
   bool try_build_prefill_locked(std::uint32_t sub_slot);
+  bool try_build_decode_lookahead_locked(std::uint32_t sub_slot);
 
   void apply_owner_deltas_locked(ActiveTurn& turn,
                                  const BatchRowOutcome& out) noexcept;
@@ -712,6 +758,7 @@ class HostScheduler {
   bool retained_logits_pool_backed_ = false;
   bool retained_logits_eligible_ = false;
   bool block_table_eligible_ = true;
+  bool decode_lookahead_plan_eligible_ = false;
   bool track_idle_cache_tokens_ = false;
   bool shutting_down_ = false;
   bool coordinator_started_ = false;

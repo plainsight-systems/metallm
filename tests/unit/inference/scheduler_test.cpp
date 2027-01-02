@@ -6907,5 +6907,948 @@ TEST(SchedulerContractTest,
   EXPECT_EQ(refused_gen_indices, (std::vector<std::uint64_t>{0, 1}));
 }
 
+namespace {
+
+std::vector<std::uint32_t> to_vec(std::span<const std::uint32_t> s) {
+  return std::vector<std::uint32_t>(s.begin(), s.end());
+}
+
+BatchCapabilities make_lookahead_capabilities(
+    std::uint32_t max_in_flight = 2U) {
+  BatchCapabilities caps{};
+  caps.supports_decode_lookahead = true;
+  caps.page_table_views_per_sequence = 2U;
+  caps.max_in_flight_submissions = max_in_flight;
+  caps.max_rows_per_batch = 8U;
+  return caps;
+}
+
+EngineConfig make_lookahead_engine_config(
+    const SchedulerTestFixture& f, std::shared_ptr<BatchExecutor> exec,
+    std::shared_ptr<SequenceCachePool> pool, std::uint32_t worker_limit = 1U,
+    std::optional<std::size_t> max_output_queue_bytes = std::nullopt) {
+  EngineConfig cfg{};
+  cfg.model = f.model;
+  cfg.tokenizer = f.tokenizer;
+  cfg.worker_limit = worker_limit;
+  cfg.max_context_tokens = 256;
+  cfg.max_in_flight_requests = 4;
+  cfg.max_output_queue_bytes = max_output_queue_bytes;
+  cfg.cache_pool = std::move(pool);
+  cfg.batch_executor = std::move(exec);
+  return cfg;
+}
+
+struct PairHoldState {
+  std::atomic<std::uint64_t> prod_id{0};
+  std::atomic<std::uint64_t> prov_id{0};
+  std::vector<std::uint32_t> scripted_seq;
+};
+
+void install_first_pair_hold(ScriptedBatchExecutor& exec,
+                             const std::shared_ptr<PairHoldState>& st) {
+  exec.set_hold_predicate([st](const ObservedSubmission& obs) {
+    if (obs.phase != ExecutionPhase::kDecode || obs.rows.size() != 1U) {
+      return false;
+    }
+    const ObservedBatchRow& r = obs.rows[0];
+    if (!r.lookahead_input.has_value()) {
+      std::uint64_t expected = 0ULL;
+      return st->prod_id.compare_exchange_strong(expected, obs.submission_id,
+                                                 std::memory_order_acq_rel);
+    }
+    std::uint64_t expected = 0ULL;
+    return st->prov_id.compare_exchange_strong(expected, obs.submission_id,
+                                               std::memory_order_acq_rel);
+  });
+}
+
+void install_gen_index_script(ScriptedBatchExecutor& exec,
+                              const std::shared_ptr<PairHoldState>& st) {
+  exec.set_outcome_hook([st](const ObservedSubmission& obs, std::size_t row_idx,
+                             BatchRowOutcome& out) {
+    if (out.produced_token && !st->scripted_seq.empty()) {
+      const std::uint64_t gidx = obs.rows[row_idx].sampling.generation_index;
+      out.sampled_token_id = st->scripted_seq[std::min<std::size_t>(
+          gidx, st->scripted_seq.size() - 1U)];
+    }
+  });
+}
+
+}  // namespace
+
+// Contract: Single-row Metal decode lookahead queues at most one provisional
+// successor at P+1 using the producer's complete device selected-ID lease and
+// a distinct page-table view while the producer is in flight; out-of-order
+// completion (successor finishing before producer) buffers the provisional
+// result and retires tokens in exact generation order with exact
+// `(seed, generation_index)` draw coordinates.
+TEST(SchedulerContractTest,
+     DecodeLookaheadOverlapReversedCompletionAndDrawCoordinates) {
+  SchedulerTestFixture f(256);
+
+  ScriptedBatchExecutor::Config ecfg{};
+  ecfg.capabilities = make_lookahead_capabilities(2U);
+  ecfg.default_tokens = {65, 66, 67, 68, 258};  // "ABCD" + EOS
+  ecfg.report_next_token_logits_on_decode = true;
+  auto exec = std::make_shared<ScriptedBatchExecutor>(ecfg);
+  ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+
+  auto st = std::make_shared<PairHoldState>();
+  st->scripted_seq = {65, 66, 67, 68, 258};
+  install_gen_index_script(*exec, st);
+  install_first_pair_hold(*exec, st);
+
+  auto pool = std::make_shared<SequenceCachePool>(8);
+  auto engine = InferenceEngine::create(
+      make_lookahead_engine_config(f, exec, pool, /*worker_limit=*/2U));
+  ASSERT_TRUE(engine) << engine.error().detail;
+
+  auto sess = (*engine)->open_session({});
+  ASSERT_TRUE(sess) << sess.error().detail;
+
+  GenerationOptions gopts{};
+  gopts.max_output_tokens = 8;
+  gopts.sampling.temperature = 0.7F;
+  gopts.sampling.top_k = 16U;
+  gopts.sampling.top_p = 0.9F;
+  gopts.sampling.seed = 0x55AAULL;
+
+  auto req = (*sess)->submit(make_user_msg("hello"), gopts);
+  ASSERT_TRUE(req) << req.error().detail;
+  // Unwind holds BEFORE `~GenerationRequest` waits on turn drain.
+  ScriptedBatchExecutor::ReleaseGuard rel_guard(*exec);
+
+  // Both producer and provisional successor must overlap in flight.
+  ASSERT_TRUE(exec->wait_for_held_count(2U));
+  const std::uint64_t prod_id = st->prod_id.load(std::memory_order_acquire);
+  const std::uint64_t prov_id = st->prov_id.load(std::memory_order_acquire);
+  ASSERT_NE(prod_id, 0ULL);
+  ASSERT_NE(prov_id, 0ULL);
+
+  // Verify structural lookahead contract on the overlapping pair.
+  {
+    const auto obs = exec->observed_submissions();
+    const ObservedSubmission* prod_sub = nullptr;
+    const ObservedSubmission* prov_sub = nullptr;
+    for (const auto& s : obs) {
+      if (s.submission_id == prod_id) prod_sub = &s;
+      if (s.submission_id == prov_id) prov_sub = &s;
+    }
+    ASSERT_NE(prod_sub, nullptr);
+    ASSERT_NE(prov_sub, nullptr);
+    ASSERT_EQ(prod_sub->rows.size(), 1U);
+    ASSERT_EQ(prov_sub->rows.size(), 1U);
+    const auto& pr = prod_sub->rows[0];
+    const auto& vr = prov_sub->rows[0];
+
+    // Overlapping submission & distinct page-table views.
+    EXPECT_NE(std::find(prov_sub->concurrent_submission_ids.begin(),
+                        prov_sub->concurrent_submission_ids.end(), prod_id),
+              prov_sub->concurrent_submission_ids.end());
+    EXPECT_NE(pr.page_table_view, vr.page_table_view);
+    EXPECT_EQ(vr.start_position, pr.start_position + 1ULL);
+    EXPECT_TRUE(vr.input_tokens.empty());
+    EXPECT_EQ(vr.valid_tokens, 1U);
+    if (!vr.lookahead_input.has_value()) {
+      FAIL() << "expected lookahead_input on provisional row";
+      return;
+    }
+    const DecodeLookaheadInput& li = *vr.lookahead_input;
+    EXPECT_EQ(li.producer_submission_id, prod_id);
+    EXPECT_EQ(li.producer_row_index, 0U);
+    EXPECT_EQ(vr.sampling.seed, 0x55AAULL);
+    EXPECT_EQ(vr.sampling.generation_index,
+              pr.sampling.generation_index + 1ULL);
+    // Provisional step must NOT target the turn's retained logits slot.
+    EXPECT_FALSE(vr.private_retained_logits_slot.has_value());
+    EXPECT_FALSE(vr.private_retained_logits_binding.has_value());
+
+    // Producer's complete writable selected-ID lease must equal the
+    // successor's read lease AND appear verbatim in `prov_sub->scratch_leases`.
+    // Only that exact lease is exempt from writable disjointness checks.
+    std::optional<BatchScratchLease> prod_pred_lease;
+    for (const auto& l : prod_sub->scratch_leases) {
+      if (l.phase == ExecutionPhase::kProjectAndSample &&
+          l.role == ScratchBufferRole::kPrediction) {
+        prod_pred_lease = l;
+      }
+    }
+    if (!prod_pred_lease.has_value()) {
+      FAIL() << "expected producer kPrediction selected-ID lease";
+      return;
+    }
+    const BatchScratchLease& prod_sid = *prod_pred_lease;
+    EXPECT_EQ(li.selected_id_lease, prod_sid);
+    EXPECT_NE(std::find(prov_sub->scratch_leases.begin(),
+                        prov_sub->scratch_leases.end(), prod_sid),
+              prov_sub->scratch_leases.end())
+        << "successor submission must retain the complete producer "
+           "selected-ID lease";
+    for (const auto& vl : prov_sub->scratch_leases) {
+      if (vl == prod_sid) {
+        continue;  // Exempt only the exact producer read lease.
+      }
+      for (const auto& pl : prod_sub->scratch_leases) {
+        EXPECT_TRUE(scratch_disjoint(vl, pl))
+            << "provisional writable lease overlaps producer lease";
+      }
+    }
+  }
+
+  // Release PROVISIONAL FIRST (reversed completion!), wait until only producer
+  // remains in flight, verify turn is still not finished, then release
+  // producer and verify exact-once ordered delivery.
+  ASSERT_TRUE(exec->release_submission(prov_id));
+  ASSERT_TRUE(exec->wait_for_observed(
+      [&](const auto&) { return exec->current_in_flight() == 1U; }));
+  EXPECT_FALSE(req->done());
+
+  ASSERT_TRUE(exec->release_submission(prod_id));
+  const auto& fin = req->wait();
+  EXPECT_EQ(fin.finish_reason, FinishReason::kEosToken);
+  EXPECT_EQ(to_vec(fin.generated_token_ids),
+            (std::vector<std::uint32_t>{65, 66, 67, 68, 258}));
+  EXPECT_TRUE(fin.turn_committed);
+
+  // Verify draw coordinates across all observed predictions: committed
+  // predictions 0..4 appear in exact monotonic order, plus at most one
+  // speculative lookahead submission at generation_index 5 (queued while the
+  // EOS-producing step 4 was in flight and discarded upon EOS).
+  std::vector<std::uint64_t> gen_indices;
+  std::vector<bool> is_lookahead;
+  for (const auto& s : exec->observed_submissions()) {
+    for (const auto& r : s.rows) {
+      if (r.phase == BatchRowPhase::kProjectAndSample ||
+          r.phase == BatchRowPhase::kDecodeStep) {
+        gen_indices.push_back(r.sampling.generation_index);
+        is_lookahead.push_back(r.lookahead_input.has_value());
+      }
+    }
+  }
+  ASSERT_GE(gen_indices.size(), 5U);
+  ASSERT_LE(gen_indices.size(), 6U);
+  EXPECT_EQ(
+      std::vector<std::uint64_t>(gen_indices.begin(), gen_indices.begin() + 5),
+      (std::vector<std::uint64_t>{0, 1, 2, 3, 4}));
+  if (gen_indices.size() == 6U) {
+    EXPECT_EQ(gen_indices[5], 5U);
+    EXPECT_TRUE(is_lookahead[5]);
+  }
+  EXPECT_TRUE(exec->wait_for_in_flight_zero());
+}
+
+// Contract: Stopping on the producer's selected token (EOS) while a
+// provisional successor at P+1 crosses a KV page boundary discards its token
+// and extra KV tail page, commits exact processed length P+1, and returns the
+// unused tail page to the pool for reuse — both when the provisional is still
+// in flight on EOS (drain path) AND when the provisional already completed
+// BEFORE the producer returns EOS (pre-completed tail discard path).
+TEST(SchedulerContractTest,
+     DecodeLookaheadStopDiscardPageBoundaryTailReleaseAndReuse) {
+  SchedulerTestFixture f(256);
+
+  // Choose a prompt whose encoded length is 31 so P = 31: producer consumes
+  // token at P = 31 (filling page 1 of 16 tokens -> P+1 = 32, exactly 2 full
+  // pages) while provisional consumes at P+1 = 32 (first slot of page 2!).
+  std::string prompt_text = "x";
+  std::vector<std::uint32_t> prompt_ids = f.encode_single_user(prompt_text);
+  while (prompt_ids.size() < 31U) {
+    prompt_text.push_back('a');
+    prompt_ids = f.encode_single_user(prompt_text);
+  }
+  ASSERT_EQ(prompt_ids.size(), 31U);
+
+  auto run_page_boundary_eos_case = [&](bool complete_provisional_first) {
+    ScriptedBatchExecutor::Config ecfg{};
+    ecfg.capabilities = make_lookahead_capabilities(2U);
+    // gen_idx 0 -> 65 ('A'); gen_idx 1 (producer at pos 31) -> 258 (EOS, stops
+    // at processed=32!); gen_idx 2 (provisional at pos 32 on page 2) -> 90
+    // ('Z', MUST be discarded!).
+    ecfg.default_tokens = {65, 258, 90};
+    auto exec = std::make_shared<ScriptedBatchExecutor>(ecfg);
+    ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+
+    auto st = std::make_shared<PairHoldState>();
+    st->scripted_seq = {65, 258, 90};
+    install_gen_index_script(*exec, st);
+    install_first_pair_hold(*exec, st);
+
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    auto engine = InferenceEngine::create(
+        make_lookahead_engine_config(f, exec, pool, /*worker_limit=*/1U));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    auto sess = (*engine)->open_session({});
+    ASSERT_TRUE(sess) << sess.error().detail;
+
+    GenerationOptions gopts{};
+    gopts.max_output_tokens = 8;
+    auto req = (*sess)->submit(make_user_msg(prompt_text), gopts);
+    ASSERT_TRUE(req) << req.error().detail;
+    ScriptedBatchExecutor::ReleaseGuard rel_guard(*exec);
+
+    ASSERT_TRUE(exec->wait_for_held_count(2U));
+    const std::uint64_t prod_id = st->prod_id.load(std::memory_order_acquire);
+    const std::uint64_t prov_id = st->prov_id.load(std::memory_order_acquire);
+    ASSERT_NE(prod_id, 0ULL);
+    ASSERT_NE(prov_id, 0ULL);
+
+    if (complete_provisional_first) {
+      // Complete provisional successor BEFORE producer returns EOS.
+      ASSERT_TRUE(exec->release_submission(prov_id));
+      ASSERT_TRUE(exec->wait_for_observed(
+          [&](const auto&) { return exec->current_in_flight() == 1U; }));
+      EXPECT_FALSE(req->done());
+
+      // Now release producer -> EOS suppresses buffered provisional token 90
+      // and discards the page-2 tail.
+      ASSERT_TRUE(exec->release_submission(prod_id));
+    } else {
+      // Release producer (EOS) first while provisional is still in flight.
+      ASSERT_TRUE(exec->release_submission(prod_id));
+      ASSERT_TRUE(exec->wait_for_observed(
+          [&](const auto&) { return exec->current_in_flight() == 1U; }));
+      // Turn MUST wait for provisional to drain before publishing terminal.
+      EXPECT_FALSE(req->done());
+
+      ASSERT_TRUE(exec->release_submission(prov_id));
+    }
+
+    const auto& fin = req->wait();
+    EXPECT_EQ(fin.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(to_vec(fin.generated_token_ids),
+              (std::vector<std::uint32_t>{65, 258}));
+    EXPECT_TRUE(fin.turn_committed);
+    EXPECT_EQ(pool->live_count(), 1U);
+    EXPECT_EQ(pool->live_tokens(), 32U);  // 31 prompt + 1 consumed decode.
+    EXPECT_EQ(pool->pinned_tokens(), 0U);
+    EXPECT_TRUE(exec->wait_for_in_flight_zero());
+
+    // Turn 2 on the same session resumes from the 32-token two-page cache
+    // cleanly without leaking the discarded page-2 tail.
+    exec->clear_callbacks();
+    exec->set_turn_tokens(2ULL, {66, 258});
+    auto req2 = (*sess)->submit(make_user_msg("next"), gopts);
+    ASSERT_TRUE(req2) << req2.error().detail;
+    const auto& fin2 = req2->wait();
+    EXPECT_EQ(fin2.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(to_vec(fin2.generated_token_ids),
+              (std::vector<std::uint32_t>{66, 258}));
+    EXPECT_FALSE(fin2.resume_plan.full_recompute);
+    EXPECT_EQ(fin2.resume_plan.resume_position, 32U);
+    EXPECT_EQ(pool->pinned_tokens(), 0U);
+  };
+
+  run_page_boundary_eos_case(/*complete_provisional_first=*/false);
+  run_page_boundary_eos_case(/*complete_provisional_first=*/true);
+}
+
+// Contract: Cancellation suppresses both producer and provisional results and
+// drains device work before finalizing; producer failure discards both results
+// and drains provisional work; promoted successor failure follows ordinary
+// failure handling without advancing state past the producer's position.
+TEST(SchedulerContractTest,
+     DecodeLookaheadCancelDrainProducerFailureAndPromotedFailure) {
+  SchedulerTestFixture f(256);
+
+  // 1. Cancellation while both producer and provisional are in flight.
+  {
+    ScriptedBatchExecutor::Config ecfg{};
+    ecfg.capabilities = make_lookahead_capabilities(2U);
+    ecfg.default_tokens = {65, 66, 67, 68, 258};
+    auto exec = std::make_shared<ScriptedBatchExecutor>(ecfg);
+    ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+
+    auto st = std::make_shared<PairHoldState>();
+    install_first_pair_hold(*exec, st);
+
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    auto engine = InferenceEngine::create(
+        make_lookahead_engine_config(f, exec, pool, /*worker_limit=*/1U));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    auto sess = (*engine)->open_session({});
+    ASSERT_TRUE(sess) << sess.error().detail;
+    GenerationOptions gopts{};
+    gopts.max_output_tokens = 8;
+    auto req = (*sess)->submit(make_user_msg("cancel-me"), gopts);
+    ASSERT_TRUE(req) << req.error().detail;
+    ScriptedBatchExecutor::ReleaseGuard rel_guard(*exec);
+
+    ASSERT_TRUE(exec->wait_for_held_count(2U));
+    req->cancel();
+    // Release producer first -> still waiting for provisional to drain.
+    ASSERT_TRUE(
+        exec->release_submission(st->prod_id.load(std::memory_order_acquire)));
+    ASSERT_TRUE(exec->wait_for_observed(
+        [&](const auto&) { return exec->current_in_flight() == 1U; }));
+    EXPECT_FALSE(req->done());
+
+    ASSERT_TRUE(
+        exec->release_submission(st->prov_id.load(std::memory_order_acquire)));
+    const auto& fin = req->wait();
+    EXPECT_EQ(fin.finish_reason, FinishReason::kCancelled);
+    EXPECT_FALSE(fin.turn_committed);
+    EXPECT_EQ(pool->pinned_tokens(), 0U);
+    EXPECT_EQ(pool->live_count(), 0U);
+    EXPECT_TRUE(exec->wait_for_in_flight_zero());
+  }
+
+  // 2. Producer failure while provisional is in flight -> drains provisional
+  //    and discards both results cleanly.
+  {
+    ScriptedBatchExecutor::Config ecfg{};
+    ecfg.capabilities = make_lookahead_capabilities(2U);
+    ecfg.default_tokens = {65, 66, 67, 258};
+    auto exec = std::make_shared<ScriptedBatchExecutor>(ecfg);
+    ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+
+    auto st = std::make_shared<PairHoldState>();
+    install_first_pair_hold(*exec, st);
+    exec->set_failure_predicate(
+        [](const ObservedSubmission& obs) -> std::optional<FailureScript> {
+          if (obs.phase == ExecutionPhase::kDecode && obs.rows.size() == 1U &&
+              !obs.rows[0].lookahead_input.has_value()) {
+            FailureScript fs{};
+            fs.error_code = ErrorCode::kIo;
+            fs.retryability = Retryability::kTransient;
+            fs.detail = "producer gpu fault";
+            return fs;
+          }
+          return std::nullopt;
+        });
+
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    auto engine = InferenceEngine::create(
+        make_lookahead_engine_config(f, exec, pool, /*worker_limit=*/1U));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    GenerationOptions gopts{};
+    gopts.max_output_tokens = 8;
+    const PromptMessage msg = make_user_msg("fail-producer");
+    auto req = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+    ASSERT_TRUE(req) << req.error().detail;
+    ScriptedBatchExecutor::ReleaseGuard rel_guard(*exec);
+
+    ASSERT_TRUE(exec->wait_for_held_count(2U));
+    ASSERT_TRUE(
+        exec->release_submission(st->prod_id.load(std::memory_order_acquire)));
+    ASSERT_TRUE(exec->wait_for_observed(
+        [&](const auto&) { return exec->current_in_flight() == 1U; }));
+    EXPECT_FALSE(req->done());
+
+    ASSERT_TRUE(
+        exec->release_submission(st->prov_id.load(std::memory_order_acquire)));
+    const auto& fin = req->wait();
+    EXPECT_EQ(fin.finish_reason, FinishReason::kError);
+    EXPECT_TRUE(fin.has_error);
+    EXPECT_EQ(fin.error_code, ErrorCode::kIo);
+    EXPECT_EQ(pool->pinned_tokens(), 0U);
+    EXPECT_TRUE(exec->wait_for_in_flight_zero());
+  }
+
+  // 3. Promoted successor failure (buffered before promotion) reports ordinary
+  //    turn error after producer's token is delivered and worker continues.
+  {
+    ScriptedBatchExecutor::Config ecfg{};
+    ecfg.capabilities = make_lookahead_capabilities(2U);
+    ecfg.default_tokens = {65, 66, 67, 258};
+    auto exec = std::make_shared<ScriptedBatchExecutor>(ecfg);
+    ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+
+    auto st = std::make_shared<PairHoldState>();
+    install_first_pair_hold(*exec, st);
+    exec->set_failure_predicate(
+        [](const ObservedSubmission& obs) -> std::optional<FailureScript> {
+          if (obs.phase == ExecutionPhase::kDecode && obs.rows.size() == 1U &&
+              obs.rows[0].lookahead_input.has_value()) {
+            FailureScript fs{};
+            fs.error_code = ErrorCode::kIo;
+            fs.retryability = Retryability::kTransient;
+            fs.detail = "promoted successor fault";
+            return fs;
+          }
+          return std::nullopt;
+        });
+
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    auto engine = InferenceEngine::create(
+        make_lookahead_engine_config(f, exec, pool, /*worker_limit=*/1U));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    GenerationOptions gopts{};
+    gopts.max_output_tokens = 8;
+    const PromptMessage msg = make_user_msg("fail-successor");
+    auto req = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+    ASSERT_TRUE(req) << req.error().detail;
+    ScriptedBatchExecutor::ReleaseGuard rel_guard(*exec);
+
+    ASSERT_TRUE(exec->wait_for_held_count(2U));
+    // Release failing provisional first (buffered), then succeeding producer.
+    ASSERT_TRUE(
+        exec->release_submission(st->prov_id.load(std::memory_order_acquire)));
+    ASSERT_TRUE(exec->wait_for_observed(
+        [&](const auto&) { return exec->current_in_flight() == 1U; }));
+    ASSERT_TRUE(
+        exec->release_submission(st->prod_id.load(std::memory_order_acquire)));
+
+    const auto& fin = req->wait();
+    EXPECT_EQ(fin.finish_reason, FinishReason::kError);
+    ASSERT_TRUE(fin.has_error);
+    EXPECT_EQ(fin.error_detail, "promoted successor fault");
+    EXPECT_EQ(to_vec(fin.generated_token_ids),
+              (std::vector<std::uint32_t>{65, 66}));
+    EXPECT_TRUE(exec->wait_for_in_flight_zero());
+  }
+}
+
+// Contract: Immediate refusal of a provisional lookahead step preserves the
+// producer and falls back to ordinary decode without duplicate tokens; output
+// limits and full-ring backpressure suppress extra lookahead until the ring
+// drains; and competing work makes progress while yielding further lookahead.
+TEST(SchedulerContractTest,
+     DecodeLookaheadRefusalFallbackLimitsBackpressureAndFairnessYield) {
+  SchedulerTestFixture f(256);
+
+  // 1. Immediate refusal of provisional lookahead keeps producer intact and
+  //    falls back cleanly to ordinary scheduling without duplicate tokens.
+  {
+    ScriptedBatchExecutor::Config ecfg{};
+    ecfg.capabilities = make_lookahead_capabilities(2U);
+    ecfg.default_tokens = {65, 66, 67, 258};
+    auto exec = std::make_shared<ScriptedBatchExecutor>(ecfg);
+    ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+
+    struct RefusalState {
+      std::atomic<bool> refuse_first_provisional{true};
+      std::atomic<bool> held_producer{false};
+    };
+    auto rst = std::make_shared<RefusalState>();
+    exec->set_hold_predicate([rst](const ObservedSubmission& obs) {
+      if (obs.phase == ExecutionPhase::kDecode && obs.rows.size() == 1U &&
+          !obs.rows[0].lookahead_input.has_value() &&
+          !rst->held_producer.exchange(true, std::memory_order_acq_rel)) {
+        return true;
+      }
+      return false;
+    });
+    exec->set_refusal_predicate(
+        [rst](const ObservedSubmission& obs) -> std::optional<Error> {
+          if (obs.phase == ExecutionPhase::kDecode && obs.rows.size() == 1U &&
+              obs.rows[0].lookahead_input.has_value() &&
+              rst->refuse_first_provisional.exchange(
+                  false, std::memory_order_acq_rel)) {
+            Error err{};
+            err.stage = Stage::kInference;
+            err.code = ErrorCode::kBusy;
+            err.retryability = Retryability::kTransient;
+            err.detail = "provisional busy refusal";
+            return err;
+          }
+          return std::nullopt;
+        });
+
+    auto pool = std::make_shared<SequenceCachePool>(8);
+    auto engine = InferenceEngine::create(
+        make_lookahead_engine_config(f, exec, pool, /*worker_limit=*/1U));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    GenerationOptions gopts{};
+    gopts.max_output_tokens = 6;
+    const PromptMessage msg = make_user_msg("refuse-prov");
+    auto req = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+    ASSERT_TRUE(req) << req.error().detail;
+    ScriptedBatchExecutor::ReleaseGuard rel_guard(*exec);
+
+    ASSERT_TRUE(exec->wait_for_observed([](const auto& obs) {
+      for (const auto& s : obs) {
+        if (s.refused && s.rows.size() == 1U &&
+            s.rows[0].lookahead_input.has_value()) {
+          return true;
+        }
+      }
+      return false;
+    }));
+    exec->release_all_holds();
+
+    const auto& fin = req->wait();
+    EXPECT_EQ(fin.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(to_vec(fin.generated_token_ids),
+              (std::vector<std::uint32_t>{65, 66, 67, 258}));
+  }
+
+  // 2. Output limit (`max_output_tokens == 2`): decode #1 produces token #2
+  //    (the final allowed token), so NO provisional lookahead is issued.
+  {
+    ScriptedBatchExecutor::Config ecfg{};
+    ecfg.capabilities = make_lookahead_capabilities(2U);
+    ecfg.default_tokens = {65, 66, 67, 68};
+    auto exec = std::make_shared<ScriptedBatchExecutor>(ecfg);
+    ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+
+    exec->set_hold_predicate([](const ObservedSubmission& obs) {
+      return obs.phase == ExecutionPhase::kDecode;
+    });
+
+    auto engine = InferenceEngine::create(make_lookahead_engine_config(
+        f, exec, std::make_shared<SequenceCachePool>(4), /*worker_limit=*/1U));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    GenerationOptions gopts{};
+    gopts.max_output_tokens = 2;
+    const PromptMessage msg = make_user_msg("limit-two");
+    auto req = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+    ASSERT_TRUE(req) << req.error().detail;
+    ScriptedBatchExecutor::ReleaseGuard rel_guard(*exec);
+
+    ASSERT_TRUE(exec->wait_for_held_count(1U));
+    exec->release_all_holds();
+    const auto& fin = req->wait();
+    EXPECT_EQ(fin.finish_reason, FinishReason::kTokenLimit);
+    EXPECT_EQ(to_vec(fin.generated_token_ids),
+              (std::vector<std::uint32_t>{65, 66}));
+
+    for (const auto& s : exec->observed_submissions()) {
+      for (const auto& r : s.rows) {
+        EXPECT_FALSE(r.lookahead_input.has_value());
+      }
+    }
+  }
+
+  // 3. Output-ring backpressure with a held producer while the ring is full:
+  //    - With ring capacity 1 byte, each visible single-byte token ('A', 'B',
+  //      'C') fills the ring to 1/1 BEFORE `ack_token` triggers the next held
+  //      decode producer (`gidx = 1, 2, 3`), guaranteeing happens-before
+  //      ring-full state while each producer is held in flight.
+  //    - Backpressure MUST suppress lookahead (`gidx = 2, 3`) while the ring
+  //      is full.
+  //    - Once the ring is drained to 0/1 and `gidx = 3` emits a skipped
+  //      special token (leaving ring at 0/1), `gidx = 4` resumes issuing
+  //      lookahead (`gidx = 5`).
+  {
+    ScriptedBatchExecutor::Config ecfg{};
+    ecfg.capabilities = make_lookahead_capabilities(2U);
+    // 'A', 'B', 'C', <|im_start|> (skipped special, 0 bytes), 'D', 'E', EOS.
+    const std::vector<std::uint32_t> bp_seq = {65, 66, 67, 257, 68, 69, 258};
+    ecfg.default_tokens = bp_seq;
+    auto exec = std::make_shared<ScriptedBatchExecutor>(ecfg);
+    ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+
+    struct BpState {
+      std::vector<std::uint32_t> seq;
+      std::array<std::atomic<std::uint64_t>, 8> sub_by_gidx{};
+    };
+    auto bp = std::make_shared<BpState>();
+    bp->seq = bp_seq;
+    exec->set_outcome_hook([bp](const ObservedSubmission& obs,
+                                std::size_t row_idx, BatchRowOutcome& out) {
+      if (out.produced_token) {
+        const std::uint64_t gidx = obs.rows[row_idx].sampling.generation_index;
+        out.sampled_token_id =
+            bp->seq[std::min<std::size_t>(gidx, bp->seq.size() - 1U)];
+      }
+    });
+    exec->set_hold_predicate([bp](const ObservedSubmission& obs) {
+      if (obs.phase != ExecutionPhase::kDecode || obs.rows.size() != 1U) {
+        return false;
+      }
+      const std::uint64_t gidx = obs.rows[0].sampling.generation_index;
+      if (gidx < bp->sub_by_gidx.size()) {
+        bp->sub_by_gidx[gidx].store(obs.submission_id,
+                                    std::memory_order_release);
+      }
+      return gidx >= 1ULL && gidx <= 4ULL;
+    });
+
+    auto engine = InferenceEngine::create(make_lookahead_engine_config(
+        f, exec, std::make_shared<SequenceCachePool>(4), /*worker_limit=*/1U,
+        /*max_output_queue_bytes=*/1U));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    GenerationOptions gopts{};
+    gopts.max_output_tokens = 10;
+    gopts.skip_special_tokens = true;
+    const PromptMessage msg = make_user_msg("backpressure");
+    auto req = (*engine)->generate(std::span(&msg, 1), {}, gopts);
+    ASSERT_TRUE(req) << req.error().detail;
+    ScriptedBatchExecutor::ReleaseGuard rel_guard(*exec);
+
+    auto has_decode_gidx = [](const std::vector<ObservedSubmission>& obs,
+                              std::uint64_t gidx, bool require_lookahead) {
+      for (const auto& s : obs) {
+        if (s.phase == ExecutionPhase::kDecode && s.rows.size() == 1U &&
+            s.rows[0].sampling.generation_index == gidx &&
+            (!require_lookahead || s.rows[0].lookahead_input.has_value())) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    std::array<char, 1> one_byte{};
+    std::string streamed;
+
+    // Step 1: 'A' filled the 1-byte ring BEFORE gidx=1 was submitted and held.
+    ASSERT_TRUE(exec->wait_for_observed(
+        [&](const auto& obs) { return has_decode_gidx(obs, 1ULL, false); }));
+    EXPECT_EQ(req->queued_output_bytes(), 1U);
+    ASSERT_TRUE(exec->release_submission(
+        bp->sub_by_gidx[1].load(std::memory_order_acquire)));
+    ASSERT_TRUE(exec->wait_for_observed([&](const auto& obs) {
+      return exec->current_in_flight() == 0U ||
+             has_decode_gidx(obs, 2ULL, true);
+    }));
+
+    // Drain 'A' -> worker writes 'B' (ring 1/1 full) BEFORE gidx=2 submits.
+    auto n1 = req->next_output(one_byte);
+    if (!n1.has_value()) {
+      FAIL() << "expected 'A' output byte";
+      return;
+    }
+    ASSERT_EQ(*n1, 1U);
+    streamed.push_back(one_byte[0]);
+
+    ASSERT_TRUE(exec->wait_for_observed(
+        [&](const auto& obs) { return has_decode_gidx(obs, 2ULL, false); }));
+    ASSERT_TRUE(exec->release_submission(
+        bp->sub_by_gidx[2].load(std::memory_order_acquire)));
+    ASSERT_TRUE(exec->wait_for_observed([&](const auto& obs) {
+      return exec->current_in_flight() == 0U ||
+             has_decode_gidx(obs, 3ULL, true);
+    }));
+
+    // Drain 'B' -> worker writes 'C' (ring 1/1 full) BEFORE gidx=3 submits.
+    auto n2 = req->next_output(one_byte);
+    if (!n2.has_value()) {
+      FAIL() << "expected 'B' output byte";
+      return;
+    }
+    ASSERT_EQ(*n2, 1U);
+    streamed.push_back(one_byte[0]);
+
+    ASSERT_TRUE(exec->wait_for_observed(
+        [&](const auto& obs) { return has_decode_gidx(obs, 3ULL, false); }));
+
+    // Verify ZERO lookahead was issued for gidx=2 or gidx=3 while ring was 1/1.
+    {
+      const auto obs = exec->observed_submissions();
+      EXPECT_FALSE(has_decode_gidx(obs, 2ULL, true))
+          << "backpressure must suppress lookahead while output ring is full";
+      EXPECT_FALSE(has_decode_gidx(obs, 3ULL, true))
+          << "backpressure must suppress lookahead while output ring is full";
+    }
+
+    // Drain 'C' so ring is 0/1 empty, then release gidx=3 (skipped special
+    // token -> 0 bytes emitted, ring stays 0/1 empty). gidx=4 (held) MUST
+    // resume issuing lookahead gidx=5!
+    auto n3 = req->next_output(one_byte);
+    if (!n3.has_value()) {
+      FAIL() << "expected 'C' output byte";
+      return;
+    }
+    ASSERT_EQ(*n3, 1U);
+    streamed.push_back(one_byte[0]);
+    EXPECT_EQ(streamed, "ABC");
+    EXPECT_EQ(req->queued_output_bytes(), 0U);
+
+    ASSERT_TRUE(exec->release_submission(
+        bp->sub_by_gidx[3].load(std::memory_order_acquire)));
+
+    ASSERT_TRUE(exec->wait_for_observed([&](const auto& obs) {
+      return has_decode_gidx(obs, 5ULL, true);
+    })) << "lookahead should resume after output ring drains";
+
+    exec->release_all_holds();
+    streamed += drain_stream(*req);
+    const auto& fin = req->wait();
+    EXPECT_EQ(fin.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(streamed, "ABCDE");
+    EXPECT_EQ(to_vec(fin.generated_token_ids), bp->seq);
+  }
+
+  // 4. Competing work fairness: with max_in_flight=3 (leaving a free slot
+  //    even while B is held active and A has a decode in flight), hold B
+  //    active while A advances through multiple decode steps; B must make
+  //    progress and A must yield ALL further lookahead while B is active.
+  {
+    ScriptedBatchExecutor::Config ecfg{};
+    ecfg.capabilities = make_lookahead_capabilities(/*max_in_flight=*/3U);
+    ecfg.default_tokens = {65, 66, 67, 68, 69, 258};
+    auto exec = std::make_shared<ScriptedBatchExecutor>(ecfg);
+    ScriptedBatchExecutor::CallbackGuard cb_guard(*exec);
+
+    struct FairnessState {
+      std::vector<std::uint32_t> seq = {65, 66, 67, 68, 69, 258};
+      std::atomic<std::uint64_t> turn_a_id{0};
+      std::atomic<std::uint64_t> turn_b_id{0};
+      std::atomic<std::uint64_t> a_dec1_sub{0};
+      std::atomic<std::uint64_t> a_dec3_sub{0};
+      std::atomic<std::uint64_t> a_dec4_sub{0};
+      std::atomic<std::uint64_t> b_proj_sub{0};
+    };
+    auto fst = std::make_shared<FairnessState>();
+    exec->set_outcome_hook([fst](const ObservedSubmission& obs,
+                                 std::size_t row_idx, BatchRowOutcome& out) {
+      if (out.produced_token) {
+        const std::uint64_t gidx = obs.rows[row_idx].sampling.generation_index;
+        out.sampled_token_id =
+            fst->seq[std::min<std::size_t>(gidx, fst->seq.size() - 1U)];
+      }
+    });
+    exec->set_hold_predicate([fst](const ObservedSubmission& obs) {
+      for (const auto& r : obs.rows) {
+        if (r.phase == BatchRowPhase::kPrefillChunk) {
+          std::uint64_t expected = 0ULL;
+          if (!fst->turn_a_id.compare_exchange_strong(
+                  expected, r.turn_id, std::memory_order_acq_rel) &&
+              r.turn_id != fst->turn_a_id.load(std::memory_order_acquire)) {
+            std::uint64_t exp_b = 0ULL;
+            fst->turn_b_id.compare_exchange_strong(exp_b, r.turn_id,
+                                                   std::memory_order_acq_rel);
+          }
+        }
+      }
+      const std::uint64_t a_id = fst->turn_a_id.load(std::memory_order_acquire);
+      const std::uint64_t b_id = fst->turn_b_id.load(std::memory_order_acquire);
+      // Hold competing turn B at its first prediction (kProjectAndSample) so B
+      // has made progress through prefill and remains actively contending while
+      // leaving a free submission slot for turn A.
+      if (obs.phase == ExecutionPhase::kProjectAndSample &&
+          obs.rows.size() == 1U && b_id != 0ULL &&
+          obs.rows[0].turn_id == b_id) {
+        fst->b_proj_sub.store(obs.submission_id, std::memory_order_release);
+        return true;
+      }
+      if (obs.phase != ExecutionPhase::kDecode || obs.rows.size() != 1U) {
+        return false;
+      }
+      const ObservedBatchRow& r = obs.rows[0];
+      if (r.turn_id == a_id) {
+        if (!r.lookahead_input.has_value() &&
+            r.sampling.generation_index == 1ULL) {
+          fst->a_dec1_sub.store(obs.submission_id, std::memory_order_release);
+          return true;
+        }
+        if (r.sampling.generation_index == 3ULL) {
+          fst->a_dec3_sub.store(obs.submission_id, std::memory_order_release);
+          return true;
+        }
+        if (r.sampling.generation_index == 4ULL) {
+          fst->a_dec4_sub.store(obs.submission_id, std::memory_order_release);
+          return true;
+        }
+      }
+      return false;
+    });
+
+    auto engine = InferenceEngine::create(make_lookahead_engine_config(
+        f, exec, std::make_shared<SequenceCachePool>(8), /*worker_limit=*/2U));
+    ASSERT_TRUE(engine) << engine.error().detail;
+
+    GenerationOptions gopts{};
+    gopts.max_output_tokens = 8;
+    const PromptMessage msg_a = make_user_msg("turn-a-fairness");
+    auto req_a = (*engine)->generate(std::span(&msg_a, 1), {}, gopts);
+    ASSERT_TRUE(req_a) << req_a.error().detail;
+    ScriptedBatchExecutor::ReleaseGuard rel_guard_a(*exec);
+
+    // Wait for solo turn A to hold decode #1 and submit its lookahead #2.
+    ASSERT_TRUE(exec->wait_for_observed([](const auto& obs) {
+      for (const auto& s : obs) {
+        if (s.phase == ExecutionPhase::kDecode && s.rows.size() == 1U &&
+            s.rows[0].lookahead_input.has_value()) {
+          return true;
+        }
+      }
+      return false;
+    }));
+
+    // Submit competing turn B; B's prefill must run and reach held
+    // kProjectAndSample while A's decode #1 is held, proving B gets priority.
+    const PromptMessage msg_b = make_user_msg("turn-b-competing");
+    auto req_b = (*engine)->generate(std::span(&msg_b, 1), {}, gopts);
+    ASSERT_TRUE(req_b) << req_b.error().detail;
+    ScriptedBatchExecutor::ReleaseGuard rel_guard_b(*exec);
+
+    ASSERT_TRUE(exec->wait_for_observed([&](const auto&) {
+      return fst->b_proj_sub.load(std::memory_order_acquire) != 0ULL;
+    }));
+
+    // Release A's decode #1 so A advances through decode #3, #4, #5 to
+    // completion while B remains actively held at kProjectAndSample (with 1 of
+    // 3 submission slots still free!).
+    const std::uint64_t a1 = fst->a_dec1_sub.load(std::memory_order_acquire);
+    ASSERT_NE(a1, 0ULL);
+    ASSERT_TRUE(exec->release_submission(a1));
+
+    ASSERT_TRUE(exec->wait_for_observed([&](const auto&) {
+      return fst->a_dec3_sub.load(std::memory_order_acquire) != 0ULL;
+    }));
+    ASSERT_TRUE(exec->release_submission(
+        fst->a_dec3_sub.load(std::memory_order_acquire)));
+
+    ASSERT_TRUE(exec->wait_for_observed([&](const auto&) {
+      return fst->a_dec4_sub.load(std::memory_order_acquire) != 0ULL;
+    }));
+    ASSERT_TRUE(exec->release_submission(
+        fst->a_dec4_sub.load(std::memory_order_acquire)));
+
+    // Turn A finishes completely while Turn B is STILL held at first predict.
+    const auto& fin_a = req_a->wait();
+    EXPECT_EQ(fin_a.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(to_vec(fin_a.generated_token_ids), fst->seq);
+
+    // Now release Turn B and verify it completes identically.
+    ASSERT_TRUE(exec->release_submission(
+        fst->b_proj_sub.load(std::memory_order_acquire)));
+    const auto& fin_b = req_b->wait();
+    EXPECT_EQ(fin_b.finish_reason, FinishReason::kEosToken);
+    EXPECT_EQ(to_vec(fin_b.generated_token_ids), fst->seq);
+
+    // Inspect observed submissions: lookahead occurred while A was solo,
+    // B made progress through prefill + first prediction, and ZERO lookahead
+    // submissions were issued for either turn while both turns were active.
+    const auto obs = exec->observed_submissions();
+    const std::uint64_t a_id = fst->turn_a_id.load(std::memory_order_acquire);
+    const std::uint64_t b_id = fst->turn_b_id.load(std::memory_order_acquire);
+    ASSERT_NE(a_id, 0ULL);
+    ASSERT_NE(b_id, 0ULL);
+
+    std::size_t first_b_idx = obs.size();
+    std::size_t last_a_idx = 0;
+    for (std::size_t i = 0; i < obs.size(); ++i) {
+      for (const auto& r : obs[i].rows) {
+        if (r.turn_id == b_id) {
+          first_b_idx = std::min(first_b_idx, i);
+        }
+        if (r.turn_id == a_id) {
+          last_a_idx = std::max(last_a_idx, i);
+        }
+      }
+    }
+    ASSERT_LT(first_b_idx, obs.size());
+    ASSERT_GT(last_a_idx, first_b_idx);
+    bool saw_la_before_b = false;
+    bool saw_any_la_during_contention = false;
+    for (std::size_t i = 0; i < obs.size(); ++i) {
+      if (obs[i].rows.size() != 1U ||
+          !obs[i].rows[0].lookahead_input.has_value()) {
+        continue;
+      }
+      if (i < first_b_idx && obs[i].rows[0].turn_id == a_id) {
+        saw_la_before_b = true;
+      }
+      if (i >= first_b_idx && i <= last_a_idx) {
+        saw_any_la_during_contention = true;
+      }
+    }
+    EXPECT_TRUE(saw_la_before_b);
+    EXPECT_FALSE(saw_any_la_during_contention)
+        << "coordinator must yield further lookahead while competing work is "
+           "active";
+  }
+}
+
 }  // namespace
 }  // namespace metallm::inference

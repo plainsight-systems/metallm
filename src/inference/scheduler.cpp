@@ -251,8 +251,8 @@ std::uint64_t compute_scheduler_host_bytes(
       std::max<std::size_t>(workers, spec.max_in_flight_requests);
   const std::uint64_t sub_slots =
       std::max<std::uint32_t>(1U, spec.max_in_flight_submissions);
-  const std::uint64_t placements =
-      std::max<std::size_t>(4U + workers, spec.max_scratch_placements);
+  const std::uint64_t placements = std::max<std::size_t>(
+      4U + workers + sub_slots * 3ULL + 1ULL, spec.max_scratch_placements);
   const std::uint64_t owners = spec.max_state_owners;
   const std::uint64_t cp_cap =
       std::max<std::size_t>(1U, spec.max_checkpoints_per_owner);
@@ -279,8 +279,8 @@ std::uint64_t compute_scheduler_host_bytes(
        kMaxSavedAdmissionCandidates * sizeof(CacheCandidate) + 16ULL);
   const std::uint64_t active_turn_bytes =
       workers * (sizeof(TurnWorkerEvent) + sizeof(std::condition_variable) +
-                 384ULL + sizeof(void*) + owners * 32ULL +
-                 owners * cp_cap * sizeof(std::uint64_t) +
+                 384ULL + kSchedulerErrorDetailCap + 128ULL + sizeof(void*) +
+                 owners * 32ULL + owners * cp_cap * sizeof(std::uint64_t) +
                  phys_groups * (sizeof(BatchPhysicalGroupBinding) + 128ULL +
                                 blocks_per_seq * sizeof(std::uint32_t) * 2ULL) +
                  (owners + phys_groups + 2ULL) * sizeof(BatchStateCopy));
@@ -304,7 +304,7 @@ std::uint64_t compute_scheduler_host_bytes(
   const std::uint64_t completion_ring_bytes =
       (sub_slots + 1ULL) * sizeof(std::uint32_t);
   const std::uint64_t lease_table_bytes =
-      placements * (sizeof(BatchScratchLease) + sizeof(std::uint64_t));
+      placements * (sizeof(BatchScratchLease) + sizeof(std::uint64_t) * 2ULL);
   const std::uint64_t scratch_temp_bytes =
       workers * sizeof(std::uint32_t) +
       placements * (sizeof(std::uint32_t) + sizeof(BatchScratchLease));
@@ -796,6 +796,84 @@ HostScheduler::HostScheduler(Config config)
                                      .slot_index = p.slot_index},
           .owner_tag = 0});
     }
+  } else if (capabilities_.supports_decode_lookahead &&
+             max_in_flight_submissions_ >= 2U) {
+    const std::uint32_t m = max_in_flight_submissions_;
+    const std::uint32_t sid_slots = m + 1U;
+    placements_.reserve(1U + m * 2U + sid_slots + workers);
+    std::uint32_t next_bid = 1U;
+    std::uint64_t next_off = 0ULL;
+    placements_.push_back(TrackedPlacement{
+        .lease = BatchScratchLease{.buffer_id = next_bid++,
+                                   .arena_id = 0,
+                                   .offset = next_off,
+                                   .size_bytes = 4096,
+                                   .phase = runtime::ExecutionPhase::kPrefill,
+                                   .target = runtime::ExecutionTarget::kMetal,
+                                   .role = runtime::ScratchBufferRole::kGeneral,
+                                   .slot_index = 0},
+        .owner_tag = 0});
+    next_off += 4096ULL;
+    for (std::uint32_t s = 0; s < m; ++s) {
+      placements_.push_back(TrackedPlacement{
+          .lease =
+              BatchScratchLease{
+                  .buffer_id = next_bid++,
+                  .arena_id = 0,
+                  .offset = next_off,
+                  .size_bytes = 4096,
+                  .phase = runtime::ExecutionPhase::kDecode,
+                  .target = runtime::ExecutionTarget::kMetal,
+                  .role = runtime::ScratchBufferRole::kOutputHandoff,
+                  .slot_index = s},
+          .owner_tag = 0});
+      next_off += 4096ULL;
+    }
+    for (std::uint32_t s = 0; s < m; ++s) {
+      placements_.push_back(TrackedPlacement{
+          .lease =
+              BatchScratchLease{
+                  .buffer_id = next_bid++,
+                  .arena_id = 0,
+                  .offset = next_off,
+                  .size_bytes = 4096,
+                  .phase = runtime::ExecutionPhase::kProjectAndSample,
+                  .target = runtime::ExecutionTarget::kMetal,
+                  .role = runtime::ScratchBufferRole::kOutputHandoff,
+                  .slot_index = s},
+          .owner_tag = 0});
+      next_off += 4096ULL;
+    }
+    for (std::uint32_t s = 0; s < sid_slots; ++s) {
+      placements_.push_back(TrackedPlacement{
+          .lease =
+              BatchScratchLease{
+                  .buffer_id = next_bid++,
+                  .arena_id = 0,
+                  .offset = next_off,
+                  .size_bytes = 256,
+                  .phase = runtime::ExecutionPhase::kProjectAndSample,
+                  .target = runtime::ExecutionTarget::kMetal,
+                  .role = runtime::ScratchBufferRole::kPrediction,
+                  .slot_index = s},
+          .owner_tag = 0});
+      next_off += 256ULL;
+    }
+    for (std::size_t w = 0; w < workers; ++w) {
+      placements_.push_back(TrackedPlacement{
+          .lease =
+              BatchScratchLease{
+                  .buffer_id = next_bid++,
+                  .arena_id = 0,
+                  .offset = next_off,
+                  .size_bytes = 1024ULL,
+                  .phase = runtime::ExecutionPhase::kHandoff,
+                  .target = runtime::ExecutionTarget::kMetal,
+                  .role = runtime::ScratchBufferRole::kOutputHandoff,
+                  .slot_index = static_cast<std::uint32_t>(w)},
+          .owner_tag = 0});
+      next_off += 1024ULL;
+    }
   } else {
     placements_.reserve(3U + workers);
     placements_.push_back(TrackedPlacement{
@@ -844,6 +922,41 @@ HostScheduler::HostScheduler(Config config)
                   .slot_index = static_cast<std::uint32_t>(w)},
           .owner_tag = 0});
     }
+  }
+
+  // Resolve one-step single-row Metal decode lookahead eligibility once from
+  // executor capabilities, state layout, and immutable plan.
+  {
+    bool all_full_history_groups = true;
+    for (const PhysicalGroupConfig& gc : physical_groups_) {
+      if (gc.kind != runtime::CachePhysicalGroupKind::kFullHistoryPages) {
+        all_full_history_groups = false;
+        break;
+      }
+    }
+    const runtime::PhaseSchedule* dec_sched =
+        load_plan_ != nullptr ? &load_plan_->decode_schedule() : nullptr;
+    std::uint32_t pred_slots = 0;
+    for (const TrackedPlacement& tp : placements_) {
+      if (tp.lease.phase == runtime::ExecutionPhase::kProjectAndSample &&
+          tp.lease.target == runtime::ExecutionTarget::kMetal &&
+          tp.lease.role == runtime::ScratchBufferRole::kPrediction &&
+          schedule_references_buffer(dec_sched, tp.lease.buffer_id)) {
+        ++pred_slots;
+      }
+    }
+    const bool plan_ok =
+        (load_plan_ == nullptr) ||
+        (load_plan_->decode_lookahead().enabled &&
+         load_plan_->decode_lookahead().max_lead_steps == 1U &&
+         load_plan_->decode_lookahead().page_table_views_per_sequence >= 2U &&
+         load_plan_->decode_lookahead().selected_id_slots >= 3U);
+    decode_lookahead_plan_eligible_ =
+        capabilities_.supports_decode_lookahead &&
+        max_in_flight_submissions_ >= 2U &&
+        capabilities_.page_table_views_per_sequence >= 2U &&
+        state_layout_.all_uniform_full_history && all_full_history_groups &&
+        plan_ok && pred_slots >= 3U;
   }
 
   const std::size_t placement_cap =
@@ -956,11 +1069,20 @@ void HostScheduler::mark_active_cancelled(void* slot_cookie) noexcept {
       }
       turn.cancelled = true;
       round_remaining_[i] = 0;
-      if (!turn.has_in_flight) {
+      const bool prov_in_flight =
+          (turn.provisional.state == ProvisionalState::kInFlight);
+      if (!turn.has_in_flight && !prov_in_flight) {
+        turn.provisional = ProvisionalDecode{};
+        turn.token_ready_pending = false;
         retire_turn_handoff_locked(turn);
         turn.stage = TurnStage::kTerminal;
         turn.terminal_pending = true;
         turn.worker_cv.notify_one();
+        woke_coord = true;
+      } else if (!turn.has_in_flight && prov_in_flight) {
+        turn.token_ready_pending = false;
+        retire_turn_handoff_locked(turn);
+        turn.stage = TurnStage::kDrainingProvisional;
         woke_coord = true;
       }
       break;
@@ -1085,7 +1207,9 @@ void HostScheduler::wait_for_turn_event(std::uint32_t worker_idx,
     out_event.token_processed_into_state = turn.pending_token_processed;
   }
   if (turn.terminal_pending ||
-      (shutting_down_ && !turn.has_in_flight && !out_event.token_ready)) {
+      (shutting_down_ && !turn.has_in_flight &&
+       turn.provisional.state != ProvisionalState::kInFlight &&
+       !out_event.token_ready)) {
     turn.terminal_pending = false;
     out_event.terminal = true;
     out_event.cancelled = turn.cancelled;
@@ -1114,13 +1238,94 @@ void HostScheduler::ack_token(std::uint32_t worker_idx, bool continue_decode,
     }
     if (turn.cancelled || turn.terminal_failed || !continue_decode) {
       retire_turn_handoff_locked(turn);
-      turn.stage = TurnStage::kTerminal;
-      turn.terminal_pending = true;
-      turn.worker_cv.notify_one();
+      round_remaining_[worker_idx] = 0;
+      if (turn.provisional.state == ProvisionalState::kInFlight) {
+        turn.stage = TurnStage::kDrainingProvisional;
+      } else {
+        turn.provisional = ProvisionalDecode{};
+        turn.stage = TurnStage::kTerminal;
+        turn.terminal_pending = true;
+        turn.worker_cv.notify_one();
+      }
     } else {
       turn.next_decode_token = last_token_id;
       ++turn.generation_index;
-      turn.stage = TurnStage::kReadyForDecode;
+      if (turn.provisional.state == ProvisionalState::kInFlight) {
+        // Promote the already-queued provisional step to current and charge it
+        // to this turn's next decode opportunity.
+        round_remaining_[worker_idx] = 0;
+        prompt_due_before_next_round_ = true;
+        turn.current_submission_id = turn.provisional.submission_id;
+        turn.current_start_position = turn.provisional.start_position;
+        turn.current_page_table_view = turn.provisional.page_table_view;
+        turn.current_selected_id_placement =
+            turn.provisional.selected_id_placement;
+        turn.current_is_lookahead_eligible_decode =
+            decode_lookahead_plan_eligible_ &&
+            turn.current_selected_id_placement.has_value() &&
+            turn.pending_copies.empty();
+        turn.lookahead_refused_for_current = false;
+        turn.provisional = ProvisionalDecode{};
+        turn.has_in_flight = true;
+        turn.stage = TurnStage::kInFlight;
+      } else if (turn.provisional.state ==
+                 ProvisionalState::kCompletedBuffered) {
+        // Promote and retire the buffered completion immediately in order.
+        round_remaining_[worker_idx] = 0;
+        prompt_due_before_next_round_ = true;
+        const ProvisionalDecode pd = turn.provisional;
+        turn.provisional = ProvisionalDecode{};
+        if (!pd.completed_ok || pd.row_has_error) {
+          retire_turn_handoff_locked(turn);
+          set_turn_error_locked(turn, pd.error_code, pd.error_retryability,
+                                std::string_view(pd.error_detail_buf.data(),
+                                                 pd.error_detail_len));
+          turn.worker_cv.notify_one();
+        } else if (!pd.produced_token) {
+          retire_turn_handoff_locked(turn);
+          set_turn_error_locked(turn, ErrorCode::kInconsistent,
+                                Retryability::kPermanent,
+                                "decode step completed without a token");
+          turn.worker_cv.notify_one();
+        } else {
+#ifdef METALLM_DIAGNOSTICS
+          if (pd.consumed_tokens != 1U) {
+            retire_turn_handoff_locked(turn);
+            set_turn_error_locked(
+                turn, ErrorCode::kInconsistent, Retryability::kPermanent,
+                "decode step must consume exactly one input token");
+            turn.worker_cv.notify_one();
+            coord_cv_.notify_one();
+            return;
+          }
+#endif
+          turn.processed_position = pd.start_position + 1ULL +
+                                    (pd.sampled_token_processed ? 1ULL : 0ULL);
+          turn.pending_copies.clear();
+          if (pd.state_confirmed && !turn.state_poisoned) {
+            if (pd.storage_generation != 0) {
+              turn.confirmed_storage_generation = pd.storage_generation;
+            }
+            turn.has_confirmed_owners = true;
+          } else {
+            turn.state_poisoned = true;
+            turn.has_confirmed_owners = false;
+            turn.confirmed_storage_generation = 0;
+          }
+          // Provisional steps do not write retained logits; clear any slot
+          // belonging to the prior position.
+          turn.confirmed_retained_logits_slot.reset();
+          turn.last_has_next_token_logits = false;
+          ++turn.delivered_token_count;
+          turn.pending_token_id = pd.sampled_token_id;
+          turn.pending_token_processed = pd.sampled_token_processed;
+          turn.token_ready_pending = true;
+          turn.stage = TurnStage::kWaitingWorkerAck;
+          turn.worker_cv.notify_one();
+        }
+      } else {
+        turn.stage = TurnStage::kReadyForDecode;
+      }
     }
   }
   coord_cv_.notify_one();
@@ -1438,6 +1643,16 @@ void HostScheduler::release_turn(std::uint32_t worker_idx,
       turn.any_owner_override = false;
       turn.has_in_flight = false;
       turn.cancelled = false;
+      turn.delivered_token_count = 0;
+      turn.output_ring_used = nullptr;
+      turn.output_ring_capacity = 0;
+      turn.current_submission_id = 0;
+      turn.current_start_position = 0;
+      turn.current_page_table_view = 0;
+      turn.current_selected_id_placement.reset();
+      turn.current_is_lookahead_eligible_decode = false;
+      turn.lookahead_refused_for_current = false;
+      turn.provisional = ProvisionalDecode{};
       turn.worker_assigned = false;
       turn.prefill_complete_pending = false;
       turn.token_ready_pending = false;
@@ -2590,6 +2805,16 @@ std::uint32_t HostScheduler::admit_waiting_locked(
     turn.slot_cookie = picked.input.slot_cookie;
     turn.prompt_tokens = picked.input.prompt_tokens;
     turn.max_output_tokens = picked.input.max_output_tokens;
+    turn.delivered_token_count = 0;
+    turn.output_ring_used = picked.input.output_ring_used;
+    turn.output_ring_capacity = picked.input.output_ring_capacity;
+    turn.current_submission_id = 0;
+    turn.current_start_position = 0;
+    turn.current_page_table_view = 0;
+    turn.current_selected_id_placement.reset();
+    turn.current_is_lookahead_eligible_decode = false;
+    turn.lookahead_refused_for_current = false;
+    turn.provisional = ProvisionalDecode{};
     turn.reserved_seq_tokens = chosen_prep.needed_tokens;
     turn.resume_position = picked.input.resume_plan_out != nullptr
                                ? picked.input.resume_plan_out->resume_position
@@ -2841,8 +3066,13 @@ bool placement_range_is_free(
   const TrackedScratchPlacement& cand = placements[placement_idx];
   for (std::size_t i = 0; i < placements.size(); ++i) {
     const TrackedScratchPlacement& other = placements[i];
-    if (other.owner_tag == 0 || other.owner_tag == filter.allowed_a ||
-        other.owner_tag == filter.allowed_b) {
+    const bool owner_busy = other.owner_tag != 0 &&
+                            other.owner_tag != filter.allowed_a &&
+                            other.owner_tag != filter.allowed_b;
+    const bool reader_busy = other.reader_tag != 0 &&
+                             other.reader_tag != filter.allowed_a &&
+                             other.reader_tag != filter.allowed_b;
+    if (!owner_busy && !reader_busy) {
       continue;
     }
     if (scratch_leases_overlap(cand.lease, other.lease)) {
@@ -2860,6 +3090,9 @@ void release_scratch_lease_tag(std::span<TrackedScratchPlacement> placements,
   for (TrackedScratchPlacement& p : placements) {
     if (p.owner_tag == owner_tag) {
       p.owner_tag = 0;
+    }
+    if (p.reader_tag == owner_tag) {
+      p.reader_tag = 0;
     }
   }
 }
@@ -3594,6 +3827,17 @@ bool HostScheduler::try_build_decode_or_project_locked(std::uint32_t sub_slot) {
   sub.phase = (lead_stage == TurnStage::kReadyForDecode)
                   ? runtime::ExecutionPhase::kDecode
                   : runtime::ExecutionPhase::kProjectAndSample;
+  sub.is_provisional_lookahead = false;
+  sub.selected_id_placement.reset();
+  sub.producer_selected_id_placement.reset();
+  for (const std::uint32_t p_idx : sub.scratch_lease_indices) {
+    const BatchScratchLease& l = placements_[p_idx].lease;
+    if (l.phase == runtime::ExecutionPhase::kProjectAndSample &&
+        l.role == runtime::ScratchBufferRole::kPrediction) {
+      sub.selected_id_placement = p_idx;
+      break;
+    }
+  }
   sub.lease_owner_tag = chosen_lease_tag;
   sub.total_valid_tokens = 0;
   sub.total_padded_tokens = 0;
@@ -3978,6 +4222,9 @@ bool HostScheduler::try_build_prefill_locked(std::uint32_t sub_slot) {
     sub.schedule = psched;
     sub.target = ptgt;
     sub.phase = runtime::ExecutionPhase::kPrefill;
+    sub.is_provisional_lookahead = false;
+    sub.selected_id_placement.reset();
+    sub.producer_selected_id_placement.reset();
     sub.lease_owner_tag = lease_tag;
     sub.total_valid_tokens = valid;
     sub.total_padded_tokens = padded;
@@ -4066,6 +4313,209 @@ bool HostScheduler::try_build_prefill_locked(std::uint32_t sub_slot) {
   return false;
 }
 
+bool HostScheduler::try_build_decode_lookahead_locked(std::uint32_t sub_slot) {
+  if (!decode_lookahead_plan_eligible_ || !waiting_.empty()) {
+    return false;
+  }
+
+  // Only offer the extra lookahead slot during a single-request decode run
+  // with no competing active turns.
+  std::optional<std::uint32_t> cand_idx;
+  for (std::uint32_t i = 0; i < turns_.size(); ++i) {
+    const ActiveTurn& t = *turns_[i];
+    if (!t.active || t.cancelled || t.stage == TurnStage::kTerminal) {
+      continue;
+    }
+    if (cand_idx.has_value()) {
+      return false;
+    }
+    cand_idx = i;
+  }
+  if (!cand_idx.has_value()) {
+    return false;
+  }
+
+  ActiveTurn& turn = *turns_[*cand_idx];
+  if (turn.stage != TurnStage::kInFlight || !turn.has_in_flight ||
+      !turn.current_is_lookahead_eligible_decode ||
+      turn.lookahead_refused_for_current ||
+      turn.provisional.state != ProvisionalState::kNone ||
+      !turn.current_selected_id_placement.has_value()) {
+    return false;
+  }
+
+  // Ensure another prediction fits the request's output allowance and model/
+  // storage context limits (`delivered + 1` is the in-flight producer;
+  // `delivered + 2` is this provisional successor).
+  if (static_cast<std::uint64_t>(turn.delivered_token_count) + 2ULL >
+      static_cast<std::uint64_t>(turn.max_output_tokens)) {
+    return false;
+  }
+  const std::uint64_t next_pos = turn.current_start_position + 1ULL;
+  if (next_pos + 1ULL > spec_.max_context_tokens) {
+    return false;
+  }
+  if (model_ != nullptr && model_->max_context > 0 &&
+      next_pos + 1ULL > model_->max_context) {
+    return false;
+  }
+
+  // Backpressure: do not extend the provisional chain when the output queue
+  // has no free capacity.
+  if (turn.output_ring_used != nullptr && turn.output_ring_capacity > 0 &&
+      turn.output_ring_used->load(std::memory_order_acquire) >=
+          turn.output_ring_capacity) {
+    return false;
+  }
+
+  // Verify the turn's private page tables already cover `next_pos` without
+  // requiring any runtime allocation. Full-history group eligibility was
+  // established once in `decode_lookahead_plan_eligible_`.
+  for (const GroupTurnState& grp : turn.groups) {
+    const std::uint32_t pt = std::max<std::uint32_t>(1U, grp.page_tokens);
+    const std::uint64_t req_pages = (next_pos + 1ULL + pt - 1ULL) / pt;
+    const std::uint64_t avail_pages =
+        grp.first_logical_page + grp.page_table.size();
+    if (req_pages > avail_pages) {
+      return false;
+    }
+  }
+
+  if (!overlap_permitted_locked(runtime::ExecutionPhase::kDecode,
+                                runtime::ExecutionTarget::kMetal)) {
+    return false;
+  }
+
+  const std::uint32_t producer_sid = *turn.current_selected_id_placement;
+  if (producer_sid >= placements_.size() ||
+      placements_[producer_sid].reader_tag != 0) {
+    return false;
+  }
+
+  const runtime::PhaseSchedule* schedule =
+      load_plan_ != nullptr ? &load_plan_->decode_schedule() : nullptr;
+  const std::uint64_t lease_tag = next_lease_tag_++;
+  scratch_lease_indices_.clear();
+  scratch_leases_.clear();
+  const LeaseTagFilter filter{
+      .owner_tag = lease_tag, .allowed_a = lease_tag, .allowed_b = 0};
+  if (!acquire_phase_leases_locked(
+          runtime::ExecutionPhase::kDecode, runtime::ExecutionTarget::kMetal,
+          schedule, filter, scratch_lease_indices_, scratch_leases_,
+          /*optional_if_none=*/false) ||
+      !acquire_phase_leases_locked(runtime::ExecutionPhase::kProjectAndSample,
+                                   runtime::ExecutionTarget::kMetal, schedule,
+                                   filter, scratch_lease_indices_,
+                                   scratch_leases_,
+                                   /*optional_if_none=*/false)) {
+    release_lease_tag_locked(lease_tag);
+    return false;
+  }
+
+  std::optional<std::uint32_t> succ_sid;
+  for (const std::uint32_t p_idx : scratch_lease_indices_) {
+    const BatchScratchLease& l = placements_[p_idx].lease;
+    if (l.phase == runtime::ExecutionPhase::kProjectAndSample &&
+        l.role == runtime::ScratchBufferRole::kPrediction) {
+      succ_sid = p_idx;
+      break;
+    }
+  }
+  if (!succ_sid.has_value() || *succ_sid == producer_sid ||
+      scratch_leases_.size() >= scratch_leases_.capacity()) {
+    release_lease_tag_locked(lease_tag);
+    return false;
+  }
+
+  // Attach the reader lease on the producer's selected-ID placement and expose
+  // it in `scratch_leases` so the executor validates and reads it through the
+  // successor's completion.
+  placements_[producer_sid].reader_tag = lease_tag;
+  scratch_leases_.push_back(placements_[producer_sid].lease);
+
+  const std::uint32_t next_view = 1U - turn.current_page_table_view;
+  SubmissionRecord& sub = submissions_[sub_slot];
+  sub.rows.clear();
+  sub.row_turn_indices.clear();
+  sub.outcomes.clear();
+  sub.row_reserved_handoffs.clear();
+  sub.scratch_leases.assign(scratch_leases_.begin(), scratch_leases_.end());
+  sub.scratch_lease_indices.assign(scratch_lease_indices_.begin(),
+                                   scratch_lease_indices_.end());
+  sub.schedule = schedule;
+  sub.target = runtime::ExecutionTarget::kMetal;
+  sub.phase = runtime::ExecutionPhase::kDecode;
+  sub.is_provisional_lookahead = true;
+  sub.selected_id_placement = succ_sid;
+  sub.producer_selected_id_placement = producer_sid;
+  sub.lease_owner_tag = lease_tag;
+  sub.total_valid_tokens = 1;
+  sub.total_padded_tokens = 1;
+
+  BatchRow row{};
+  row.turn_id = turn.turn_id;
+  row.slot_index = turn.worker_slot;
+  row.page_table_view = next_view;
+  row.phase = BatchRowPhase::kDecodeStep;
+  row.input_tokens = {};
+  row.start_position = next_pos;
+  row.valid_tokens = 1;
+  row.padded_tokens = 1;
+  row.sample_next_token = true;
+  row.sampling = turn.sampling_policy;
+  row.sampling.generation_index = turn.generation_index + 1ULL;
+  row.uses_metal_fallback = turn.using_metal_fallback;
+  row.prefill_route = turn.prefill_route;
+  row.base_cache = turn.base_cache;
+  row.base_retained_logits_slot = turn.base_retained_logits_slot;
+  row.base_retained_logits_binding =
+      make_logits_binding(turn.base_retained_logits_slot);
+  row.lookahead_input = DecodeLookaheadInput{
+      .producer_submission_id = turn.current_submission_id,
+      .producer_row_index = 0U,
+      .selected_id_lease = placements_[producer_sid].lease,
+  };
+  row.private_state.backing_id = turn.backing_id;
+  row.private_state.storage_generation = turn.assigned_storage_generation;
+  row.private_state.reserved_tokens = turn.reserved_seq_tokens;
+  row.private_state.kv_block_tokens = kv_block_tokens_;
+  row.private_state.prefill_route = turn.prefill_route;
+  if (turn.backing_slot_idx.has_value()) {
+    row.private_state.owners = backing_slots_[*turn.backing_slot_idx].owners;
+  }
+  if (primary_paged_group_idx_ < turn.groups.size()) {
+    row.private_state.read_prefix_blocks =
+        turn.groups[primary_paged_group_idx_].read_pages.view();
+    row.private_state.write_blocks =
+        turn.groups[primary_paged_group_idx_].write_pages.view();
+  }
+  row.private_state.physical_groups = bind_row_physical_groups_locked(
+      sub, turn,
+      RowBindingQuery{.row_idx = 0,
+                      .phase = BatchRowPhase::kDecodeStep,
+                      .start_position = next_pos,
+                      .padded_tokens = 1U});
+  if (prepared_model_ != nullptr) {
+    row.private_state.cache_planes = prepared_model_->cache_planes();
+  }
+  row.private_state.pending_copies = {};
+  // Provisional steps must not overwrite the producer's retained logits slot.
+  row.private_state.retained_logits_slot.reset();
+  row.private_state.retained_logits_binding.reset();
+
+  sub.rows.push_back(row);
+  sub.row_turn_indices.push_back(*cand_idx);
+  sub.row_reserved_handoffs.push_back(ReservedRowHandoffs{});
+  BatchRowOutcome outcome{};
+  outcome.turn_id = turn.turn_id;
+  outcome.slot_index = turn.worker_slot;
+  outcome.intact_checkpoint_position = next_pos;
+  outcome.owner_deltas = row_deltas_span_locked(sub, 0);
+  outcome.owner_delta_count = 0;
+  sub.outcomes.push_back(outcome);
+  return true;
+}
+
 bool HostScheduler::try_build_next_submission_locked(
     std::uint32_t& out_sub_slot) {
   if (in_flight_submissions_ >= max_in_flight_submissions_) {
@@ -4099,6 +4549,9 @@ bool HostScheduler::try_build_next_submission_locked(
   } else if (prefill_ready) {
     built = try_build_prefill_locked(sub_slot);
   }
+  if (!built && decode_lookahead_plan_eligible_) {
+    built = try_build_decode_lookahead_locked(sub_slot);
+  }
 
   if (!built) {
     return false;
@@ -4115,6 +4568,36 @@ bool HostScheduler::try_build_next_submission_locked(
   for (std::size_t r = 0;
        r < sub.rows.size() && r < sub.row_error_buffers.size(); ++r) {
     sub.row_error_buffers[r].len = 0;
+  }
+  if (sub.is_provisional_lookahead) {
+    ActiveTurn& t = *turns_[sub.row_turn_indices[0]];
+    t.provisional = ProvisionalDecode{};
+    t.provisional.state = ProvisionalState::kInFlight;
+    t.provisional.submission_id = sub.submission_id;
+    t.provisional.start_position = sub.rows[0].start_position;
+    t.provisional.generation_index = sub.rows[0].sampling.generation_index;
+    t.provisional.page_table_view = sub.rows[0].page_table_view;
+    t.provisional.selected_id_placement = sub.selected_id_placement;
+  } else if (sub.phase == runtime::ExecutionPhase::kDecode &&
+             sub.target == runtime::ExecutionTarget::kMetal &&
+             sub.rows.size() == 1U &&
+             sub.rows[0].phase == BatchRowPhase::kDecodeStep) {
+    ActiveTurn& t = *turns_[sub.row_turn_indices[0]];
+    t.current_submission_id = sub.submission_id;
+    t.current_start_position = sub.rows[0].start_position;
+    t.current_page_table_view = sub.rows[0].page_table_view;
+    t.current_selected_id_placement = sub.selected_id_placement;
+    t.current_is_lookahead_eligible_decode =
+        decode_lookahead_plan_eligible_ &&
+        sub.selected_id_placement.has_value() && t.pending_copies.empty() &&
+        t.provisional.state == ProvisionalState::kNone;
+    t.lookahead_refused_for_current = false;
+  } else {
+    for (const std::uint32_t idx : sub.row_turn_indices) {
+      ActiveTurn& t = *turns_[idx];
+      t.current_is_lookahead_eligible_decode = false;
+      t.current_selected_id_placement.reset();
+    }
   }
   if (prepared_model_ != nullptr) {
     sub.active_use = prepared_model_->acquire_active_use();
@@ -4191,18 +4674,58 @@ void HostScheduler::handle_submission_refusal_locked(
   release_lease_tag_locked(sub.lease_owner_tag);
   sub.active_use.release();
 
+  if (sub.is_provisional_lookahead) {
+    if (!sub.row_turn_indices.empty()) {
+      ActiveTurn& turn = *turns_[sub.row_turn_indices[0]];
+      if (turn.provisional.state == ProvisionalState::kInFlight &&
+          turn.provisional.submission_id == sub.submission_id) {
+        turn.provisional = ProvisionalDecode{};
+        turn.lookahead_refused_for_current = true;
+        if (turn.stage == TurnStage::kDrainingProvisional) {
+          turn.stage = TurnStage::kTerminal;
+          turn.terminal_pending = true;
+          turn.worker_cv.notify_one();
+        }
+      }
+    }
+    sub.is_provisional_lookahead = false;
+    sub.in_use = false;
+    if (in_flight_submissions_ > 0) {
+      --in_flight_submissions_;
+    }
+    return;
+  }
+
   for (std::size_t r = 0; r < sub.row_turn_indices.size(); ++r) {
     ActiveTurn& turn = *turns_[sub.row_turn_indices[r]];
     turn.has_in_flight = false;
+    turn.current_is_lookahead_eligible_decode = false;
+    turn.current_selected_id_placement.reset();
     retire_turn_handoff_locked(turn);
     if (turn.cancelled) {
-      turn.stage = TurnStage::kTerminal;
-      turn.terminal_pending = true;
+      if (turn.provisional.state == ProvisionalState::kInFlight) {
+        turn.stage = TurnStage::kDrainingProvisional;
+      } else {
+        turn.provisional = ProvisionalDecode{};
+        turn.stage = TurnStage::kTerminal;
+        turn.terminal_pending = true;
+        turn.worker_cv.notify_one();
+      }
     } else {
-      set_turn_error_locked(turn, err.code, err.retryability,
-                            err.detail.view());
+      turn.terminal_failed = true;
+      turn.error_code = err.code;
+      turn.error_retryability = err.retryability;
+      copy_detail(err.detail.view(), turn.error_detail_buf,
+                  turn.error_detail_len);
+      if (turn.provisional.state == ProvisionalState::kInFlight) {
+        turn.stage = TurnStage::kDrainingProvisional;
+      } else {
+        turn.provisional = ProvisionalDecode{};
+        turn.stage = TurnStage::kTerminal;
+        turn.terminal_pending = true;
+        turn.worker_cv.notify_one();
+      }
     }
-    turn.worker_cv.notify_one();
   }
 
   sub.in_use = false;
@@ -4236,13 +4759,63 @@ void HostScheduler::drain_completions_locked() noexcept {
       if (!turn.active || turn.turn_id != row.turn_id) {
         continue;
       }
+
+      // If this submission is still the turn's unpromoted provisional
+      // successor, never deliver or advance state directly: discard if
+      // draining/cancelled, otherwise buffer for ordered retirement on
+      // producer completion + worker continue.
+      if (turn.provisional.state == ProvisionalState::kInFlight &&
+          turn.provisional.submission_id == sub.submission_id) {
+        if (turn.stage == TurnStage::kDrainingProvisional) {
+          turn.provisional = ProvisionalDecode{};
+          turn.stage = TurnStage::kTerminal;
+          turn.terminal_pending = true;
+          turn.worker_cv.notify_one();
+        } else if (turn.cancelled) {
+          turn.provisional = ProvisionalDecode{};
+        } else {
+          ProvisionalDecode& pd = turn.provisional;
+          pd.state = ProvisionalState::kCompletedBuffered;
+          pd.completed_ok = sub.completed_ok;
+          pd.row_has_error = out.has_error;
+          pd.error_code =
+              out.has_error ? out.error_code : sub.completion_error_code;
+          pd.error_retryability = out.has_error ? out.error_retryability
+                                                : sub.completion_retryability;
+          const std::string_view row_detail =
+              (r < sub.row_error_buffers.size())
+                  ? sub.row_error_buffers[r].view()
+                  : std::string_view{};
+          const std::string_view err_msg =
+              !row_detail.empty()
+                  ? row_detail
+                  : (!sub_detail.empty() ? sub_detail
+                                         : "batch execution failed");
+          copy_detail(err_msg, pd.error_detail_buf, pd.error_detail_len);
+          pd.consumed_tokens = out.consumed_tokens;
+          pd.state_confirmed = out.state_confirmed;
+          pd.produced_token = out.produced_token;
+          pd.sampled_token_id = out.sampled_token_id;
+          pd.sampled_token_processed = out.sampled_token_processed;
+          pd.storage_generation = out.storage_generation;
+        }
+        continue;
+      }
+
       turn.has_in_flight = false;
+      turn.current_is_lookahead_eligible_decode = false;
+      turn.current_selected_id_placement.reset();
 
       if (turn.cancelled) {
         retire_turn_handoff_locked(turn);
-        turn.stage = TurnStage::kTerminal;
-        turn.terminal_pending = true;
-        turn.worker_cv.notify_one();
+        if (turn.provisional.state == ProvisionalState::kInFlight) {
+          turn.stage = TurnStage::kDrainingProvisional;
+        } else {
+          turn.provisional = ProvisionalDecode{};
+          turn.stage = TurnStage::kTerminal;
+          turn.terminal_pending = true;
+          turn.worker_cv.notify_one();
+        }
         continue;
       }
 
@@ -4279,8 +4852,18 @@ void HostScheduler::drain_completions_locked() noexcept {
         }
 
         retire_turn_handoff_locked(turn);
-        set_turn_error_locked(turn, err_code, err_retry, err_msg);
-        turn.worker_cv.notify_one();
+        turn.terminal_failed = true;
+        turn.error_code = err_code;
+        turn.error_retryability = err_retry;
+        copy_detail(err_msg, turn.error_detail_buf, turn.error_detail_len);
+        if (turn.provisional.state == ProvisionalState::kInFlight) {
+          turn.stage = TurnStage::kDrainingProvisional;
+        } else {
+          turn.provisional = ProvisionalDecode{};
+          turn.stage = TurnStage::kTerminal;
+          turn.terminal_pending = true;
+          turn.worker_cv.notify_one();
+        }
         continue;
       }
 
@@ -4414,6 +4997,7 @@ void HostScheduler::drain_completions_locked() noexcept {
           turn.last_has_next_token_logits =
               turn.confirmed_retained_logits_slot.has_value();
         }
+        ++turn.delivered_token_count;
         turn.pending_token_id = out.sampled_token_id;
         turn.pending_token_processed = out.sampled_token_processed;
         turn.token_ready_pending = true;
@@ -4421,18 +5005,36 @@ void HostScheduler::drain_completions_locked() noexcept {
         turn.worker_cv.notify_one();
       } else {  // kDecodeStep
         if (!out.produced_token) {
-          set_turn_error_locked(turn, ErrorCode::kInconsistent,
-                                Retryability::kPermanent,
-                                "decode step completed without a token");
-          turn.worker_cv.notify_one();
+          turn.terminal_failed = true;
+          turn.error_code = ErrorCode::kInconsistent;
+          turn.error_retryability = Retryability::kPermanent;
+          copy_detail("decode step completed without a token",
+                      turn.error_detail_buf, turn.error_detail_len);
+          if (turn.provisional.state == ProvisionalState::kInFlight) {
+            turn.stage = TurnStage::kDrainingProvisional;
+          } else {
+            turn.provisional = ProvisionalDecode{};
+            turn.stage = TurnStage::kTerminal;
+            turn.terminal_pending = true;
+            turn.worker_cv.notify_one();
+          }
           continue;
         }
 #ifdef METALLM_DIAGNOSTICS
         if (out.consumed_tokens != 1U) {
-          set_turn_error_locked(
-              turn, ErrorCode::kInconsistent, Retryability::kPermanent,
-              "decode step must consume exactly one input token");
-          turn.worker_cv.notify_one();
+          turn.terminal_failed = true;
+          turn.error_code = ErrorCode::kInconsistent;
+          turn.error_retryability = Retryability::kPermanent;
+          copy_detail("decode step must consume exactly one input token",
+                      turn.error_detail_buf, turn.error_detail_len);
+          if (turn.provisional.state == ProvisionalState::kInFlight) {
+            turn.stage = TurnStage::kDrainingProvisional;
+          } else {
+            turn.provisional = ProvisionalDecode{};
+            turn.stage = TurnStage::kTerminal;
+            turn.terminal_pending = true;
+            turn.worker_cv.notify_one();
+          }
           continue;
         }
 #endif
@@ -4460,6 +5062,7 @@ void HostScheduler::drain_completions_locked() noexcept {
             turn.state_poisoned ? std::nullopt : confirmed_prediction(row, out);
         turn.last_has_next_token_logits =
             turn.confirmed_retained_logits_slot.has_value();
+        ++turn.delivered_token_count;
         turn.pending_token_id = out.sampled_token_id;
         turn.pending_token_processed = out.sampled_token_processed;
         turn.token_ready_pending = true;
@@ -4471,6 +5074,7 @@ void HostScheduler::drain_completions_locked() noexcept {
     // Retire all remaining submission scratch leases and release ActiveUse.
     release_lease_tag_locked(sub.lease_owner_tag);
     sub.active_use.release();
+    sub.is_provisional_lookahead = false;
     sub.in_use = false;
     if (in_flight_submissions_ > 0) {
       --in_flight_submissions_;

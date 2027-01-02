@@ -321,6 +321,29 @@ struct BatchPrivateStateBinding {
   std::optional<BatchRetainedLogitsBinding> retained_logits_binding;
 };
 
+// Names the preceding in-flight decode submission's GPU-selected ID output
+// slot consumed directly as a single-row decode successor's embedding input.
+// Invariants:
+//  - Valid only on a single-row Metal `BatchRowPhase::kDecodeStep` when both
+//    the prepared plan and backend support one-step decode lookahead.
+//  - `producer_submission_id` is non-zero and names the preceding submission
+//    for the same turn and logical `slot_index`.
+//  - `selected_id_lease` names the producer's independently budgeted
+//    selected-ID slot and MUST also appear in `BatchSubmission::scratch_leases`
+//    so the backing remains leased through the final CPU and GPU reader.
+//  - When present on a `BatchRow`, `input_tokens` is empty while
+//    `valid_tokens == 1` and `padded_tokens == 1`. The executor binds the
+//    leased device address directly to embedding lookup and encodes a same-
+//    queue GPU barrier ordering the producer's sampling and KV writes before
+//    the successor's reads.
+struct DecodeLookaheadInput {
+  std::uint64_t producer_submission_id = 0;
+  std::uint32_t producer_row_index = 0;
+  BatchScratchLease selected_id_lease{};
+  friend bool operator==(const DecodeLookaheadInput&,
+                         const DecodeLookaheadInput&) = default;
+};
+
 // Stable per-row execution descriptor inside a BatchSubmission.
 // Invariants:
 //  - `turn_id` identifies the owning turn independently of the row's index
@@ -372,6 +395,14 @@ struct BatchRow {
   // Validated sampling policy and turn random-stream coordinates for
   // `kProjectAndSample` and `kDecodeStep` rows (ignored for `kPrefillChunk`).
   ResolvedSamplingPolicy sampling{};
+  // Distinct stable device page-table view index for this row's logical
+  // `slot_index` (`0` for ordinary submissions; `<
+  // page_table_views_per_sequence` when two submissions for one logical worker
+  // overlap under decode lookahead).
+  std::uint32_t page_table_view = 0;
+  // Optional direct GPU-selected ID dependency for one-step single-row Metal
+  // decode lookahead. Absent for ordinary submissions consuming CPU IDs.
+  std::optional<DecodeLookaheadInput> lookahead_input;
 };
 
 // Independent state-owner change reported by a backend ONLY when an owner
@@ -508,6 +539,14 @@ struct BatchCapabilities {
   // Maximum compatible rows the backend can accept in a single batch
   // submission (0 means bounded only by `worker_limit` and `max_batch_tokens`).
   std::uint32_t max_rows_per_batch = 0;
+  // True when the backend supports one-step single-row Metal decode lookahead
+  // (direct GPU-selected ID input binding with same-queue barrier and distinct
+  // stable page-table views). Requires `max_in_flight_submissions >= 2` and
+  // `page_table_views_per_sequence >= 2`.
+  bool supports_decode_lookahead = false;
+  // Number of distinct live per-row page-table views reserved per logical
+  // worker slot (>= 1; >= 2 when `supports_decode_lookahead` is true).
+  std::uint32_t page_table_views_per_sequence = 1;
 };
 
 namespace scheduler_internal {

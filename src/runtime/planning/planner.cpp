@@ -54,6 +54,7 @@ struct LoadPlan::Data {
   std::vector<std::string> program_assets;
   PrefillPlacementPreview prefill_preview;
   std::optional<AnePrefillCapability> ane_capability;
+  DecodeLookaheadPlan decode_lookahead;
   MemoryEstimate estimate;
   std::optional<tokenizer::TokenizerResourceRequirements> tokenizer_resources;
   inference::HostStorageSpec host_storage_spec;
@@ -2672,6 +2673,27 @@ Result<ExecutionPlan> build_plan_for_implementation(
   plan_data.retained_logits_pool = retained_logits_pool;
   plan_data.state_layout = compile_prepared_state_layout(
       model, plan_data.state_owner_ranges, &plan_data.cache_geometry);
+  {
+    const DecodeLookaheadPlan cand_dla =
+        implementation.decode_lookahead_plan(model, device, shape);
+    const bool state_supports_private_append =
+        plan_data.state_layout.all_uniform_full_history &&
+        std::all_of(plan_data.cache_geometry.physical_groups.begin(),
+                    plan_data.cache_geometry.physical_groups.end(),
+                    [](const PhysicalStateGroup& g) noexcept {
+                      return g.kind ==
+                             CachePhysicalGroupKind::kFullHistoryPages;
+                    });
+    if (cand_dla.enabled && state_supports_private_append &&
+        cand_dla.max_lead_steps == 1U && cand_dla.selected_id_slots >= 3U &&
+        cand_dla.page_table_views_per_sequence >= 2U &&
+        selected_scratch_layout.output_slots >= 2U &&
+        selected_scratch_layout.staging_slots >= 2U) {
+      plan_data.decode_lookahead = cand_dla;
+    } else {
+      plan_data.decode_lookahead = DecodeLookaheadPlan{};
+    }
+  }
   plan_data.prefill_schedule = std::move(fresh_prefill_schedule);
   plan_data.resumed_prefill_schedule = std::move(resumed_prefill_schedule);
   plan_data.fallback_prefill_schedule = std::move(fallback_prefill_schedule);
@@ -2770,6 +2792,7 @@ std::shared_ptr<const LoadPlan::Data> make_load_plan_data(
       .program_assets = d.program_assets,
       .prefill_preview = d.prefill_preview,
       .ane_capability = d.ane_capability,
+      .decode_lookahead = d.decode_lookahead,
       .estimate = d.estimate,
       .tokenizer_resources = d.tokenizer_resources,
       .host_storage_spec = d.host_storage_spec,
@@ -3032,6 +3055,17 @@ std::string compute_execution_plan_id(const models::ResolvedModel& model,
        JsonValue::make_unsigned(plan.scratch_layout.state_slots)},
       {"staging_slots",
        JsonValue::make_unsigned(plan.scratch_layout.staging_slots)},
+      {"decode_lookahead",
+       JsonValue::make_object({
+           {"enabled", JsonValue::make_bool(plan.decode_lookahead.enabled)},
+           {"max_lead_steps",
+            JsonValue::make_unsigned(plan.decode_lookahead.max_lead_steps)},
+           {"selected_id_slots",
+            JsonValue::make_unsigned(plan.decode_lookahead.selected_id_slots)},
+           {"page_table_views_per_sequence",
+            JsonValue::make_unsigned(
+                plan.decode_lookahead.page_table_views_per_sequence)},
+       })},
       {"prefill_schedule", summarize_schedule(plan.prefill_schedule.get())},
       {"resumed_prefill_schedule",
        summarize_schedule(plan.resumed_prefill_schedule.get())},
@@ -3456,6 +3490,9 @@ const std::optional<AnePrefillCapability>& ExecutionPlan::ane_capability()
     const {
   return data_->ane_capability;
 }
+const DecodeLookaheadPlan& ExecutionPlan::decode_lookahead() const {
+  return data_->decode_lookahead;
+}
 const MappedWeightPlan& ExecutionPlan::mapped_source_weights() const {
   return data_->mapped_source_weights;
 }
@@ -3687,6 +3724,9 @@ const PrefillPlacementPreview& LoadPlan::prefill_preview() const {
 }
 const std::optional<AnePrefillCapability>& LoadPlan::ane_capability() const {
   return data_->ane_capability;
+}
+const DecodeLookaheadPlan& LoadPlan::decode_lookahead() const {
+  return data_->decode_lookahead;
 }
 const MemoryEstimate& LoadPlan::estimate() const { return data_->estimate; }
 const std::optional<tokenizer::TokenizerResourceRequirements>&
@@ -4066,6 +4106,26 @@ Assessment assess(const ExecutionPlan& saved_plan,
     reasons.push_back({ErrorCode::kUnsupported,
                        "persisted execution plan has an unaccepted prefill "
                        "placement policy"});
+  }
+  if (const DecodeLookaheadPlan& dla = saved_plan.decode_lookahead();
+      dla.enabled) {
+    const bool state_ok =
+        saved_plan.state_layout().all_uniform_full_history &&
+        std::all_of(saved_plan.cache_geometry().physical_groups.begin(),
+                    saved_plan.cache_geometry().physical_groups.end(),
+                    [](const PhysicalStateGroup& g) noexcept {
+                      return g.kind ==
+                             CachePhysicalGroupKind::kFullHistoryPages;
+                    });
+    if (!state_ok || dla.max_lead_steps != 1U || dla.selected_id_slots < 3U ||
+        dla.page_table_views_per_sequence < 2U ||
+        saved_plan.scratch_layout().output_slots < 2U ||
+        saved_plan.scratch_layout().staging_slots < 2U) {
+      reasons.push_back(
+          {ErrorCode::kInconsistent,
+           "persisted decode lookahead plan violates state or capacity "
+           "invariants"});
+    }
   }
   if (auto setting_reasons = validate_settings(model, saved_plan.settings());
       !setting_reasons.empty()) {

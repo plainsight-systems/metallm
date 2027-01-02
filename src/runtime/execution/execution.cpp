@@ -214,6 +214,13 @@ ExecutionImplementation::ane_prefill_capability(
   return std::nullopt;
 }
 
+DecodeLookaheadPlan ExecutionImplementation::decode_lookahead_plan(
+    const models::ResolvedModel& /*model*/,
+    const DeviceCapabilities& /*device*/,
+    const ShapeEnvelope& /*shape*/) const {
+  return DecodeLookaheadPlan{};
+}
+
 Result<std::vector<std::string>>
 ExecutionImplementation::prepare_program_assets(
     const models::ResolvedModel& /*model*/,

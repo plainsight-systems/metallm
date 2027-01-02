@@ -108,8 +108,29 @@ struct MeasuredPlacementEvidence {
                          const MeasuredPlacementEvidence&) = default;
 };
 
-// Full-phase ANE prefill capability declared by an ExecutionImplementation for
-// one resolved model, device and shape envelope.
+// Optional one-step single-row Metal decode lookahead plan resolved at
+// configuration and persisted inside `ExecutionPlan`.
+// Invariants:
+//  - `enabled == true` requires `max_lead_steps == 1`,
+//    `selected_id_slots >= 3`, `page_table_views_per_sequence >= 2`,
+//    all state owners supporting a private append preserving the confirmed
+//    position (full-history KV only; no sliding-window eviction or in-place
+//    recurrent updates), and at least two disjoint Metal decode/projection
+//    submission slots fitting within the plan's reservation.
+//  - Ordinary single-submit plans leave `enabled == false`,
+//    `max_lead_steps == 0`, `selected_id_slots == 0`, and
+//    `page_table_views_per_sequence == 1`.
+struct DecodeLookaheadPlan {
+  bool enabled = false;
+  std::uint32_t max_lead_steps = 0;
+  std::uint32_t selected_id_slots = 0;
+  std::uint32_t page_table_views_per_sequence = 1;
+  friend bool operator==(const DecodeLookaheadPlan&,
+                         const DecodeLookaheadPlan&) = default;
+};
+
+// Optional full-phase ANE prefill capability declared by an
+// ExecutionImplementation for one resolved model, device and shape envelope.
 // Invariants:
 //  - Full ANE prefill requires complete graph coverage, export of every
 //    physical state owner to Metal, export of the final normalized hidden row,
@@ -491,6 +512,13 @@ class ExecutionImplementation {
   // Optional full-phase ANE prefill capability for this model, device and
   // envelope. Returns std::nullopt when ANE prefill is not supported.
   virtual std::optional<AnePrefillCapability> ane_prefill_capability(
+      const models::ResolvedModel& model, const DeviceCapabilities& device,
+      const ShapeEnvelope& shape) const;
+
+  // Optional prepared one-step single-row Metal decode lookahead plan for this
+  // model, device, and envelope. Defaults to disabled (ordinary single-submit
+  // scheduling).
+  virtual DecodeLookaheadPlan decode_lookahead_plan(
       const models::ResolvedModel& model, const DeviceCapabilities& device,
       const ShapeEnvelope& shape) const;
 

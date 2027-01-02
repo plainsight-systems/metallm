@@ -295,6 +295,13 @@ struct MetalExecutionOptions {
   // Optional cap on budgeted persistent retained-logits slots (`0` uses the
   // planner default derived from `max_cache_entries` and `max_sequences`).
   std::uint32_t max_retained_logits_slots = 0;
+  // When true on an eligible full-model full-history KV configuration,
+  // prepares one-step single-row Metal decode lookahead (two live decode
+  // submissions for one logical worker, independently budgeted selected-ID
+  // slots, and two stable page-table views per sequence) when the extra
+  // resources fit the reservation. Ineligible models (e.g. sliding-window or
+  // recurrent state) and default plans keep ordinary single-submit scheduling.
+  bool enable_decode_lookahead = false;
 #ifdef METALLM_DIAGNOSTICS
   DiagnosticSegment diagnostic_segment = DiagnosticSegment::kNone;
   // Optional resolved layer index (`< effective decoder_layer_count`) whose
@@ -357,6 +364,12 @@ struct MetalExecutionOptions {
 struct MetalExecutorOptions {
   std::uint32_t max_in_flight_submissions = 0;
   std::uint32_t slot_count = 0;
+  // Optional override for advertising/accepting one-step Metal decode
+  // lookahead on this executor. `std::nullopt` (default) inherits the prepared
+  // plan's `decode_lookahead().enabled`; `false` keeps ordinary serial
+  // scheduling on the same prepared plan; `true` requires a lookahead-prepared
+  // plan (refusing with `ErrorCode::kUnsupported` otherwise).
+  std::optional<bool> enable_decode_lookahead;
 #ifdef METALLM_DIAGNOSTICS
   SegmentCaptureSink capture_sink{};
   // Optional initial BF16 activations copied once into the plan's budgeted

@@ -56,11 +56,11 @@ inline OwnedMtl<MTL::Buffer> alloc_mtl_buffer(
   return own_mtl(device.newBuffer(bytes, options));
 }
 
-// Bumped to v10 for config-time sampling profile resolution and general-only
-// untuned head coverage without requiring unused optimized top-k pipelines.
-inline constexpr std::uint32_t kBindingAbiVersion = 7;
-inline constexpr std::uint32_t kDispatchProgramFormatVersion = 10;
-inline constexpr std::uint32_t kImplementationVersion = 10;
+// Bumped to v11 for one-step Metal decode lookahead (distinct page-table views
+// per sequence and independently budgeted selected-ID slots).
+inline constexpr std::uint32_t kBindingAbiVersion = 8;
+inline constexpr std::uint32_t kDispatchProgramFormatVersion = 11;
+inline constexpr std::uint32_t kImplementationVersion = 11;
 inline constexpr std::uint32_t kMaxHandoffBatchRows = 1024;
 inline constexpr std::uint32_t kMaxAttentionBatchRows = 256;
 inline constexpr std::uint32_t kMaxCowCopiesPerSubmission = 64;
@@ -898,6 +898,7 @@ struct DecoderProgramMeta {
   std::uint32_t max_decode_tokens = 1;
   std::uint32_t max_context_tokens = 0;
   std::uint32_t max_pages_per_seq = 0;
+  std::uint32_t page_table_views_per_sequence = 1;
   std::uint32_t physical_group_count = 1;
   AttentionDecodeMode decode_mode = AttentionDecodeMode::kDefault;
   bool share_output_buffer = false;
@@ -1001,6 +1002,8 @@ struct OutputHeadProgramMeta {
   std::uint64_t pair_scratch_total_pairs = 0;
   bool enable_retained_logits = true;
   bool capture_logits = false;
+  bool decode_lookahead_enabled = false;
+  std::uint32_t selected_id_slot_count = 0;
 
   // Specialized output/sampling pipeline IDs:
   std::uint32_t final_rmsnorm_decode_pipeline_id = UINT32_MAX;

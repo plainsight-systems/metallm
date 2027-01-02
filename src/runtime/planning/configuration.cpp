@@ -2462,6 +2462,17 @@ std::string serialize_execution_plan(const ExecutionPlan& plan) {
        JsonValue::make_bool(d.resumed_prefill_schedule == d.prefill_schedule)},
       {"decode_schedule", serialize_phase_schedule(*d.decode_schedule)},
       {"scratch_layout", serialize_scratch_layout(d.scratch_layout)},
+      {"decode_lookahead",
+       JsonValue::make_object({
+           {"enabled", JsonValue::make_bool(d.decode_lookahead.enabled)},
+           {"max_lead_steps",
+            JsonValue::make_unsigned(d.decode_lookahead.max_lead_steps)},
+           {"selected_id_slots",
+            JsonValue::make_unsigned(d.decode_lookahead.selected_id_slots)},
+           {"page_table_views_per_sequence",
+            JsonValue::make_unsigned(
+                d.decode_lookahead.page_table_views_per_sequence)},
+       })},
       {"estimate", serialize_estimate(d.estimate)},
   };
   if (d.resumed_prefill_schedule != d.prefill_schedule &&
@@ -2608,14 +2619,24 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   const JsonValue* ps_val = parsed->find("prefill_schedule");
   const JsonValue* ds_val = parsed->find("decode_schedule");
   const JsonValue* sl_val = parsed->find("scratch_layout");
+  const JsonValue* dla_val = parsed->find("decode_lookahead");
   const JsonValue* es_val = parsed->find("estimate");
   const JsonValue* tx_arr = parsed->find("transform_assets");
   const JsonValue* pr_arr = parsed->find("program_assets");
   if (!s_val || !pv_val || !mw_val || !rq_val || !sr_val || !cg_val ||
-      !rlp_val || !psl_val || !ps_val || !ds_val || !sl_val || !es_val ||
-      !tx_arr || !tx_arr->is_array() || !pr_arr || !pr_arr->is_array()) {
+      !rlp_val || !psl_val || !ps_val || !ds_val || !sl_val || !dla_val ||
+      !dla_val->is_object() || !es_val || !tx_arr || !tx_arr->is_array() ||
+      !pr_arr || !pr_arr->is_array()) {
     return fail(kStage, ErrorCode::kMalformed, "ExecutionPlan missing sections",
                 std::string(kFile));
+  }
+  auto dla_en = req_bool(*dla_val, "enabled", kFile);
+  auto dla_lead = req_u64(*dla_val, "max_lead_steps", kFile);
+  auto dla_ids = req_u64(*dla_val, "selected_id_slots", kFile);
+  auto dla_views = req_u64(*dla_val, "page_table_views_per_sequence", kFile);
+  if (!dla_en || !dla_lead || !dla_ids || !dla_views || *dla_views == 0U) {
+    return fail(kStage, ErrorCode::kMalformed,
+                "corrupt decode_lookahead section", std::string(kFile));
   }
 
   auto settings = parse_settings(*s_val, kFile);
@@ -2687,6 +2708,12 @@ Result<ExecutionPlan> parse_execution_plan(std::string_view text) {
   plan.decode_schedule =
       std::make_shared<const PhaseSchedule>(std::move(*decode_sched));
   plan.scratch_layout = std::move(*scratch);
+  plan.decode_lookahead = DecodeLookaheadPlan{
+      .enabled = *dla_en,
+      .max_lead_steps = static_cast<std::uint32_t>(*dla_lead),
+      .selected_id_slots = static_cast<std::uint32_t>(*dla_ids),
+      .page_table_views_per_sequence = static_cast<std::uint32_t>(*dla_views),
+  };
   plan.estimate = *est;
 
   if (const JsonValue* ac = parsed->find("ane_capability"); ac != nullptr) {

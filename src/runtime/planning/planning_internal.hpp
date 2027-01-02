@@ -20,7 +20,7 @@ namespace metallm::runtime {
 
 namespace planning_internal {
 
-inline constexpr std::uint32_t kExecutionPlanFormatVersion = 9;
+inline constexpr std::uint32_t kExecutionPlanFormatVersion = 10;
 
 // Schedule-class membership matching `build_phase_schedule`:
 //  - Prefill-side schedules (fresh, resumed, fallback) consume `kPrefill`,
@@ -109,6 +109,7 @@ struct ExecutionPlan::Data {
   std::uint32_t effective_max_sequences = 0;
   PrefillPlacementPreview prefill_preview;
   std::optional<AnePrefillCapability> ane_capability;
+  DecodeLookaheadPlan decode_lookahead;
   MappedWeightPlan mapped_source_weights;
   std::vector<TransformAssetBinding> transform_assets;
   std::vector<std::string> program_assets;

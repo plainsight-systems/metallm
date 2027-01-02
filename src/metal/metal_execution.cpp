@@ -674,6 +674,8 @@ class MetalExecutionImplementation final
         key += config_.base.enable_retained_logits ? "1" : "0";
         key += ":rets=";
         key += std::to_string(config_.base.max_retained_logits_slots);
+        key += ":dla=";
+        key += config_.base.enable_decode_lookahead ? "1" : "0";
 #ifdef METALLM_DIAGNOSTICS
         key += ":capl=";
         key += config_.base.capture_full_model_logits ? "1" : "0";
@@ -1220,6 +1222,28 @@ class MetalExecutionImplementation final
       return std::unexpected(prog.error());
     }
     return detail::compute_shape_costs_from_program(**prog);
+  }
+
+  runtime::DecodeLookaheadPlan decode_lookahead_plan(
+      const models::ResolvedModel& model,
+      const runtime::DeviceCapabilities& device,
+      const runtime::ShapeEnvelope& shape) const override {
+    if (!config_.base.enable_decode_lookahead ||
+        !detail::workload_is_full_model(config_.workload)) {
+      return runtime::DecodeLookaheadPlan{};
+    }
+    auto prog = select_once(model, device, shape);
+    if (!prog || !(*prog)->output_head.enabled ||
+        !(*prog)->output_head.decode_lookahead_enabled) {
+      return runtime::DecodeLookaheadPlan{};
+    }
+    return runtime::DecodeLookaheadPlan{
+        .enabled = true,
+        .max_lead_steps = 1U,
+        .selected_id_slots = (*prog)->output_head.selected_id_slot_count,
+        .page_table_views_per_sequence =
+            (*prog)->decoder.page_table_views_per_sequence,
+    };
   }
 
   Result<bool> verify_program_assets(
