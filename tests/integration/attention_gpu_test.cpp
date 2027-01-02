@@ -936,8 +936,8 @@ TEST(MetalAttentionGpuTest,
   };
 
   auto run_variant = [&](KernelSelectionMode sel, AttentionDecodeMode dec,
-                         Encoding kv_enc,
-                         runtime::CacheStorageAccess access) -> VariantRun {
+                         Encoding kv_enc, runtime::CacheStorageAccess access,
+                         std::uint32_t partitions = 0) -> VariantRun {
     MetalExecutionOptions opts{};
     opts.execution_scope = ExecutionScope::kAttentionLayer;
     opts.attention_layer_index = 0;
@@ -946,13 +946,12 @@ TEST(MetalAttentionGpuTest,
     opts.kv_cache_encoding = kv_enc;
     opts.kv_cache_access = access;
     opts.attention_input_rows = 96;
-    opts.split_kv_partitions = (dec == AttentionDecodeMode::kSplitKv) ? 8U : 0U;
+    opts.split_kv_partitions = partitions;
 
     auto env = prepare_attention_env(spec, opts, shape);
     EXPECT_TRUE(env.runner->write_input_rows(0, x_rows).has_value());
 
-    // Prefill two concurrent rows: short (len=3 < num_splits=8 -> inactive
-    // split partitions) and long (len=75 spanning 5 pages).
+    // The short row leaves empty partitions. The long row spans five pages.
     RowSubmitSpec r_short{};
     r_short.turn_id = 1;
     r_short.slot_index = 0;
@@ -1002,16 +1001,19 @@ TEST(MetalAttentionGpuTest,
                   Encoding::kBF16, runtime::CacheStorageAccess::kPrivateGpu);
   const auto bf_sp =
       run_variant(KernelSelectionMode::kFused, AttentionDecodeMode::kSplitKv,
-                  Encoding::kBF16, runtime::CacheStorageAccess::kPrivateGpu);
+                  Encoding::kBF16, runtime::CacheStorageAccess::kPrivateGpu, 8);
+  const auto bf_sp16 = run_variant(
+      KernelSelectionMode::kFused, AttentionDecodeMode::kSplitKv,
+      Encoding::kBF16, runtime::CacheStorageAccess::kPrivateGpu, 16);
   const auto f16_st = run_variant(
       KernelSelectionMode::kStandalone, AttentionDecodeMode::kSinglePass,
       Encoding::kF16, runtime::CacheStorageAccess::kSharedCpuGpu);
   const auto f16_fu =
       run_variant(KernelSelectionMode::kFused, AttentionDecodeMode::kSinglePass,
                   Encoding::kF16, runtime::CacheStorageAccess::kSharedCpuGpu);
-  const auto f16_sp =
-      run_variant(KernelSelectionMode::kFused, AttentionDecodeMode::kSplitKv,
-                  Encoding::kF16, runtime::CacheStorageAccess::kSharedCpuGpu);
+  const auto f16_sp = run_variant(
+      KernelSelectionMode::kFused, AttentionDecodeMode::kSplitKv,
+      Encoding::kF16, runtime::CacheStorageAccess::kSharedCpuGpu, 8);
 
   // Standalone and fused preparation MUST store bitwise-identical FP16 K/V
   // bytes (preserving BF16 rotary rounding before FP16 storage) and produce
@@ -1025,6 +1027,7 @@ TEST(MetalAttentionGpuTest,
   EXPECT_LT(max_abs_diff(bf_st.dec_f32, bf_fu.dec_f32), 1e-2F);
   EXPECT_LT(max_abs_diff(bf_fu.pre_f32, bf_sp.pre_f32), 1e-2F);
   EXPECT_LT(max_abs_diff(bf_fu.dec_f32, bf_sp.dec_f32), 1e-2F);
+  EXPECT_LT(max_abs_diff(bf_fu.dec_f32, bf_sp16.dec_f32), 1e-2F);
   EXPECT_LT(max_abs_diff(f16_fu.dec_f32, f16_sp.dec_f32), 1e-2F);
   // BF16 vs F16 KV cache quantization introduces up to ~1 BF16 ULP (~0.03125
   // at magnitude ~4.0) after O projection.

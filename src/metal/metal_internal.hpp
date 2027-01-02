@@ -392,6 +392,7 @@ enum class KernelOpPattern : std::uint8_t {
   kAttentionDecodeSplitKvGeneral,
   kAttentionDecodeSplitKvGrouped,
   kAttentionDecodeSplitMerge,
+  kAttentionDecodeSplitMerge16,
   kCachePartialPageCopy,
   kDecoderResidualAdd,
   kFusedResidualRmsNorm,

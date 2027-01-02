@@ -1220,6 +1220,52 @@ kernel void attn_decode_split_kv_d128(
   }
 }
 
+// 16 partitions, one thread per head element. The first 16 lanes of each
+// SIMD group compute the rescaling factors. Broadcast in partition order to
+// preserve the FP32 accumulation order of the general merge.
+kernel void attn_decode_split_merge_16_d128(
+    constant AttentionDispatchParams& params [[buffer(0)]],
+    device const AttentionRowMeta* row_meta [[buffer(1)]],
+    device const float2* partial_ms [[buffer(7)]],
+    device const float* partial_v [[buffer(8)]],
+    device bfloat* attn_out [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint qh = tgid.x;
+  const uint row_idx = tgid.y;
+  if (qh >= kNumQHeads || row_idx >= params.num_rows) {
+    return;
+  }
+  const AttentionRowMeta rm = row_meta[row_idx];
+  if (rm.valid_tokens == 0u) {
+    return;
+  }
+
+  const ulong base = (ulong(row_idx) * kNumQHeads + qh) * 16ul;
+  const float2 ms =
+      lane < 16u ? partial_ms[base + lane] : float2(-INFINITY, 0.0f);
+  const bool live = ms.y > 0.0f && isfinite(ms.x);
+  const float m_max = simd_max(live ? ms.x : -INFINITY);
+  const float factor = live ? exp(ms.x - m_max) : 0.0f;
+  float s_tot = 0.0f;
+  float v_tot = 0.0f;
+#pragma unroll
+  for (ushort s = 0; s < 16; ++s) {
+    const float w = simd_broadcast(factor, s);
+    const float sum = simd_broadcast(live ? ms.y : 0.0f, s);
+    // Empty partitions have no initialized value vector.
+    if (sum > 0.0f) {
+      s_tot = fma(w, sum, s_tot);
+      v_tot = fma(w, partial_v[(base + s) * kHeadDim + tid], v_tot);
+    }
+  }
+  const float inv_s = s_tot > 0.0f ? 1.0f / s_tot : 0.0f;
+  const ulong dst =
+      ulong(rm.token_offset) * params.out_stride + ulong(qh) * kHeadDim + tid;
+  attn_out[dst] = bfloat(v_tot * inv_s);
+}
+
 kernel void attn_decode_split_merge(constant AttentionDispatchParams& params
                                     [[buffer(0)]],
                                     device const AttentionRowMeta* row_meta

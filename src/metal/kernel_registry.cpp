@@ -723,6 +723,13 @@ constexpr auto kRegistryEntries = std::to_array<KernelEntry>({
         .uses_tensor_ops = false,
     },
     KernelEntry{
+        .entry_point = "attn_decode_split_merge_16_d128",
+        .pattern = KernelOpPattern::kAttentionDecodeSplitMerge16,
+        .min_hidden_size = 128,
+        .max_hidden_size = 128,
+        .default_threads_per_group = 128,
+    },
+    KernelEntry{
         .entry_point = "attn_decode_split_merge",
         .pattern = KernelOpPattern::kAttentionDecodeSplitMerge,
         .weight_encoding = Encoding::kBF16,
@@ -1129,6 +1136,7 @@ std::uint32_t choose_threads_per_group(
        entry.pattern == KernelOpPattern::kAttentionDecodeSinglePassGeneral ||
        entry.pattern == KernelOpPattern::kAttentionDecodeSplitKvGeneral ||
        entry.pattern == KernelOpPattern::kAttentionDecodeSplitKvGrouped ||
+       entry.pattern == KernelOpPattern::kAttentionDecodeSplitMerge16 ||
        entry.pattern == KernelOpPattern::kSampleArgmaxTile ||
        entry.pattern == KernelOpPattern::kSampleTopkTile ||
        entry.pattern == KernelOpPattern::kSampleBlockMax ||
@@ -1690,6 +1698,14 @@ Result<AttentionKernelChoice> select_attention_kernels(
       if (fits_buffer && fits_ws && req_splits >= 2U) {
         choice.decode_split_kernel = sk;
         choice.decode_merge_kernel = split_merge;
+        if (req_splits == 16U) {
+          if (const auto* merge16 = find_matching_kernel(
+                  {KernelOpPattern::kAttentionDecodeSplitMerge16,
+                   Encoding::kBF16, Encoding::kBF16, facts.head_dim},
+                  device)) {
+            choice.decode_merge_kernel = merge16;
+          }
+        }
         choice.max_split_partitions = req_splits;
         choice.split_max_active_rows = max_rows;
         if (config.base.attention_decode_mode ==

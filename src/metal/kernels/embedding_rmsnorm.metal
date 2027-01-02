@@ -60,6 +60,36 @@ kernel void qwen3_rmsnorm_bf16(constant SegmentDispatchParams& params
     return;
   }
   const ulong row_base = ulong(tgid) * ulong(params.hidden_stride);
+  threadgroup float simd_partials[32];
+
+  // Both dimensions are pipeline constants. Keep four values and weights
+  // per thread and let each SIMD group finish the reduction after one barrier.
+  if (kHiddenSize == 1024u && kThreadsPerGroup == 256u) {
+    float values[4];
+    float weights[4];
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+      const uint d = tid + i * kThreadsPerGroup;
+      values[i] = float(residual_in[row_base + d]);
+      weights[i] = float(norm_weight[d]);
+      sum_sq = fma(values[i], values[i], sum_sq);
+    }
+    sum_sq = simd_sum(sum_sq);
+    if (simd_lane == 0u) {
+      simd_partials[simd_group] = sum_sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total_sq =
+        simd_sum(simd_lane < simd_groups ? simd_partials[simd_lane] : 0.0f);
+    const float inv_rms = rsqrt(total_sq / float(kHiddenSize) + params.epsilon);
+#pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+      const uint d = tid + i * kThreadsPerGroup;
+      norm_out[row_base + d] = bfloat((values[i] * inv_rms) * weights[i]);
+    }
+    return;
+  }
 
   float sum_sq = 0.0f;
   for (uint d = tid; d < kHiddenSize; d += kThreadsPerGroup) {
@@ -68,7 +98,6 @@ kernel void qwen3_rmsnorm_bf16(constant SegmentDispatchParams& params
   }
   sum_sq = simd_sum(sum_sq);
 
-  threadgroup float simd_partials[32];
   if (simd_lane == 0u) {
     simd_partials[simd_group] = sum_sq;
   }
