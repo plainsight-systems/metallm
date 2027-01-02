@@ -3621,10 +3621,6 @@ int run_main(int argc, char** argv) {
       }
       beo.attention_queries_per_simd = ac.queries_per_simd;
       beo.attention_prefill_variant = ac.prefill_variant;
-      if (ac.decode_mode == metallm::metal::AttentionDecodeMode::kSplitKv) {
-        beo.split_kv_min_context = 1U;
-      }
-
       auto impl = make_segment_benchmark_execution(beo);
       metallm::runtime::ExecutionRegistry reg;
       reg.add(impl);

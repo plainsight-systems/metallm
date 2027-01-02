@@ -1619,22 +1619,16 @@ Result<AttentionKernelChoice> select_attention_kernels(
             std::to_string(facts.head_dim));
   }
 
-  // Split-KV policy:
-  //  - `kSinglePass`: never allocate split-KV partition scratch.
-  //  - `kSplitKv`: require split-KV + merge kernels and preplan partition
-  //    scratch (min context = 1 so explicit split-KV runs on every decode).
-  //  - `kDefault`: single-pass default for unmeasured geometries/devices/
-  //    precisions/semantics. For the measured Apple M3 Max Qwen3 BF16 private
-  //    causal profile (D=128, Hq=16, Hkv=8), enables split-KV at context >= 512
-  //    and active_rows <= 4, falling back cleanly to single-pass if complete
-  //    multi-slot split scratch would exceed buffer or working-set budgets.
+  // A split plan must cover the full decode capacity. A short row keeps
+  // its reduction order when another request joins or leaves the batch.
+  const std::uint32_t max_rows = std::max<std::uint32_t>(
+      1U, std::min(shape.max_sequences, shape.max_batch_tokens));
   const bool use_measured_m3max_split =
-      (config.base.attention_decode_mode == AttentionDecodeMode::kDefault) &&
-      is_measured_m3max_qwen3_attn && shape.max_context_tokens >= 512ULL;
+      config.base.attention_decode_mode == AttentionDecodeMode::kDefault &&
+      is_measured_m3max_qwen3_attn && max_rows <= 4U;
   const bool want_split =
-      (config.base.attention_decode_mode == AttentionDecodeMode::kSplitKv) ||
-      (config.base.attention_decode_mode == AttentionDecodeMode::kDefault &&
-       (config.split_kv_min_context_override > 0U || use_measured_m3max_split));
+      config.base.attention_decode_mode == AttentionDecodeMode::kSplitKv ||
+      use_measured_m3max_split;
   if (want_split) {
     const KernelEntry* sk =
         (split_grouped != nullptr && choice.decode_single_kernel == dec_grouped)
@@ -1648,20 +1642,11 @@ Result<AttentionKernelChoice> select_attention_kernels(
                 std::to_string(facts.head_dim));
       }
     } else {
-      const std::uint32_t max_rows_env = std::max<std::uint32_t>(
-          1U, std::min(shape.max_sequences, shape.max_batch_tokens));
-      const std::uint32_t max_rows =
-          (config.base.attention_decode_mode == AttentionDecodeMode::kDefault &&
-           use_measured_m3max_split &&
-           config.split_kv_min_context_override == 0U)
-              ? std::min<std::uint32_t>(max_rows_env, 4U)
-              : max_rows_env;
       std::uint32_t default_splits = std::clamp<std::uint32_t>(
           static_cast<std::uint32_t>((shape.max_context_tokens + 255ULL) /
                                      256ULL),
           2U, 16U);
-      if (use_measured_m3max_split &&
-          config.split_kv_min_context_override == 0U) {
+      if (use_measured_m3max_split) {
         default_splits =
             (max_rows == 1U && shape.max_context_tokens >= 1024ULL) ? 16U : 8U;
       }
@@ -1706,16 +1691,7 @@ Result<AttentionKernelChoice> select_attention_kernels(
             choice.decode_merge_kernel = merge16;
           }
         }
-        choice.max_split_partitions = req_splits;
-        choice.split_max_active_rows = max_rows;
-        if (config.base.attention_decode_mode ==
-            AttentionDecodeMode::kSplitKv) {
-          choice.split_min_context = 1U;
-        } else if (config.split_kv_min_context_override > 0U) {
-          choice.split_min_context = config.split_kv_min_context_override;
-        } else {
-          choice.split_min_context = 512U;
-        }
+        choice.split_partitions = req_splits;
       } else if (config.base.attention_decode_mode ==
                  AttentionDecodeMode::kSplitKv) {
         return internal::fail(

@@ -638,8 +638,6 @@ class MetalExecutionImplementation final
       key += std::to_string(config_.attention_queries_per_simd_override);
       key += ":apv=";
       key += std::to_string(config_.attention_prefill_variant_override);
-      key += ":asmc=";
-      key += std::to_string(config_.split_kv_min_context_override);
     } else if (detail::workload_is_decoder(config_.workload)) {
       key += ":dl=";
       key += std::to_string(config_.base.decoder_layer_count);
@@ -663,8 +661,6 @@ class MetalExecutionImplementation final
       key += std::to_string(config_.attention_queries_per_simd_override);
       key += ":apv=";
       key += std::to_string(config_.attention_prefill_variant_override);
-      key += ":asmc=";
-      key += std::to_string(config_.split_kv_min_context_override);
       if (detail::workload_is_full_model(config_.workload)) {
         key += ":onm=";
         key += output_norm_mode_name(config_.base.output_norm_mode);
@@ -1971,7 +1967,6 @@ make_segment_benchmark_execution(BenchmarkExecutionOptions options) {
   cfg.use_handoff_leases = options.use_handoff_leases;
   cfg.attention_queries_per_simd_override = options.attention_queries_per_simd;
   cfg.attention_prefill_variant_override = options.attention_prefill_variant;
-  cfg.split_kv_min_context_override = options.split_kv_min_context;
   return std::make_shared<MetalExecutionImplementation>(cfg);
 }
 

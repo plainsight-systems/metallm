@@ -59,9 +59,6 @@ struct BenchmarkExecutionOptions {
   // Optional benchmark-only override to force prefill tiled vs general kernel
   // (`0` = default policy, `1` = force general, `2` = force tiled).
   std::uint32_t attention_prefill_variant = 0;
-  // Optional benchmark-only override for split-KV minimum visible history
-  // threshold (`0` = use planned threshold / mode default).
-  std::uint32_t split_kv_min_context = 0;
 };
 
 struct BenchmarkExecutorOptions {

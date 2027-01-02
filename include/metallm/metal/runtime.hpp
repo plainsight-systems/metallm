@@ -87,9 +87,10 @@ std::string_view decoder_residual_mode_name(DecoderResidualMode mode) noexcept;
 
 // Decode attention execution policy resolved once at configuration time.
 // Invariants:
-//  - `kDefault` keeps single-pass paged GQA as the default for unmeasured
-//    geometries/devices and enables split-KV with GPU merge only over measured
-//    winning ranges when disjoint FP32 partition scratch fits within budget.
+//  - Each prepared layer uses one decode algorithm and partition count across
+//    all visible history lengths and batch compositions.
+//  - `kDefault` selects split-KV for measured profiles when the entire planned
+//    decode capacity fits the scratch budget. Others use single-pass paged GQA.
 //  - `kSinglePass` forces single-pass paged GQA and reserves zero partition
 //    scratch.
 //  - `kSplitKv` forces split-KV paged decode with preplanned FP32 partition

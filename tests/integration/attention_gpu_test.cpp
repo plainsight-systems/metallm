@@ -21,6 +21,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -903,6 +904,65 @@ TEST(MetalAttentionGpuTest, SlidingWindowWrapAndPhysicalPageReuse) {
                                                  std::span(&da_shifted, 1));
   EXPECT_EQ(out_a_full, out_a_shifted)
       << "shifted page_table_base after physical page 0 reuse diverged";
+}
+
+TEST(MetalAttentionGpuTest, DefaultDecodePreservesShortRowWithLongNeighbour) {
+  SyntheticAttentionModelSpec spec{};
+  constexpr std::uint32_t kSteps = 32;
+  spec.context = 512 + kSteps;
+  spec.layers = 1;
+  spec.hidden = 1024;
+  spec.query_heads = 16;
+  spec.kv_heads = 8;
+  spec.head_dim = 128;
+  spec.rope_dim = 128;
+
+  MetalExecutionOptions opts{};
+  opts.execution_scope = ExecutionScope::kAttentionLayer;
+  opts.attention_input_rows = spec.context;
+  WorkloadSettings shape{};
+  shape.cache_budget_bytes = 64ULL << 20U;
+  shape.worker_limit = 2;
+  shape.max_context_tokens = spec.context;
+  shape.max_batch_tokens = 512;
+  auto env = prepare_attention_env(spec, opts, shape);
+  const auto inputs =
+      make_deterministic_x_rows({spec.context, spec.hidden, 777});
+  ASSERT_TRUE(env.runner->write_input_rows(0, inputs).has_value());
+
+  // Keep the short request's input, positions and KV pages identical.
+  // Only the presence of a second row with a longer history changes.
+  std::array<RowSubmitSpec, 2> rows{};
+  std::uint32_t next_page = 0;
+  for (std::uint32_t i = 0; i < rows.size(); ++i) {
+    auto& row = rows[i];
+    row.turn_id = i + 1U;
+    row.slot_index = i;
+    row.backing_id = i + 1U;
+    row.valid_tokens = i == 0 ? 128U : 512U;
+    row.tokens_or_rows.resize(row.valid_tokens);
+    std::iota(row.tokens_or_rows.begin(), row.tokens_or_rows.end(), 0U);
+    row.page_table.resize((row.valid_tokens + kSteps) / env.page_tokens);
+    std::iota(row.page_table.begin(), row.page_table.end(), next_page);
+    next_page += static_cast<std::uint32_t>(row.page_table.size());
+    (void)run_attention_phase(env, ExecutionPhase::kPrefill,
+                              std::span(&row, 1));
+    row.start_position = row.valid_tokens;
+    row.valid_tokens = 1U;
+  }
+  for (std::uint32_t step = 0; step < kSteps; ++step) {
+    for (auto& row : rows) {
+      row.tokens_or_rows = {static_cast<std::uint32_t>(row.start_position)};
+    }
+    const auto solo = run_attention_phase(env, ExecutionPhase::kDecode,
+                                          std::span(rows).first(1));
+    const auto mixed = run_attention_phase(env, ExecutionPhase::kDecode, rows);
+    ASSERT_EQ(mixed.size(), 2U * solo.size());
+    ASSERT_TRUE(std::equal(solo.begin(), solo.end(), mixed.begin())) << step;
+    for (auto& row : rows) {
+      ++row.start_position;
+    }
+  }
 }
 
 TEST(MetalAttentionGpuTest,

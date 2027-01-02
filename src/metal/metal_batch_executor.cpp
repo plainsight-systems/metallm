@@ -2025,7 +2025,6 @@ class MetalBatchExecutorCore
 
     std::uint32_t counted_tokens = 0;
     std::uint32_t max_row_tokens = 0;
-    std::uint32_t max_visible_len = 0;
     const std::uint32_t page_tokens = am.page_tokens;
 
     for (std::uint32_t r = 0; r < num_rows; ++r) {
@@ -2137,9 +2136,6 @@ class MetalBatchExecutorCore
               kStage, ErrorCode::kInvalidArgument,
               "BatchRow page_table does not cover all visible/written pages");
         }
-        const std::uint32_t row_vis_len =
-            static_cast<std::uint32_t>(kv_end - vis_start);
-        max_visible_len = std::max(max_visible_len, row_vis_len);
       }
 
       if (am.is_kv_producer) {
@@ -2976,16 +2972,8 @@ class MetalBatchExecutorCore
             break;
           }
           case DispatchStepKind::kAttentionCore: {
-            const bool use_split = is_decode &&
-                                   am.decode_split_pipeline_id != UINT32_MAX &&
-                                   am.decode_merge_pipeline_id != UINT32_MAX &&
-                                   am.max_split_kv_partitions > 1U &&
-                                   am.split_kv_min_context > 0U &&
-                                   max_visible_len >= am.split_kv_min_context &&
-                                   num_rows <= am.split_kv_max_active_rows;
             const std::uint32_t num_splits =
-                use_split ? am.max_split_kv_partitions : 1U;
-
+                is_decode ? am.split_kv_partitions : 1U;
             const std::uint32_t p_slice = next_params_slice++;
             const AttentionDispatchParams ap{
                 .total_tokens = active_rows,
@@ -3033,7 +3021,7 @@ class MetalBatchExecutorCore
               encoder->dispatchThreadgroups(
                   MTL::Size::Make(q_tiles, am.num_q_heads, num_rows),
                   MTL::Size::Make(prefill_tg, 1, 1));
-            } else if (!use_split) {
+            } else if (num_splits == 1U) {
               const std::uint32_t gqa_ratio = am.num_q_heads / am.num_kv_heads;
               const std::uint32_t q_groups_per_kv =
                   (gqa_ratio + am.decode_queries_per_simd - 1U) /
@@ -3048,10 +3036,9 @@ class MetalBatchExecutorCore
               slot.arg_table->setAddress(ab.v_plane_gpu, 6);
               slot.arg_table->setAddress(out_slot.secondary_gpu_address, 7);
               const std::uint32_t dec_tg =
-                  program.pipelines[am.decode_single_pipeline_id]
-                      .threads_per_group;
+                  program.pipelines[am.decode_pipeline_id].threads_per_group;
               encoder->setComputePipelineState(
-                  asset_->pipeline(am.decode_single_pipeline_id));
+                  asset_->pipeline(am.decode_pipeline_id));
               encoder->dispatchThreadgroups(
                   MTL::Size::Make(total_q_groups, num_rows, 1),
                   MTL::Size::Make(dec_tg, 1, 1));
@@ -3071,10 +3058,9 @@ class MetalBatchExecutorCore
               slot.arg_table->setAddress(out_slot.split_ms_gpu_address, 7);
               slot.arg_table->setAddress(out_slot.split_v_gpu_address, 8);
               const std::uint32_t sp_tg =
-                  program.pipelines[am.decode_split_pipeline_id]
-                      .threads_per_group;
+                  program.pipelines[am.decode_pipeline_id].threads_per_group;
               encoder->setComputePipelineState(
-                  asset_->pipeline(am.decode_split_pipeline_id));
+                  asset_->pipeline(am.decode_pipeline_id));
               encoder->dispatchThreadgroups(
                   MTL::Size::Make(num_splits, total_q_groups, num_rows),
                   MTL::Size::Make(sp_tg, 1, 1));
@@ -4371,7 +4357,6 @@ class MetalBatchExecutorCore
     std::uint32_t cow_count = 0;
     std::uint32_t counted_tokens = 0;
     std::uint32_t max_row_tokens = 0;
-    std::uint32_t max_visible_len = 0;
     bool has_lookahead_input = false;
     std::uint32_t lookahead_producer_res_slot = UINT32_MAX;
     inference::BatchScratchLease lookahead_producer_lease{};
@@ -4537,9 +4522,6 @@ class MetalBatchExecutorCore
               kStage, ErrorCode::kInvalidArgument,
               "BatchRow page_table does not cover all visible/written pages");
         }
-        out.max_visible_len =
-            std::max(out.max_visible_len,
-                     static_cast<std::uint32_t>(kv_end - vis_start));
       }
 
       for (const inference::BatchStateCopy& cp :
@@ -4706,7 +4688,6 @@ class MetalBatchExecutorCore
     }
     const std::uint32_t cow_count = vrows.cow_count;
     const std::uint32_t max_row_tokens = vrows.max_row_tokens;
-    const std::uint32_t max_visible_len = vrows.max_visible_len;
     const auto& prefill_norm_targets = vrows.prefill_norm_targets;
     const std::uint32_t prefill_final_count = vrows.prefill_final_count;
     const auto& row_ret_slots = vrows.row_ret_slots;
@@ -5821,15 +5802,8 @@ class MetalBatchExecutorCore
                 static_cast<std::uint64_t>(lb.pg_slot) *
                     static_cast<std::uint64_t>(db.max_sequences) *
                     sizeof(AttentionRowMeta);
-            const bool use_split = is_decode &&
-                                   lm.decode_split_pipeline_id != UINT32_MAX &&
-                                   lm.decode_merge_pipeline_id != UINT32_MAX &&
-                                   lm.max_split_kv_partitions > 1U &&
-                                   lm.split_kv_min_context > 0U &&
-                                   max_visible_len >= lm.split_kv_min_context &&
-                                   num_rows <= lm.split_kv_max_active_rows;
             const std::uint32_t num_splits =
-                use_split ? lm.max_split_kv_partitions : 1U;
+                is_decode ? lm.split_kv_partitions : 1U;
             const std::uint32_t p_slice = next_params_slice++;
             const AttentionDispatchParams ap{
                 .total_tokens = active_rows,
@@ -5876,7 +5850,7 @@ class MetalBatchExecutorCore
               encoder->dispatchThreadgroups(
                   MTL::Size::Make(q_tiles, lm.num_q_heads, num_rows),
                   MTL::Size::Make(prefill_tg, 1, 1));
-            } else if (!use_split) {
+            } else if (num_splits == 1U) {
               const std::uint32_t gqa_ratio = lm.num_q_heads / lm.num_kv_heads;
               const std::uint32_t q_groups_per_kv =
                   (gqa_ratio + lm.decode_queries_per_simd - 1U) /
@@ -5891,10 +5865,9 @@ class MetalBatchExecutorCore
               slot.arg_table->setAddress(lb.v_plane_gpu, 6);
               slot.arg_table->setAddress(out_slot.secondary_gpu_address, 7);
               const std::uint32_t dec_tg =
-                  program.pipelines[lm.decode_single_pipeline_id]
-                      .threads_per_group;
+                  program.pipelines[lm.decode_pipeline_id].threads_per_group;
               encoder->setComputePipelineState(
-                  asset_->pipeline(lm.decode_single_pipeline_id));
+                  asset_->pipeline(lm.decode_pipeline_id));
               encoder->dispatchThreadgroups(
                   MTL::Size::Make(total_q_groups, num_rows, 1),
                   MTL::Size::Make(dec_tg, 1, 1));
@@ -5914,10 +5887,9 @@ class MetalBatchExecutorCore
               slot.arg_table->setAddress(out_slot.split_ms_gpu_address, 7);
               slot.arg_table->setAddress(out_slot.split_v_gpu_address, 8);
               const std::uint32_t sp_tg =
-                  program.pipelines[lm.decode_split_pipeline_id]
-                      .threads_per_group;
+                  program.pipelines[lm.decode_pipeline_id].threads_per_group;
               encoder->setComputePipelineState(
-                  asset_->pipeline(lm.decode_split_pipeline_id));
+                  asset_->pipeline(lm.decode_pipeline_id));
               encoder->dispatchThreadgroups(
                   MTL::Size::Make(num_splits, total_q_groups, num_rows),
                   MTL::Size::Make(sp_tg, 1, 1));
@@ -7161,7 +7133,7 @@ Result<void> validate_and_bind_decoder_program(
   }
   for (const DecoderLayerProgramMeta& lm : dm.layers) {
     if (asset.pipeline(lm.prefill_pipeline_id) == nullptr ||
-        asset.pipeline(lm.decode_single_pipeline_id) == nullptr) {
+        asset.pipeline(lm.decode_pipeline_id) == nullptr) {
       return internal::fail(
           Stage::kPreparation, ErrorCode::kIntegrity,
           "bound Metal 4 decoder layer missing attention pipeline state");
@@ -7183,10 +7155,8 @@ Result<void> validate_and_bind_decoder_program(
             "bound Metal 4 decoder layer missing standalone prep pipeline");
       }
     }
-    if ((lm.decode_split_pipeline_id != UINT32_MAX &&
-         asset.pipeline(lm.decode_split_pipeline_id) == nullptr) ||
-        (lm.decode_merge_pipeline_id != UINT32_MAX &&
-         asset.pipeline(lm.decode_merge_pipeline_id) == nullptr)) {
+    if (lm.decode_merge_pipeline_id != UINT32_MAX &&
+        asset.pipeline(lm.decode_merge_pipeline_id) == nullptr) {
       return internal::fail(
           Stage::kPreparation, ErrorCode::kIntegrity,
           "bound Metal 4 decoder layer missing split-KV pipeline state");
@@ -7703,7 +7673,7 @@ Result<void> validate_program_pipelines(const MetalDispatchProgram& program,
     const AttentionProgramMeta& am = program.attention;
     if (asset.pipeline(am.cow_copy_pipeline_id) == nullptr ||
         asset.pipeline(am.prefill_pipeline_id) == nullptr ||
-        asset.pipeline(am.decode_single_pipeline_id) == nullptr) {
+        asset.pipeline(am.decode_pipeline_id) == nullptr) {
       return internal::fail(
           Stage::kPreparation, ErrorCode::kIntegrity,
           "bound Metal 4 attention program references missing pipeline state");
@@ -7726,10 +7696,8 @@ Result<void> validate_program_pipelines(const MetalDispatchProgram& program,
             "missing");
       }
     }
-    if ((am.decode_split_pipeline_id != UINT32_MAX &&
-         asset.pipeline(am.decode_split_pipeline_id) == nullptr) ||
-        (am.decode_merge_pipeline_id != UINT32_MAX &&
-         asset.pipeline(am.decode_merge_pipeline_id) == nullptr)) {
+    if (am.decode_merge_pipeline_id != UINT32_MAX &&
+        asset.pipeline(am.decode_merge_pipeline_id) == nullptr) {
       return internal::fail(
           Stage::kPreparation, ErrorCode::kIntegrity,
           "bound Metal 4 split-KV attention pipeline state is missing");
@@ -9409,14 +9377,14 @@ create_metal_batch_executor_impl(
               is_decoder ? dm.layers[step.layer_index].prefill_pipeline_id
                          : am.prefill_pipeline_id;
           const std::uint32_t sp_id =
-              is_decoder ? dm.layers[step.layer_index].decode_split_pipeline_id
-                         : am.decode_split_pipeline_id;
+              is_decoder ? dm.layers[step.layer_index].decode_pipeline_id
+                         : am.decode_pipeline_id;
           const std::uint32_t mg_id =
               is_decoder ? dm.layers[step.layer_index].decode_merge_pipeline_id
                          : am.decode_merge_pipeline_id;
           const std::uint32_t msp =
-              is_decoder ? dm.layers[step.layer_index].max_split_kv_partitions
-                         : am.max_split_kv_partitions;
+              is_decoder ? dm.layers[step.layer_index].split_kv_partitions
+                         : am.split_kv_partitions;
           const std::uint32_t nqh =
               is_decoder ? dm.layers[step.layer_index].num_q_heads
                          : am.num_q_heads;

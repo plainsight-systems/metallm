@@ -46,15 +46,19 @@ the masks, strides and head widths declared by their registry entries.
 Configuration specializes head geometry, query grouping, rotary dimension,
 precision, page addressing, window and tile shape. It compares compatible
 fusion and split choices using measurements for that device and workload.
-The immutable program records the selected ranges, including reduction
-scratch and synchronization. Identical descriptors share pipelines.
-When partition scratch would exceed the budget, single-pass decode
-preserves the admitted context and worker limits wherever it fits.
+The immutable program records one decode algorithm per layer, its partition
+count, reduction scratch and synchronization. Identical descriptors share
+pipelines. Each row retains its own positions, lengths, page table and
+destination. A neighbour joining or leaving the batch preserves the row's
+attention reduction order.
 
-At submission, the executor indexes those ranges using valid query count,
-visible history and active rows. Each row retains its own positions, lengths,
-table and destination even when the batch order changes. All storage and
-pipelines are ready before admission.
+For Qwen3-0.6B on M3 Max with private BF16 KV, configuration sizes split-KV
+for the maximum simultaneous decode rows allowed by the worker and token
+limits. One row with at least 1,024 configured context tokens uses 16
+partitions. Other plans supporting up to four rows use eight. Larger plans,
+unmeasured profiles and plans without room for partition scratch default
+to single-pass. Explicit split-KV requires sufficient scratch for every
+admitted row and in-flight submission.
 
 ## Preparing queries and cache rows
 
@@ -118,7 +122,7 @@ the same absolute positions and page bindings for either route.
 
 ```mermaid
 flowchart TD
-    row["One new query per active sequence"] --> select{"Prepared range"}
+    row["One new query per active sequence"] --> select{"Layer's configured pipeline"}
     select -->|Single pass| scan["Scan visible pages and normalize"]
     select -->|Split KV| parts["Scan disjoint history ranges in parallel"]
     parts --> partial["FP32 partials by row, query head and partition"]

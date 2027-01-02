@@ -333,11 +333,7 @@ std::string compute_program_key(const MetalDispatchProgram& program,
     material += ",qps=";
     material += std::to_string(a.decode_queries_per_simd);
     material += ",sp=";
-    material += std::to_string(a.max_split_kv_partitions);
-    material += ",smc=";
-    material += std::to_string(a.split_kv_min_context);
-    material += ",smr=";
-    material += std::to_string(a.split_kv_max_active_rows);
+    material += std::to_string(a.split_kv_partitions);
     material += ",sh=";
     material += a.share_output_buffer ? "1" : "0";
     material += ",pids=";
@@ -347,8 +343,7 @@ std::string compute_program_key(const MetalDispatchProgram& program,
                 std::to_string(a.prep_rope_pipeline_id) + "," +
                 std::to_string(a.prep_kv_write_pipeline_id) + "," +
                 std::to_string(a.prefill_pipeline_id) + "," +
-                std::to_string(a.decode_single_pipeline_id) + "," +
-                std::to_string(a.decode_split_pipeline_id) + "," +
+                std::to_string(a.decode_pipeline_id) + "," +
                 std::to_string(a.decode_merge_pipeline_id);
   }
   if (program.decoder.enabled) {
@@ -437,15 +432,14 @@ std::string compute_program_key(const MetalDispatchProgram& program,
       material += ",qps=";
       material += std::to_string(lm.decode_queries_per_simd);
       material += ",sp=";
-      material += std::to_string(lm.max_split_kv_partitions);
+      material += std::to_string(lm.split_kv_partitions);
       material += ",pids=";
       material += std::to_string(lm.prep_fused_pipeline_id) + "," +
                   std::to_string(lm.prep_norm_pipeline_id) + "," +
                   std::to_string(lm.prep_rope_pipeline_id) + "," +
                   std::to_string(lm.prep_kv_write_pipeline_id) + "," +
                   std::to_string(lm.prefill_pipeline_id) + "," +
-                  std::to_string(lm.decode_single_pipeline_id) + "," +
-                  std::to_string(lm.decode_split_pipeline_id) + "," +
+                  std::to_string(lm.decode_pipeline_id) + "," +
                   std::to_string(lm.decode_merge_pipeline_id);
     }
   }
@@ -2373,9 +2367,7 @@ Result<MetalDispatchProgram> select_attention_dispatch_program(
   am.max_pages_per_seq = max_pages_per_seq;
   am.decode_mode = options.attention_decode_mode;
   am.decode_queries_per_simd = kernels->decode_queries_per_simd;
-  am.max_split_kv_partitions = kernels->max_split_partitions;
-  am.split_kv_min_context = kernels->split_min_context;
-  am.split_kv_max_active_rows = kernels->split_max_active_rows;
+  am.split_kv_partitions = kernels->split_partitions;
   am.share_output_buffer = share_output;
   am.prefill_tile_q = kernels->prefill_tile_q;
 
@@ -2414,13 +2406,9 @@ Result<MetalDispatchProgram> select_attention_dispatch_program(
                         {choose_threads_per_group(*kernels->prefill_kernel,
                                                   facts->head_dim, device),
                          1U});
-  am.decode_single_pipeline_id = add_attn_pipeline(
-      *kernels->decode_single_kernel,
-      {kernels->decode_threads_per_group, kernels->decode_queries_per_simd});
-
   bool has_split_kv = (kernels->decode_split_kernel != nullptr &&
                        kernels->decode_merge_kernel != nullptr &&
-                       kernels->max_split_partitions > 1U);
+                       kernels->split_partitions > 1U);
 
   const std::int32_t d_qkv =
       has_embed_norm ? (use_fused_embed_norm ? 1 : 2) : 0;
@@ -2525,9 +2513,9 @@ Result<MetalDispatchProgram> select_attention_dispatch_program(
   std::uint64_t split_v_bytes = 0;
   if (has_split_kv) {
     const std::uint64_t entries =
-        static_cast<std::uint64_t>(am.split_kv_max_active_rows) *
+        static_cast<std::uint64_t>(max_decode_tokens) *
         static_cast<std::uint64_t>(facts->num_q_heads) *
-        static_cast<std::uint64_t>(am.max_split_kv_partitions);
+        static_cast<std::uint64_t>(am.split_kv_partitions);
     const auto ms_raw = internal::checked_mul(entries, 8ULL);
     const auto v_elems = internal::checked_mul(
         entries, static_cast<std::uint64_t>(facts->head_dim));
@@ -2595,9 +2583,7 @@ Result<MetalDispatchProgram> select_attention_dispatch_program(
         has_split_kv = false;
         split_ms_bytes = 0;
         split_v_bytes = 0;
-        am.max_split_kv_partitions = 1U;
-        am.split_kv_min_context = 0U;
-        am.split_kv_max_active_rows = 0U;
+        am.split_kv_partitions = 1U;
       } else {
         return internal::fail(
             kStage, ErrorCode::kResourceExhausted,
@@ -2608,7 +2594,7 @@ Result<MetalDispatchProgram> select_attention_dispatch_program(
   }
 
   if (has_split_kv) {
-    am.decode_split_pipeline_id = add_attn_pipeline(
+    am.decode_pipeline_id = add_attn_pipeline(
         *kernels->decode_split_kernel,
         {choose_threads_per_group(*kernels->decode_split_kernel,
                                   facts->head_dim, device),
@@ -2618,6 +2604,10 @@ Result<MetalDispatchProgram> select_attention_dispatch_program(
         {choose_threads_per_group(*kernels->decode_merge_kernel,
                                   facts->head_dim, device),
          1U});
+  } else {
+    am.decode_pipeline_id = add_attn_pipeline(
+        *kernels->decode_single_kernel,
+        {kernels->decode_threads_per_group, kernels->decode_queries_per_simd});
   }
 
   std::uint32_t next_buf_id = 1U;
@@ -3382,10 +3372,10 @@ Result<ProgramDispatchCapacities> compute_program_dispatch_capacities(
       if (program.decoder.enabled &&
           d.layer_index < program.decoder.layers.size()) {
         has_split =
-            program.decoder.layers[d.layer_index].decode_split_pipeline_id !=
+            program.decoder.layers[d.layer_index].decode_merge_pipeline_id !=
             UINT32_MAX;
       } else if (program.attention.enabled) {
-        has_split = program.attention.decode_split_pipeline_id != UINT32_MAX;
+        has_split = program.attention.decode_merge_pipeline_id != UINT32_MAX;
       }
       if (has_split) {
         ++encoded;
@@ -4747,12 +4737,12 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
       any_standalone_prep = true;
     }
     if (ak->decode_split_kernel != nullptr &&
-        ak->decode_merge_kernel != nullptr && ak->max_split_partitions >= 2U) {
+        ak->decode_merge_kernel != nullptr && ak->split_partitions >= 2U) {
       any_split_kv = true;
       const std::uint64_t entries =
-          static_cast<std::uint64_t>(ak->split_max_active_rows) *
+          static_cast<std::uint64_t>(max_decode_tokens) *
           static_cast<std::uint64_t>(lf.attention.num_q_heads) *
-          static_cast<std::uint64_t>(ak->max_split_partitions);
+          static_cast<std::uint64_t>(ak->split_partitions);
       const auto ms_raw = internal::checked_mul(entries, 8ULL);
       const auto v_elems = internal::checked_mul(
           entries, static_cast<std::uint64_t>(lf.attention.head_dim));
@@ -5183,17 +5173,10 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
                           {.tg = choose_threads_per_group(*ak.prefill_kernel,
                                                           af.head_dim, device),
                            .q_per_simd = 1U});
-    lm.decode_single_pipeline_id =
-        add_attn_pipeline(*ak.decode_single_kernel, af,
-                          {.tg = ak.decode_threads_per_group,
-                           .q_per_simd = ak.decode_queries_per_simd});
-
     if (any_split_kv && ak.decode_split_kernel != nullptr &&
-        ak.decode_merge_kernel != nullptr && ak.max_split_partitions >= 2U) {
-      lm.max_split_kv_partitions = ak.max_split_partitions;
-      lm.split_kv_min_context = ak.split_min_context;
-      lm.split_kv_max_active_rows = ak.split_max_active_rows;
-      lm.decode_split_pipeline_id =
+        ak.decode_merge_kernel != nullptr && ak.split_partitions >= 2U) {
+      lm.split_kv_partitions = ak.split_partitions;
+      lm.decode_pipeline_id =
           add_attn_pipeline(*ak.decode_split_kernel, af,
                             {.tg = choose_threads_per_group(
                                  *ak.decode_split_kernel, af.head_dim, device),
@@ -5204,9 +5187,10 @@ Result<MetalDispatchProgram> select_decoder_dispatch_program(
                                  *ak.decode_merge_kernel, af.head_dim, device),
                              .q_per_simd = 1U});
     } else {
-      lm.max_split_kv_partitions = 1U;
-      lm.split_kv_min_context = 0U;
-      lm.split_kv_max_active_rows = 0U;
+      lm.decode_pipeline_id =
+          add_attn_pipeline(*ak.decode_single_kernel, af,
+                            {.tg = ak.decode_threads_per_group,
+                             .q_per_simd = ak.decode_queries_per_simd});
     }
     dm.layers.push_back(lm);
   }
@@ -6916,9 +6900,7 @@ Result<void> validate_persisted_dispatch_program(
                  (lm.rope_dim == 0U || lm.prep_rope_pipeline_id < p_cnt) &&
                  (!lm.is_kv_producer || lm.prep_kv_write_pipeline_id < p_cnt));
       if (!prep_ok || lm.prefill_pipeline_id >= p_cnt ||
-          lm.decode_single_pipeline_id >= p_cnt ||
-          (lm.decode_split_pipeline_id != UINT32_MAX &&
-           lm.decode_split_pipeline_id >= p_cnt) ||
+          lm.decode_pipeline_id >= p_cnt ||
           (lm.decode_merge_pipeline_id != UINT32_MAX &&
            lm.decode_merge_pipeline_id >= p_cnt)) {
         return internal::fail(
@@ -7091,10 +7073,7 @@ Result<void> validate_persisted_dispatch_program(
                (a.rope_dim == 0U || a.prep_rope_pipeline_id < p_cnt) &&
                (!a.is_kv_producer || a.prep_kv_write_pipeline_id < p_cnt));
     if (a.cow_copy_pipeline_id >= p_cnt || !prep_ok ||
-        a.prefill_pipeline_id >= p_cnt ||
-        a.decode_single_pipeline_id >= p_cnt ||
-        (a.decode_split_pipeline_id != UINT32_MAX &&
-         a.decode_split_pipeline_id >= p_cnt) ||
+        a.prefill_pipeline_id >= p_cnt || a.decode_pipeline_id >= p_cnt ||
         (a.decode_merge_pipeline_id != UINT32_MAX &&
          a.decode_merge_pipeline_id >= p_cnt)) {
       return internal::fail(
@@ -7710,12 +7689,7 @@ std::string serialize_dispatch_program(const MetalDispatchProgram& program) {
        JsonValue::make_unsigned(static_cast<std::uint64_t>(am.decode_mode))},
       {"decode_queries_per_simd",
        JsonValue::make_unsigned(am.decode_queries_per_simd)},
-      {"max_split_kv_partitions",
-       JsonValue::make_unsigned(am.max_split_kv_partitions)},
-      {"split_kv_min_context",
-       JsonValue::make_unsigned(am.split_kv_min_context)},
-      {"split_kv_max_active_rows",
-       JsonValue::make_unsigned(am.split_kv_max_active_rows)},
+      {"split_kv_partitions", JsonValue::make_unsigned(am.split_kv_partitions)},
       {"share_output_buffer", JsonValue::make_bool(am.share_output_buffer)},
       {"cow_copy_pipeline_id",
        JsonValue::make_unsigned(am.cow_copy_pipeline_id)},
@@ -7729,10 +7703,7 @@ std::string serialize_dispatch_program(const MetalDispatchProgram& program) {
        JsonValue::make_unsigned(am.prep_kv_write_pipeline_id)},
       {"prefill_pipeline_id", JsonValue::make_unsigned(am.prefill_pipeline_id)},
       {"prefill_tile_q", JsonValue::make_unsigned(am.prefill_tile_q)},
-      {"decode_single_pipeline_id",
-       JsonValue::make_unsigned(am.decode_single_pipeline_id)},
-      {"decode_split_pipeline_id",
-       JsonValue::make_unsigned(am.decode_split_pipeline_id)},
+      {"decode_pipeline_id", JsonValue::make_unsigned(am.decode_pipeline_id)},
       {"decode_merge_pipeline_id",
        JsonValue::make_unsigned(am.decode_merge_pipeline_id)},
       {"qkv_scratch_buffer_ids", make_u32_array(am.qkv_scratch_buffer_ids)},
@@ -7815,12 +7786,8 @@ std::string serialize_dispatch_program(const MetalDispatchProgram& program) {
         {"ffn_dim", JsonValue::make_unsigned(lm.ffn_dim)},
         {"decode_queries_per_simd",
          JsonValue::make_unsigned(lm.decode_queries_per_simd)},
-        {"max_split_kv_partitions",
-         JsonValue::make_unsigned(lm.max_split_kv_partitions)},
-        {"split_kv_min_context",
-         JsonValue::make_unsigned(lm.split_kv_min_context)},
-        {"split_kv_max_active_rows",
-         JsonValue::make_unsigned(lm.split_kv_max_active_rows)},
+        {"split_kv_partitions",
+         JsonValue::make_unsigned(lm.split_kv_partitions)},
         {"prep_fused_pipeline_id",
          JsonValue::make_unsigned(lm.prep_fused_pipeline_id)},
         {"prep_norm_pipeline_id",
@@ -7832,10 +7799,7 @@ std::string serialize_dispatch_program(const MetalDispatchProgram& program) {
         {"prefill_pipeline_id",
          JsonValue::make_unsigned(lm.prefill_pipeline_id)},
         {"prefill_tile_q", JsonValue::make_unsigned(lm.prefill_tile_q)},
-        {"decode_single_pipeline_id",
-         JsonValue::make_unsigned(lm.decode_single_pipeline_id)},
-        {"decode_split_pipeline_id",
-         JsonValue::make_unsigned(lm.decode_split_pipeline_id)},
+        {"decode_pipeline_id", JsonValue::make_unsigned(lm.decode_pipeline_id)},
         {"decode_merge_pipeline_id",
          JsonValue::make_unsigned(lm.decode_merge_pipeline_id)},
     }));
@@ -8538,9 +8502,7 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
     auto mp = req_u64(*attn_obj, "max_pages_per_seq", file);
     auto dm = req_u64(*attn_obj, "decode_mode", file);
     auto qps = req_u64(*attn_obj, "decode_queries_per_simd", file);
-    auto msp = req_u64(*attn_obj, "max_split_kv_partitions", file);
-    auto smc = req_u64(*attn_obj, "split_kv_min_context", file);
-    auto smr = req_u64(*attn_obj, "split_kv_max_active_rows", file);
+    auto msp = req_u64(*attn_obj, "split_kv_partitions", file);
     auto sh = req_bool(*attn_obj, "share_output_buffer", file);
     auto p_cow = req_u64(*attn_obj, "cow_copy_pipeline_id", file);
     auto p_pf = req_u64(*attn_obj, "prep_fused_pipeline_id", file);
@@ -8549,8 +8511,7 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
     auto p_pk = req_u64(*attn_obj, "prep_kv_write_pipeline_id", file);
     auto p_pre = req_u64(*attn_obj, "prefill_pipeline_id", file);
     auto ptq = req_u64(*attn_obj, "prefill_tile_q", file);
-    auto p_ds = req_u64(*attn_obj, "decode_single_pipeline_id", file);
-    auto p_dk = req_u64(*attn_obj, "decode_split_pipeline_id", file);
+    auto p_decode = req_u64(*attn_obj, "decode_pipeline_id", file);
     auto p_dm = req_u64(*attn_obj, "decode_merge_pipeline_id", file);
     auto qkv_b = parse_u32_vec(*attn_obj, "qkv_scratch_buffer_ids");
     auto q_b = parse_u32_vec(*attn_obj, "q_scratch_buffer_ids");
@@ -8576,11 +8537,11 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
     if (!en || !li || !hq || !hkv || !hd || !rd || !rfd || !qn || !kn || !vn ||
         !sc || !qeps || !keps || !veps || !th || !win || !pg || !kvc || !kva ||
         !keqv || !prod || !ksid || !koid || !qnb || !knb || !ms || !mdt ||
-        !mc || !mp || !dm || !qps || !msp || !smc || !smr || !sh || !p_cow ||
-        !p_pf || !p_pn || !p_pr || !p_pk || !p_pre || !ptq || !p_ds || !p_dk ||
-        !p_dm || !qkv_b || !q_b || !kt_b || !vt_b || !ao_b || !am_b || !dr_b ||
-        !dn_b || !dp_b || !dqkv_b || !dq_b || !dkt_b || !dvt_b || !dao_b ||
-        !sms_b || !sv_b || !dpar_b || !dtok_b || !dgath_b || !dam_b || !pt_b) {
+        !mc || !mp || !dm || !qps || !msp || !sh || !p_cow || !p_pf || !p_pn ||
+        !p_pr || !p_pk || !p_pre || !ptq || !p_decode || !p_dm || !qkv_b ||
+        !q_b || !kt_b || !vt_b || !ao_b || !am_b || !dr_b || !dn_b || !dp_b ||
+        !dqkv_b || !dq_b || !dkt_b || !dvt_b || !dao_b || !sms_b || !sv_b ||
+        !dpar_b || !dtok_b || !dgath_b || !dam_b || !pt_b) {
       return internal::fail(kStage, ErrorCode::kMalformed,
                             "malformed attention object in dispatch program",
                             std::string(file));
@@ -8617,9 +8578,7 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
     am.max_pages_per_seq = static_cast<std::uint32_t>(*mp);
     am.decode_mode = static_cast<AttentionDecodeMode>(*dm);
     am.decode_queries_per_simd = static_cast<std::uint32_t>(*qps);
-    am.max_split_kv_partitions = static_cast<std::uint32_t>(*msp);
-    am.split_kv_min_context = static_cast<std::uint32_t>(*smc);
-    am.split_kv_max_active_rows = static_cast<std::uint32_t>(*smr);
+    am.split_kv_partitions = static_cast<std::uint32_t>(*msp);
     am.share_output_buffer = *sh;
     am.cow_copy_pipeline_id = static_cast<std::uint32_t>(*p_cow);
     am.prep_fused_pipeline_id = static_cast<std::uint32_t>(*p_pf);
@@ -8628,8 +8587,7 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
     am.prep_kv_write_pipeline_id = static_cast<std::uint32_t>(*p_pk);
     am.prefill_pipeline_id = static_cast<std::uint32_t>(*p_pre);
     am.prefill_tile_q = static_cast<std::uint32_t>(*ptq);
-    am.decode_single_pipeline_id = static_cast<std::uint32_t>(*p_ds);
-    am.decode_split_pipeline_id = static_cast<std::uint32_t>(*p_dk);
+    am.decode_pipeline_id = static_cast<std::uint32_t>(*p_decode);
     am.decode_merge_pipeline_id = static_cast<std::uint32_t>(*p_dm);
     am.qkv_scratch_buffer_ids = std::move(*qkv_b);
     am.q_scratch_buffer_ids = std::move(*q_b);
@@ -8848,23 +8806,20 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
       auto fne = req_u64(li_obj, "ffn_norm_eps_bits", file);
       auto fd = req_u64(li_obj, "ffn_dim", file);
       auto qps = req_u64(li_obj, "decode_queries_per_simd", file);
-      auto msp = req_u64(li_obj, "max_split_kv_partitions", file);
-      auto smc = req_u64(li_obj, "split_kv_min_context", file);
-      auto smr = req_u64(li_obj, "split_kv_max_active_rows", file);
+      auto msp = req_u64(li_obj, "split_kv_partitions", file);
       auto p_pf = req_u64(li_obj, "prep_fused_pipeline_id", file);
       auto p_pn = req_u64(li_obj, "prep_norm_pipeline_id", file);
       auto p_pr = req_u64(li_obj, "prep_rope_pipeline_id", file);
       auto p_pk = req_u64(li_obj, "prep_kv_write_pipeline_id", file);
       auto p_pre = req_u64(li_obj, "prefill_pipeline_id", file);
       auto ptq = req_u64(li_obj, "prefill_tile_q", file);
-      auto p_ds = req_u64(li_obj, "decode_single_pipeline_id", file);
-      auto p_dk = req_u64(li_obj, "decode_split_pipeline_id", file);
+      auto p_decode = req_u64(li_obj, "decode_pipeline_id", file);
       auto p_dm = req_u64(li_obj, "decode_merge_pipeline_id", file);
       if (!li || !hq || !hkv || !hd || !rd || !rfd || !qn || !kn || !vn ||
           !sc || !qeps || !keps || !veps || !th || !win || !keqv || !prod ||
           !ksid || !koid || !qnb || !knb || !inb || !ine || !fnb || !fne ||
-          !fd || !qps || !msp || !smc || !smr || !p_pf || !p_pn || !p_pr ||
-          !p_pk || !p_pre || !ptq || !p_ds || !p_dk || !p_dm) {
+          !fd || !qps || !msp || !p_pf || !p_pn || !p_pr || !p_pk || !p_pre ||
+          !ptq || !p_decode || !p_dm) {
         return internal::fail(kStage, ErrorCode::kMalformed,
                               "malformed decoder layer entry",
                               std::string(file));
@@ -8900,17 +8855,14 @@ Result<MetalDispatchProgram> parse_dispatch_program(std::string_view text,
               std::bit_cast<float>(static_cast<std::uint32_t>(*fne)),
           .ffn_dim = static_cast<std::uint32_t>(*fd),
           .decode_queries_per_simd = static_cast<std::uint32_t>(*qps),
-          .max_split_kv_partitions = static_cast<std::uint32_t>(*msp),
-          .split_kv_min_context = static_cast<std::uint32_t>(*smc),
-          .split_kv_max_active_rows = static_cast<std::uint32_t>(*smr),
+          .split_kv_partitions = static_cast<std::uint32_t>(*msp),
           .prep_fused_pipeline_id = static_cast<std::uint32_t>(*p_pf),
           .prep_norm_pipeline_id = static_cast<std::uint32_t>(*p_pn),
           .prep_rope_pipeline_id = static_cast<std::uint32_t>(*p_pr),
           .prep_kv_write_pipeline_id = static_cast<std::uint32_t>(*p_pk),
           .prefill_pipeline_id = static_cast<std::uint32_t>(*p_pre),
           .prefill_tile_q = static_cast<std::uint32_t>(*ptq),
-          .decode_single_pipeline_id = static_cast<std::uint32_t>(*p_ds),
-          .decode_split_pipeline_id = static_cast<std::uint32_t>(*p_dk),
+          .decode_pipeline_id = static_cast<std::uint32_t>(*p_decode),
           .decode_merge_pipeline_id = static_cast<std::uint32_t>(*p_dm),
       });
     }

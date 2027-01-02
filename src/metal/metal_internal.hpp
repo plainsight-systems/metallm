@@ -56,11 +56,10 @@ inline OwnedMtl<MTL::Buffer> alloc_mtl_buffer(
   return own_mtl(device.newBuffer(bytes, options));
 }
 
-// Bumped to v11 for one-step Metal decode lookahead (distinct page-table views
-// per sequence and independently budgeted selected-ID slots).
+// A prepared layer binds one decode pipeline and an optional split-KV merge.
 inline constexpr std::uint32_t kBindingAbiVersion = 8;
-inline constexpr std::uint32_t kDispatchProgramFormatVersion = 11;
-inline constexpr std::uint32_t kImplementationVersion = 11;
+inline constexpr std::uint32_t kDispatchProgramFormatVersion = 12;
+inline constexpr std::uint32_t kImplementationVersion = 12;
 inline constexpr std::uint32_t kMaxHandoffBatchRows = 1024;
 inline constexpr std::uint32_t kMaxAttentionBatchRows = 256;
 inline constexpr std::uint32_t kMaxCowCopiesPerSubmission = 64;
@@ -366,7 +365,6 @@ struct SegmentConfigOptions {
   bool minimal_legal_backing = false;
   std::uint32_t attention_queries_per_simd_override = 0;
   std::uint32_t attention_prefill_variant_override = 0;
-  std::uint32_t split_kv_min_context_override = 0;
 };
 
 enum class KernelOpPattern : std::uint8_t {
@@ -556,8 +554,7 @@ Result<AttentionLayerFacts> validate_attention_layer_model(
     const runtime::DeviceCapabilities* device,
     const SegmentConfigOptions& config);
 
-// Chooses attention kernel policies (decode query grouping, split-KV
-// threshold, prefill tiling) from geometry, device, and options.
+// Configuration chooses query grouping, partition count and prefill tiling.
 struct AttentionKernelChoice {
   const KernelEntry* prep_fused = nullptr;
   const KernelEntry* prep_norm = nullptr;
@@ -572,9 +569,7 @@ struct AttentionKernelChoice {
   bool use_fused_prep = false;
   std::uint32_t decode_queries_per_simd = 1;
   std::uint32_t decode_threads_per_group = 128;
-  std::uint32_t max_split_partitions = 1;
-  std::uint32_t split_min_context = 0;
-  std::uint32_t split_max_active_rows = 0;
+  std::uint32_t split_partitions = 1;
 };
 
 Result<AttentionKernelChoice> select_attention_kernels(
@@ -798,9 +793,7 @@ struct AttentionProgramMeta {
   std::uint32_t max_pages_per_seq = 0;
   AttentionDecodeMode decode_mode = AttentionDecodeMode::kDefault;
   std::uint32_t decode_queries_per_simd = 1;
-  std::uint32_t max_split_kv_partitions = 1;
-  std::uint32_t split_kv_min_context = 0;
-  std::uint32_t split_kv_max_active_rows = 0;
+  std::uint32_t split_kv_partitions = 1;
   bool share_output_buffer = false;
 
   std::uint32_t cow_copy_pipeline_id = UINT32_MAX;
@@ -810,8 +803,7 @@ struct AttentionProgramMeta {
   std::uint32_t prep_kv_write_pipeline_id = UINT32_MAX;
   std::uint32_t prefill_pipeline_id = UINT32_MAX;
   std::uint32_t prefill_tile_q = 4;
-  std::uint32_t decode_single_pipeline_id = UINT32_MAX;
-  std::uint32_t decode_split_pipeline_id = UINT32_MAX;
+  std::uint32_t decode_pipeline_id = UINT32_MAX;
   std::uint32_t decode_merge_pipeline_id = UINT32_MAX;
 
   // Prefill-phase working and staging buffers (bound by `prefill_schedule`).
@@ -870,17 +862,14 @@ struct DecoderLayerProgramMeta {
   float ffn_norm_eps = 0.0F;
   std::uint32_t ffn_dim = 0;
   std::uint32_t decode_queries_per_simd = 1;
-  std::uint32_t max_split_kv_partitions = 1;
-  std::uint32_t split_kv_min_context = 0;
-  std::uint32_t split_kv_max_active_rows = 0;
+  std::uint32_t split_kv_partitions = 1;
   std::uint32_t prep_fused_pipeline_id = UINT32_MAX;
   std::uint32_t prep_norm_pipeline_id = UINT32_MAX;
   std::uint32_t prep_rope_pipeline_id = UINT32_MAX;
   std::uint32_t prep_kv_write_pipeline_id = UINT32_MAX;
   std::uint32_t prefill_pipeline_id = UINT32_MAX;
   std::uint32_t prefill_tile_q = 4;
-  std::uint32_t decode_single_pipeline_id = UINT32_MAX;
-  std::uint32_t decode_split_pipeline_id = UINT32_MAX;
+  std::uint32_t decode_pipeline_id = UINT32_MAX;
   std::uint32_t decode_merge_pipeline_id = UINT32_MAX;
 };
 
